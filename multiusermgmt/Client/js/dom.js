@@ -1,0 +1,106 @@
+// Small DOM and formatting helpers. Text is always inserted as text nodes, never as HTML.
+
+export function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props ?? {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === 'class') el.className = value;
+    else if (key.startsWith('on') && typeof value === 'function') el.addEventListener(key.slice(2).toLowerCase(), value);
+    else if (key === 'value') el.value = value;
+    else if (value === true) el.setAttribute(key, '');
+    else el.setAttribute(key, String(value));
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return el;
+}
+
+export function formatMoney(cents, currency = 'CNY') {
+  return new Intl.NumberFormat('zh-CN', { style: 'currency', currency }).format(cents / 100);
+}
+
+export function formatTime(iso) {
+  return new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(iso));
+}
+
+// Terminal colour and cursor sequences are noise in an HTML log.
+export function stripAnsi(text) {
+  return text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\r(?!\n)/g, '\n');
+}
+
+export function statusLine(message = '', tone = 'info') {
+  const el = h('p', { class: `form-status ${tone}`, role: tone === 'error' ? 'alert' : 'status' }, message);
+  el.hidden = !message;
+  return el;
+}
+
+export function setStatus(el, message, tone = 'info') {
+  el.textContent = message;
+  el.className = `form-status ${tone}`;
+  el.setAttribute('role', tone === 'error' ? 'alert' : 'status');
+  el.hidden = !message;
+}
+
+// Disable a submit button while ``task`` runs, showing ``busyLabel``.
+export async function withBusy(button, busyLabel, task) {
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = busyLabel;
+  try {
+    return await task();
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
+}
+
+export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export const STATUS_LABELS = {
+  creating: '创建中',
+  running: '运行中',
+  failed: '创建失败',
+  stopped: '已终止',
+  exited: '已停止',
+  paused: '已暂停',
+  missing: '容器缺失',
+};
+
+export function statusBadge(agent) {
+  const state = agent.status === 'running' && agent.container_state ? agent.container_state : agent.status;
+  return h('span', { class: `badge badge-${state}` }, STATUS_LABELS[state] ?? state);
+}
+
+let dialogCount = 0;
+
+// Modal confirmation; resolves true only for the confirm button (Esc and "取消" resolve false).
+export function confirmDialog({ title, body, confirmLabel }) {
+  const titleId = `dialog-title-${++dialogCount}`;
+  const dialog = h('dialog', { class: 'confirm-dialog', 'aria-labelledby': titleId },
+    h('form', { method: 'dialog' },
+      h('h2', { id: titleId }, title),
+      h('p', {}, body),
+      h('div', { class: 'dialog-actions' },
+        h('button', { class: 'btn btn-ghost', value: 'cancel', autofocus: true }, '取消'),
+        h('button', { class: 'btn btn-danger', value: 'confirm' }, confirmLabel))));
+  document.body.append(dialog);
+  // Explicit, because browsers differ on when Esc may close a modal dialog.
+  dialog.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      dialog.close('cancel');
+    }
+  });
+  dialog.showModal();
+  return new Promise((resolve) => {
+    dialog.addEventListener('close', () => {
+      resolve(dialog.returnValue === 'confirm');
+      dialog.remove();
+    }, { once: true });
+  });
+}

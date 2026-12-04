@@ -1,0 +1,165 @@
+// "我的 Agent 列表" and the per-agent console page.
+
+import { api } from '../api.js';
+import { confirmDialog, formatTime, h, setStatus, sleep, statusBadge, statusLine, withBusy } from '../dom.js';
+import { navigate } from '../router.js';
+import { createTerminal } from '../terminal.js';
+import { modelSummaryText, openModelConfigDialog } from './model-config.js';
+
+const REFRESH_MS = 5000;
+
+function agentCard(agent) {
+  return h('li', {},
+    h('a', { class: 'agent-card', href: `#/app/agents/${agent.id}` },
+      h('div', { class: 'agent-card-head' }, h('strong', { class: 'agent-name' }, agent.name), statusBadge(agent)),
+      h('code', { class: 'agent-container' }, agent.container_name),
+      h('span', { class: 'agent-meta' }, modelSummaryText(agent.model)),
+      h('span', { class: 'agent-meta' }, `创建于 ${formatTime(agent.created_at)}`),
+      agent.error ? h('span', { class: 'agent-error' }, agent.error) : null));
+}
+
+export function renderAgentList(pane) {
+  let disposed = false;
+  const status = statusLine();
+  const list = h('ul', { class: 'agent-list', 'aria-live': 'polite' });
+  const refresh = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '刷新');
+
+  const load = async () => {
+    try {
+      const result = await api('/api/agents');
+      if (disposed) return;
+      setStatus(status, result.runtime_available ? '' : '暂时无法连接 Podman，容器状态可能不是最新。',
+        result.runtime_available ? 'info' : 'warning');
+      if (result.items.length === 0) {
+        list.replaceChildren(h('li', { class: 'empty' },
+          h('p', {}, '你还没有创建 Agent。'),
+          h('a', { class: 'btn btn-primary', href: '#/app/new' }, '创建新 Agent')));
+      } else {
+        list.replaceChildren(...result.items.map(agentCard));
+      }
+      if (result.items.some((agent) => agent.status === 'creating')) {
+        await sleep(REFRESH_MS);
+        if (!disposed) load();
+      }
+    } catch (error) {
+      if (!disposed) setStatus(status, error.message, 'error');
+    }
+  };
+  refresh.addEventListener('click', load);
+
+  pane.replaceChildren(h('section', { class: 'panel' },
+    h('header', { class: 'panel-head' }, h('h1', {}, '我的 Agent 列表'), refresh),
+    h('p', { class: 'lead' }, '点击任意 Agent，进入它的交互窗口。'),
+    status, list));
+  load();
+  return () => { disposed = true; };
+}
+
+export function renderAgentConsole(pane, agentId) {
+  let disposed = false;
+  let terminal = null;
+  const status = statusLine();
+  const heading = h('h1', {}, 'Agent');
+  const badgeSlot = h('span', {});
+  const meta = h('code', { class: 'agent-container' });
+  const body = h('div', { class: 'console-body' });
+  const modelLine = h('span', { class: 'agent-meta' });
+  const stopButton = h('button', { class: 'btn btn-danger btn-small', type: 'button' }, '终止该 Agent');
+  const modelButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '模型配置');
+  stopButton.hidden = true;
+  modelButton.hidden = true;
+  let current = null;
+
+  pane.replaceChildren(h('section', { class: 'panel panel-console' },
+    h('a', { class: 'back-link', href: '#/app/agents' }, '← 我的 Agent 列表'),
+    h('header', { class: 'panel-head' },
+      h('div', { class: 'console-heading' }, h('div', { class: 'console-title' }, heading, badgeSlot), meta, modelLine),
+      h('div', { class: 'console-actions' }, modelButton, stopButton)),
+    status, body));
+
+  modelButton.addEventListener('click', async () => {
+    try {
+      const result = await openModelConfigDialog(current);
+      if (!result || disposed) return;
+      modelLine.textContent = modelSummaryText(result.config);
+      if (result.applied) {
+        setStatus(status, result.configured ? '模型配置已保存，Agent 已用新配置重新启动。'
+          : '模型配置已清除，Agent 已恢复为镜像的默认配置并重新启动。', 'success');
+      } else {
+        setStatus(status, result.apply_error, 'warning');
+      }
+    } catch (error) {
+      if (!disposed) setStatus(status, error.message, 'error');
+    }
+  });
+
+  const showStopped = (agent) => {
+    badgeSlot.replaceChildren(statusBadge(agent));
+    stopButton.hidden = true;
+    modelButton.hidden = true;
+    setStatus(status, `该 Agent 已于 ${formatTime(agent.stopped_at)} 终止，容器已停止。对话记录仍可查看。`, 'info');
+  };
+
+  stopButton.addEventListener('click', async () => {
+    const confirmed = await confirmDialog({
+      title: `终止「${heading.textContent}」？`,
+      body: '将停止这个 Agent 的容器，正在执行的命令会被中断，之后无法再向它发送指令。对话记录和数据卷会保留，已扣除的创建费用不退还。',
+      confirmLabel: '终止 Agent',
+    });
+    if (!confirmed || disposed) return;
+    await withBusy(stopButton, '正在终止…', async () => {
+      try {
+        const agent = await api(`/api/agents/${agentId}/stop`, { method: 'POST' });
+        if (disposed) return;
+        showStopped(agent);
+        terminal?.lock('该 Agent 已终止。');
+      } catch (error) {
+        if (!disposed) setStatus(status, error.message, 'error');
+      }
+    });
+  });
+
+  const show = async () => {
+    let agent;
+    try {
+      agent = await api(`/api/agents/${agentId}`);
+    } catch (error) {
+      if (disposed) return;
+      if (error.status === 404) {
+        navigate('/app/agents');
+        return;
+      }
+      setStatus(status, error.message, 'error');
+      return;
+    }
+    if (disposed) return;
+    current = agent;
+    heading.textContent = agent.name;
+    badgeSlot.replaceChildren(statusBadge(agent));
+    meta.textContent = agent.container_name;
+    modelLine.textContent = modelSummaryText(agent.model);
+    if (agent.status === 'creating') {
+      setStatus(status, '容器正在创建，完成后会自动打开交互窗口…', 'info');
+      await sleep(2000);
+      if (!disposed) show();
+      return;
+    }
+    if (agent.status === 'failed') {
+      setStatus(status, `${agent.error ?? '创建失败'}。可以重新创建一个 Agent。`, 'error');
+      return;
+    }
+    const stopped = agent.status === 'stopped';
+    if (stopped) showStopped(agent);
+    else setStatus(status, '');
+    stopButton.hidden = stopped;
+    modelButton.hidden = stopped;
+    terminal = createTerminal(agent, { readOnly: stopped });
+    body.replaceChildren(terminal.element);
+    terminal.focus();
+  };
+  show();
+  return () => {
+    disposed = true;
+    terminal?.dispose();
+  };
+}
