@@ -1,0 +1,162 @@
+-- Tables for the Hermes multi-user management service (PostgreSQL 13+).
+--
+--   psql "postgresql://hermes_mum:<password>@127.0.0.1:5432/hermes_multiuser" -f sql/01_schema.sql
+--
+-- Safe to re-run: every object is created only when missing.
+
+BEGIN;
+
+-- One row per person. Email users start "pending" until they prove the mailbox;
+-- WeChat / QQ users are created "active" and may have no email at all.
+CREATE TABLE IF NOT EXISTS users (
+    id                 uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    email              text,
+    password_hash      text,
+    display_name       text        NOT NULL CHECK (char_length(display_name) BETWEEN 1 AND 64),
+    status             text        NOT NULL DEFAULT 'pending'
+                                   CHECK (status IN ('pending', 'active', 'disabled')),
+    email_verified_at  timestamptz,
+    failed_login_count integer     NOT NULL DEFAULT 0,
+    locked_until       timestamptz,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    updated_at         timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT users_email_lowercase CHECK (email IS NULL OR email = lower(email))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_uq ON users (email) WHERE email IS NOT NULL;
+
+-- Email verification codes. The password chosen at registration lives on the code row and
+-- is copied to the user only when that code is confirmed, so re-registering a pending
+-- address cannot plant a different password on someone else's mailbox.
+CREATE TABLE IF NOT EXISTS email_verifications (
+    id            bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id       uuid        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    code_hash     text        NOT NULL,
+    password_hash text        NOT NULL,
+    display_name  text,
+    -- Set when a signed-in user without an email binds one (see account_routes); NULL for registration.
+    email         text,
+    attempts      integer     NOT NULL DEFAULT 0,
+    expires_at    timestamptz NOT NULL,
+    consumed_at   timestamptz,
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS email_verifications_user_idx
+    ON email_verifications (user_id, created_at DESC);
+
+-- Third-party sign-in. subject is "union:<unionid>" when the provider returns a unionid,
+-- otherwise the app-scoped openid, so one person maps to one row per provider.
+CREATE TABLE IF NOT EXISTS user_identities (
+    id            bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id       uuid        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    provider      text        NOT NULL CHECK (provider IN ('wechat', 'qq')),
+    subject       text        NOT NULL,
+    openid        text        NOT NULL,
+    union_id      text,
+    nickname      text,
+    avatar_url    text,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    last_login_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT user_identities_provider_subject_uq UNIQUE (provider, subject)
+);
+CREATE INDEX IF NOT EXISTS user_identities_user_idx ON user_identities (user_id);
+
+-- OAuth "state" values awaiting the provider callback (stored hashed, single use).
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state_hash text        PRIMARY KEY,
+    provider   text        NOT NULL CHECK (provider IN ('wechat', 'qq')),
+    variant    text        NOT NULL,
+    -- Set when a signed-in user links this provider to their account instead of signing in.
+    link_user_id uuid      REFERENCES users (id) ON DELETE CASCADE,
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Signed-in devices. The browser holds the refresh token in an HttpOnly cookie; only its
+-- SHA-256 digest is stored here.
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    id                 uuid        PRIMARY KEY,
+    user_id            uuid        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    refresh_token_hash text        NOT NULL UNIQUE,
+    auth_method        text        NOT NULL CHECK (auth_method IN ('password', 'wechat', 'qq')),
+    user_agent         text,
+    ip_address         text,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    last_used_at       timestamptz NOT NULL DEFAULT now(),
+    expires_at         timestamptz NOT NULL,
+    revoked_at         timestamptz
+);
+CREATE INDEX IF NOT EXISTS auth_sessions_user_idx ON auth_sessions (user_id);
+
+-- Prepaid balance in the smallest currency unit (fen for CNY).
+CREATE TABLE IF NOT EXISTS accounts (
+    user_id       uuid        PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+    balance_cents bigint      NOT NULL DEFAULT 0 CHECK (balance_cents >= 0),
+    currency      char(3)     NOT NULL DEFAULT 'CNY',
+    updated_at    timestamptz NOT NULL DEFAULT now()
+);
+
+-- One Podman container (plus its data volume) running a Hermes Agent gateway.
+CREATE TABLE IF NOT EXISTS agents (
+    id             uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id        uuid        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    name           text        NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
+    status         text        NOT NULL DEFAULT 'creating'
+                               CONSTRAINT agents_status_check
+                               CHECK (status IN ('creating', 'running', 'failed', 'stopped')),
+    -- Agent host (a name in AGENT_HOSTS_FILE) whose Podman runs the container and keeps its volume.
+    host           text        NOT NULL DEFAULT 'local',
+    container_name text        NOT NULL UNIQUE,
+    volume_name    text        NOT NULL UNIQUE,
+    container_id   text,
+    image          text        NOT NULL,
+    error          text,
+    -- Set while a message is executing, so one agent runs one command at a time across workers.
+    busy_since     timestamptz,
+    -- Set when the user terminates the agent; its container is stopped and is never restarted.
+    stopped_at     timestamptz,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    updated_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS agents_user_idx ON agents (user_id, created_at DESC);
+-- Placement counts the active agents of each host.
+CREATE INDEX IF NOT EXISTS agents_active_host_idx ON agents (host) WHERE status IN ('creating', 'running');
+
+-- Backend LLM endpoint of one agent, handed to its container at start (see agent_runtime.BOOT_SCRIPT).
+-- The token is AES-256-GCM encrypted with MODEL_CONFIG_KEY (12-byte nonce || ciphertext+tag, the
+-- agent id as associated data); only its last characters are kept in clear for display.
+CREATE TABLE IF NOT EXISTS agent_model_configs (
+    agent_id             uuid        PRIMARY KEY REFERENCES agents (id) ON DELETE CASCADE,
+    base_url             text        NOT NULL CHECK (char_length(base_url) BETWEEN 1 AND 500),
+    model                text        NOT NULL CHECK (char_length(model) BETWEEN 1 AND 200),
+    api_token_ciphertext bytea,
+    api_token_hint       text,
+    created_at           timestamptz NOT NULL DEFAULT now(),
+    updated_at           timestamptz NOT NULL DEFAULT now()
+);
+
+-- Append-only ledger; every balance change writes one row in the same transaction.
+CREATE TABLE IF NOT EXISTS billing_records (
+    id                  bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id             uuid        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    kind                text        NOT NULL CHECK (kind IN ('signup_bonus', 'agent_create',
+                                        'agent_message', 'refund', 'top_up', 'adjustment')),
+    amount_cents        bigint      NOT NULL CHECK (amount_cents <> 0),
+    balance_after_cents bigint      NOT NULL CHECK (balance_after_cents >= 0),
+    description         text        NOT NULL,
+    agent_id            uuid        REFERENCES agents (id) ON DELETE SET NULL,
+    created_at          timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS billing_records_user_idx ON billing_records (user_id, id DESC);
+
+-- Console transcript shown when a user reopens an agent.
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id         bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    agent_id   uuid        NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
+    role       text        NOT NULL CHECK (role IN ('user', 'agent')),
+    content    text        NOT NULL,
+    exit_code  integer,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS agent_messages_agent_idx ON agent_messages (agent_id, id DESC);
+
+COMMIT;

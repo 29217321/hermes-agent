@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8,<10
+# Throwaway PostgreSQL for the test suite; its wheels cover Python 3.11 and 3.12.
+pgserver>=0.1.4,<0.2

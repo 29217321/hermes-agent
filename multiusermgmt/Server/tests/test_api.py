@@ -1,0 +1,899 @@
+"""End-to-end API behaviour against a real PostgreSQL, with Podman, SMTP and QQ replaced by fakes."""
+
+from __future__ import annotations
+
+import dataclasses
+import io
+import json
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from podman.errors import APIError
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+from agent_runtime import (BOOT_SCRIPT, STOP_TIMEOUT_SECONDS, AgentSpec, ExecExit, ExecOutput, PodmanRuntime,
+                           hermes_console_command)
+from podman.errors import NotFound
+from secretbox import SecretBox
+from agent_runtime import ContainerInfo, RuntimeUnavailable
+from config import ConfigError, Settings, load_settings
+from server import create_app
+
+FETCH = {"X-Requested-With": "fetch"}
+
+
+def register_and_verify(env, email="alice@example.com", password="correct-horse-1"):
+    assert env.client.post("/api/auth/register", json={"email": email, "password": password}).status_code == 202
+    response = env.client.post("/api/auth/verify-email",
+                               json={"email": email, "code": env.mailer.codes[email][-1], "password": password})
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def test_email_registration_login_refresh_and_logout(env):
+    c = env.client
+    c.post("/api/auth/register", json={"email": "Bob@Example.com", "password": "s3cret-pass"})
+    assert c.post("/api/auth/login", json={"email": "bob@example.com", "password": "s3cret-pass"}).json()[
+        "detail"]["code"] == "email_not_verified"
+
+    code = env.mailer.codes["bob@example.com"][-1]
+    wrong = c.post("/api/auth/verify-email", json={"email": "bob@example.com", "code": code, "password": "nope"})
+    assert wrong.status_code == 400
+    assert c.post("/api/auth/verify-email",
+                  json={"email": "bob@example.com", "code": code, "password": "s3cret-pass"}).status_code == 200
+
+    c.cookies.clear()
+    login = c.post("/api/auth/login", json={"email": "bob@example.com", "password": "s3cret-pass"})
+    assert login.status_code == 200 and login.json()["user"]["email"] == "bob@example.com"
+    account = c.get("/api/account", headers={"Authorization": f"Bearer {login.json()['access_token']}"}).json()
+    assert (account["email"], account["email_verified"], account["balance_cents"]) == ("bob@example.com", True, 1000)
+
+    assert c.post("/api/auth/refresh").status_code == 403  # no CSRF header
+    refreshed = c.post("/api/auth/refresh", headers=FETCH)
+    assert refreshed.status_code == 200 and refreshed.json()["user"]["id"] == account["user_id"]
+
+    assert c.post("/api/auth/logout", headers=FETCH).status_code == 204
+    assert c.post("/api/auth/refresh", headers=FETCH).status_code == 401
+    old = {"Authorization": f"Bearer {refreshed.json()['access_token']}"}
+    assert c.get("/api/account", headers=old).status_code == 401  # session revoked, token refused
+
+
+def test_reregistering_a_pending_email_cannot_choose_its_password(env):
+    c, email = env.client, "victim@example.com"
+    c.post("/api/auth/register", json={"email": email, "password": "victim-pass-1"})
+    victim_code = env.mailer.codes[email][-1]
+    c.post("/api/auth/register", json={"email": email, "password": "attacker-pass"})
+    attacker_code = env.mailer.codes[email][-1]
+
+    assert c.post("/api/auth/verify-email",
+                  json={"email": email, "code": attacker_code, "password": "victim-pass-1"}).status_code == 400
+    assert c.post("/api/auth/verify-email",
+                  json={"email": email, "code": victim_code, "password": "victim-pass-1"}).status_code == 200
+    assert c.post("/api/auth/login", json={"email": email, "password": "attacker-pass"}).status_code == 401
+
+
+def test_repeated_wrong_passwords_lock_the_account(env):
+    register_and_verify(env)
+    for _ in range(5):
+        env.client.post("/api/auth/login", json={"email": "alice@example.com", "password": "wrong"})
+    locked = env.client.post("/api/auth/login", json={"email": "alice@example.com", "password": "correct-horse-1"})
+    assert locked.status_code == 429
+
+
+def test_agent_create_list_console_and_billing(env):
+    c, auth = env.client, register_and_verify(env)
+    created = c.post("/api/agents", json={"name": "  代码   助手 "}, headers=auth)
+    assert created.status_code == 202 and created.json()["status"] == "creating"
+    agent_id = created.json()["id"]
+    assert created.json()["name"] == "代码 助手"
+
+    assert c.get(f"/api/agents/{agent_id}", headers=auth).json()["status"] == "running"
+    listing = c.get("/api/agents", headers=auth).json()
+    assert listing["runtime_available"] is True
+    assert [(a["id"], a["container_state"]) for a in listing["items"]] == [(agent_id, "running")]
+
+    stream = c.post(f"/api/agents/{agent_id}/messages", json={"text": "-h 帮我看看"}, headers=auth)
+    assert stream.headers["content-type"].startswith("application/x-ndjson")
+    events = [json.loads(line) for line in stream.text.splitlines()]
+    assert [e["type"] for e in events] == ["start", "output", "output", "done"]
+    assert events[-1]["exit_code"] == 0
+    container_name, argv = env.runtime.commands[-1]
+    assert container_name == created.json()["container_name"]
+    assert argv == hermes_console_command("-h 帮我看看") and argv[-1] == "--query=-h 帮我看看"
+
+    history = c.get(f"/api/agents/{agent_id}/messages", headers=auth).json()
+    assert [(m["role"], m["content"], m["exit_code"]) for m in history] == [
+        ("user", "-h 帮我看看", None), ("agent", "你好，我是 Hermes", 0)]
+    assert c.get(f"/api/agents/{agent_id}", headers=auth).json()["busy"] is False
+
+    account = c.get("/api/account", headers=auth).json()
+    billing = c.get("/api/account/billing", headers=auth).json()
+    assert account["balance_cents"] == 800
+    assert [(r["kind"], r["amount_cents"], r["balance_after_cents"]) for r in billing["items"]] == [
+        ("agent_create", -200, 800), ("signup_bonus", 1000, 1000)]
+
+    other = register_and_verify(env, "mallory@example.com")
+    assert c.get(f"/api/agents/{agent_id}", headers=other).status_code == 404
+    assert c.post(f"/api/agents/{agent_id}/messages", json={"text": "hi"}, headers=other).status_code == 404
+    assert c.get("/api/agents", headers=other).json()["items"] == []
+
+
+def test_failed_provisioning_is_refunded(env):
+    c, auth = env.client, register_and_verify(env)
+    env.runtime.fail_provision = True
+    agent_id = c.post("/api/agents", json={"name": "broken"}, headers=auth).json()["id"]
+    agent = c.get(f"/api/agents/{agent_id}", headers=auth).json()
+    assert agent["status"] == "failed" and "image pull failed" not in agent["error"]
+    assert c.get("/api/account", headers=auth).json()["balance_cents"] == 1000
+    kinds = [r["kind"] for r in c.get("/api/account/billing", headers=auth).json()["items"]]
+    assert kinds == ["refund", "agent_create", "signup_bonus"]
+    assert c.post(f"/api/agents/{agent_id}/messages", json={"text": "hi"}, headers=auth).status_code == 409
+
+
+def test_agent_limit_and_insufficient_balance(env):
+    c, auth = env.client, register_and_verify(env)
+    for name in ("a", "b", "c"):
+        assert c.post("/api/agents", json={"name": name}, headers=auth).status_code == 202
+    assert c.post("/api/agents", json={"name": "d"}, headers=auth).json()["detail"]["code"] == "agent_limit"
+
+    poor = register_and_verify(env, "poor@example.com")
+    with psycopg.connect(env.database_url, autocommit=True) as conn:
+        conn.execute("UPDATE accounts a SET balance_cents = 100 FROM users u "
+                     "WHERE u.id = a.user_id AND u.email = 'poor@example.com'")
+    refused = c.post("/api/agents", json={"name": "x"}, headers=poor)
+    assert refused.status_code == 402
+    assert c.get("/api/agents", headers=poor).json()["items"] == []  # the agent row rolled back with the charge
+
+
+def test_terminating_an_agent_stops_its_container_and_frees_a_slot(env):
+    c, auth = env.client, register_and_verify(env)
+    ids = [c.post("/api/agents", json={"name": n}, headers=auth).json()["id"] for n in ("a", "b", "c")]
+    c.post(f"/api/agents/{ids[0]}/messages", json={"text": "hi"}, headers=auth)
+    container = c.get(f"/api/agents/{ids[0]}", headers=auth).json()["container_name"]
+
+    other = register_and_verify(env, "mallory@example.com")
+    assert c.post(f"/api/agents/{ids[0]}/stop", headers=other).status_code == 404
+
+    stopped = c.post(f"/api/agents/{ids[0]}/stop", headers=auth)
+    assert stopped.status_code == 200
+    assert stopped.json()["status"] == "stopped" and stopped.json()["stopped_at"]
+    assert env.runtime.stopped == [container]
+    assert c.post(f"/api/agents/{ids[0]}/stop", headers=auth).status_code == 200  # idempotent
+    assert env.runtime.stopped == [container]
+
+    refused = c.post(f"/api/agents/{ids[0]}/messages", json={"text": "hi"}, headers=auth)
+    assert refused.json()["detail"]["code"] == "agent_stopped"
+    assert len(c.get(f"/api/agents/{ids[0]}/messages", headers=auth).json()) == 2  # transcript kept
+    listed = {a["id"]: (a["status"], a["container_state"]) for a in c.get("/api/agents", headers=auth).json()["items"]}
+    assert listed[ids[0]] == ("stopped", "exited")
+    assert c.post("/api/agents", json={"name": "d"}, headers=auth).status_code == 202
+
+
+def test_terminate_is_rolled_back_when_podman_is_unreachable(env):
+    c, auth = env.client, register_and_verify(env)
+    agent_id = c.post("/api/agents", json={"name": "a"}, headers=auth).json()["id"]
+    env.runtime.unavailable = True
+    assert c.post(f"/api/agents/{agent_id}/stop", headers=auth).status_code == 503
+    agent = c.get(f"/api/agents/{agent_id}", headers=auth).json()
+    assert (agent["status"], agent["stopped_at"]) == ("running", None)
+
+
+def test_restart_revives_nothing_a_user_terminated(env):
+    """Podman 4.x (Ubuntu 24.04) keeps restart=always, so podman-restart.service revives stopped containers
+    at boot; the next server start must stop them again and leave running agents alone."""
+    c, auth = env.client, register_and_verify(env)
+    keep, ended = (c.post("/api/agents", json={"name": n}, headers=auth).json() for n in ("keep", "ended"))
+    c.post(f"/api/agents/{ended['id']}/stop", headers=auth)
+    revived = env.runtime.containers[ended["container_name"]]
+    env.runtime.containers[ended["container_name"]] = ContainerInfo(revived.id, revived.name, "running", revived.agent_id)
+    env.runtime.stopped.clear()
+
+    with TestClient(create_app(env.settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)):
+        deadline = time.monotonic() + 5  # the re-stop pass runs in the background after start-up
+        while not env.runtime.stopped and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    assert env.runtime.stopped == [ended["container_name"]]
+    assert env.runtime.containers[keep["container_name"]].state == "running"
+
+
+BASE_ENV = {"DATABASE_URL": "postgresql://x", "JWT_SECRET": "t" * 48,
+            "MODEL_CONFIG_KEY": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}
+
+
+@pytest.mark.parametrize("image", ["hermes-agent:latest", "nousresearch/hermes-agent"])
+def test_unqualified_image_names_are_rejected(image):
+    with pytest.raises(ConfigError, match="registry"):
+        load_settings({**BASE_ENV, "HERMES_AGENT_IMAGE": image})
+    assert load_settings({**BASE_ENV, "HERMES_AGENT_IMAGE": "localhost/hermes-agent:latest"}).agent_image
+
+
+@pytest.mark.parametrize("key", [None, "too-short", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg=="])
+def test_model_config_key_must_be_32_bytes(key):
+    env = {k: v for k, v in BASE_ENV.items() if k != "MODEL_CONFIG_KEY"}
+    if key is not None:
+        env["MODEL_CONFIG_KEY"] = key
+    with pytest.raises(ConfigError, match="MODEL_CONFIG_KEY"):
+        load_settings(env)
+    assert load_settings(BASE_ENV).model_config_key == bytes(range(32))
+
+
+MODEL = {"base_url": "https://llm.example.com/v1/", "model": "qwen-max", "api_token": "sk-secret-123456789"}
+
+
+def model_env_for(base_url, model, token=None):
+    env = {"MUM_MODEL_BASE_URL": base_url, "MUM_MODEL_NAME": model, "CUSTOM_BASE_URL": base_url,
+           "OPENAI_BASE_URL": base_url}
+    return {**env, "OPENAI_API_KEY": token} if token else env
+
+
+def test_model_config_given_at_creation_reaches_the_container_and_the_token_stays_secret(env):
+    c, auth = env.client, register_and_verify(env)
+    created = c.post("/api/agents", json={"name": "a", "model_config": MODEL}, headers=auth)
+    assert created.status_code == 202 and MODEL["api_token"] not in created.text
+    assert created.json()["model"] == {"base_url": "https://llm.example.com/v1", "model": "qwen-max",
+                                       "token_set": True, "token_hint": "…6789",
+                                       "updated_at": created.json()["model"]["updated_at"]}
+    agent_id, container = created.json()["id"], created.json()["container_name"]
+    assert env.runtime.envs[container] == model_env_for("https://llm.example.com/v1", "qwen-max", MODEL["api_token"])
+
+    for path in (f"/api/agents/{agent_id}/model-config", f"/api/agents/{agent_id}", "/api/agents"):
+        response = c.get(path, headers=auth)
+        assert response.status_code == 200 and MODEL["api_token"] not in response.text
+    assert c.get(f"/api/agents/{agent_id}/model-config", headers=auth).json()["configured"] is True
+    with psycopg.connect(env.database_url) as conn:
+        stored = conn.execute("SELECT api_token_ciphertext, api_token_hint FROM agent_model_configs").fetchone()
+    assert MODEL["api_token"].encode() not in bytes(stored[0]) and stored[1] == "…6789"
+
+
+def test_changing_the_model_config_replaces_the_container(env):
+    c, auth = env.client, register_and_verify(env)
+    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
+    url, name = f"/api/agents/{agent['id']}/model-config", agent["container_name"]
+    assert env.runtime.envs[name] == {}
+    assert c.get(url, headers=auth).json() == {"configured": False, "config": None, "applied": True,
+                                              "apply_error": None}
+
+    saved = c.put(url, json=MODEL, headers=auth).json()
+    assert saved["applied"] is True and saved["config"]["model"] == "qwen-max"
+    assert env.runtime.envs[name] == model_env_for("https://llm.example.com/v1", "qwen-max", MODEL["api_token"])
+    assert c.get(f"/api/agents/{agent['id']}", headers=auth).json()["container_id"] == f"cid-{agent['id']}-1"
+
+    # No token in the update: the stored one is kept.
+    c.put(url, json={"base_url": "http://10.0.0.5:8000/v1", "model": "llama-3"}, headers=auth)
+    assert env.runtime.envs[name] == model_env_for("http://10.0.0.5:8000/v1", "llama-3", MODEL["api_token"])
+
+    other = register_and_verify(env, "mallory@example.com")
+    assert c.put(url, json=MODEL, headers=other).status_code == 404
+    assert c.get(url, headers=other).status_code == 404
+    for bad in ({**MODEL, "base_url": "ftp://x"}, {**MODEL, "base_url": "https://u:p@x/v1"}, {**MODEL, "model": " "}):
+        assert c.put(url, json=bad, headers=auth).status_code == 422
+
+    cleared = c.delete(url, headers=auth).json()
+    assert cleared["configured"] is False and env.runtime.envs[name] == {}
+    assert env.runtime.replaced == [name, name, name]
+
+
+def test_model_config_is_saved_even_when_the_container_cannot_restart(env):
+    c, auth = env.client, register_and_verify(env)
+    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
+    url = f"/api/agents/{agent['id']}/model-config"
+    env.runtime.unavailable = True
+    saved = c.put(url, json=MODEL, headers=auth).json()
+    assert saved["applied"] is False and saved["apply_error"] and saved["configured"] is True
+    assert c.get(f"/api/agents/{agent['id']}", headers=auth).json()["busy"] is False
+
+    env.runtime.unavailable = False
+    c.post(f"/api/agents/{agent['id']}/stop", headers=auth)
+    assert c.put(url, json=MODEL, headers=auth).json()["detail"]["code"] == "agent_stopped"
+
+
+def test_secret_box_ties_a_ciphertext_to_its_agent_and_key():
+    box = SecretBox(bytes(range(32)))
+    blob = box.encrypt("sk-token", "agent-a")
+    assert box.decrypt(blob, "agent-a") == "sk-token"
+    with pytest.raises(ValueError):
+        box.decrypt(blob, "agent-b")
+    with pytest.raises(ValueError):
+        SecretBox(bytes(32)).decrypt(blob, "agent-a")
+
+
+def _run_boot_script(tmp_path, **env):
+    """BOOT_SCRIPT under /bin/sh with a stub ``hermes`` that records its arguments."""
+    log = tmp_path / "hermes.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    stub = bin_dir / "hermes"
+    stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n')
+    stub.chmod(0o755)
+    subprocess.run(["sh", "-c", BOOT_SCRIPT], check=True, cwd=tmp_path,
+                   env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "HERMES_HOME": str(tmp_path), **env})
+    lines = log.read_text().splitlines()
+    log.unlink()
+    return lines
+
+
+def test_boot_script_writes_the_model_into_hermes_config_and_reverts_it(tmp_path):
+    marker = tmp_path / ".multiusermgmt-model"
+    assert _run_boot_script(tmp_path) == ["gateway run"]
+
+    tricky = "m $(touch pwned) `touch pwned`"
+    assert _run_boot_script(tmp_path, MUM_MODEL_BASE_URL="https://x/v1", MUM_MODEL_NAME=tricky) == [
+        "config set model.provider custom", "config set model.base_url https://x/v1",
+        f"config set model.default {tricky}", "gateway run"]
+    assert marker.exists() and not (tmp_path / "pwned").exists()
+
+    assert _run_boot_script(tmp_path) == [
+        "config set model.provider auto", "config unset model.base_url", "config unset model.default", "gateway run"]
+    assert not marker.exists()
+    assert _run_boot_script(tmp_path) == ["gateway run"]  # a configuration the user wrote by hand is left alone
+
+
+def test_podman_replace_creates_the_new_container_before_touching_the_old_one():
+    calls = []
+    spec = AgentSpec("agent-1", "owner-1", "hermes-x", "hermes-x-data", "docker.io/nousresearch/hermes-agent:latest")
+
+    class Old:
+        def stop(self, **kwargs):
+            calls.append("old.stop")
+
+        def remove(self, **kwargs):
+            calls.append("old.remove")
+
+    class New:
+        id = "new-id"
+
+        def rename(self, name):
+            calls.append(f"new.rename:{name}")
+
+        def start(self):
+            calls.append("new.start")
+
+        def remove(self, **kwargs):
+            calls.append("new.remove")
+
+    class FakeClient:
+        fail_create = False
+
+        class containers:
+            @staticmethod
+            def get(name):
+                if name == "hermes-x":
+                    return Old()
+                raise NotFound("no such container")
+
+            @staticmethod
+            def create(image, **kwargs):
+                calls.append(f"create:{kwargs['name']}")
+                assert kwargs["environment"] == {"MUM_MODEL_NAME": "m"}
+                assert kwargs["command"] == ["sh", "-c", BOOT_SCRIPT]
+                assert kwargs["volumes"] == {"hermes-x-data": {"bind": "/opt/data", "mode": "rw"}}
+                if FakeClient.fail_create:
+                    raise APIError("create failed")
+                return New()
+
+        def close(self):
+            pass
+
+    runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48), client_factory=lambda host: FakeClient())
+    assert runtime.replace(spec, {"MUM_MODEL_NAME": "m"}) == "new-id"
+    assert calls == ["create:hermes-x-next", "old.stop", "old.remove", "new.rename:hermes-x", "new.start"]
+
+    calls.clear()
+    FakeClient.fail_create = True
+    with pytest.raises(Exception):
+        runtime.replace(spec, {"MUM_MODEL_NAME": "m"})
+    assert calls == ["create:hermes-x-next"]  # the running agent was not touched
+
+
+@pytest.mark.parametrize("refuses_update", [False, True])
+def test_podman_stop_disables_restart_before_stopping(refuses_update):
+    calls = []
+
+    class FakeContainer:
+        def update(self, **kwargs):
+            calls.append(("update", kwargs))
+            if refuses_update:  # a Podman that cannot change the restart policy of an existing container
+                raise APIError("restart policy update not supported")
+
+        def stop(self, **kwargs):
+            calls.append(("stop", kwargs))
+
+    class FakeClient:
+        class containers:
+            @staticmethod
+            def get(name):
+                assert name == "hermes-x"
+                return FakeContainer()
+
+        def close(self):
+            pass
+
+    PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48), client_factory=lambda host: FakeClient()).stop("local", "hermes-x")
+    assert calls == [("update", {"restart_policy": "no"}),
+                     ("stop", {"timeout": STOP_TIMEOUT_SECONDS, "ignore": True})]
+
+
+def test_qq_sign_in_creates_one_user_and_rejects_forged_state(env):
+    c = env.client
+    start = c.get("/api/auth/sso/qq/start", follow_redirects=False)
+    location = urlsplit(start.headers["location"])
+    assert location.netloc == "graph.qq.com"
+    query = parse_qs(location.query)
+    assert query["redirect_uri"] == ["http://testserver/api/auth/sso/qq/callback"]
+
+    forged = c.get("/api/auth/sso/qq/callback", params={"code": "good-code", "state": "0" * 48},
+                   follow_redirects=False)
+    assert forged.headers["location"] == "/#/login?sso_error=state_invalid"
+
+    # A failed callback clears the browser's state cookie, so the user starts over.
+    restart = c.get("/api/auth/sso/qq/start", follow_redirects=False)
+    state = parse_qs(urlsplit(restart.headers["location"]).query)["state"][0]
+    done = c.get("/api/auth/sso/qq/callback", params={"code": "good-code", "state": state}, follow_redirects=False)
+    assert done.headers["location"] == "/#/app/agents"
+    token = c.post("/api/auth/refresh", headers=FETCH).json()["access_token"]
+    account = c.get("/api/account", headers={"Authorization": f"Bearer {token}"}).json()
+    assert account["email"] is None and account["display_name"] == "小企鹅" and account["balance_cents"] == 1000
+    assert [i["provider"] for i in account["identities"]] == ["qq"]
+
+    replay = c.get("/api/auth/sso/qq/callback", params={"code": "good-code", "state": state}, follow_redirects=False)
+    assert replay.headers["location"] == "/#/login?sso_error=state_invalid"  # state is single-use
+
+    c.cookies.clear()
+    again = c.get("/api/auth/sso/qq/start", follow_redirects=False)
+    state2 = parse_qs(urlsplit(again.headers["location"]).query)["state"][0]
+    c.get("/api/auth/sso/qq/callback", params={"code": "good-code", "state": state2}, follow_redirects=False)
+    token2 = c.post("/api/auth/refresh", headers=FETCH).json()["access_token"]
+    assert c.get("/api/account", headers={"Authorization": f"Bearer {token2}"}).json()["user_id"] == account["user_id"]
+
+
+def test_unconfigured_provider_returns_to_login(env):
+    settings = dataclasses.replace(env.settings, wechat_app_id="", wechat_mp_app_id="")
+    with TestClient(create_app(settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)) as c:
+        assert c.get("/api/auth/providers").json() == {"email": True, "wechat": False, "qq": True}
+        response = c.get("/api/auth/sso/wechat/start", follow_redirects=False)
+        assert response.headers["location"] == "/#/login?sso_error=sso_disabled"
+
+
+def sso_login(c, provider, user_agent="Mozilla/5.0 (Windows NT 10.0)"):
+    """Runs start → provider → callback in one browser; returns (authorize URL, callback response)."""
+    start = c.get(f"/api/auth/sso/{provider}/start", headers={"User-Agent": user_agent}, follow_redirects=False)
+    authorize = urlsplit(start.headers["location"])
+    state = parse_qs(authorize.query)["state"][0]
+    done = c.get(f"/api/auth/sso/{provider}/callback", params={"code": "good-code", "state": state},
+                 follow_redirects=False)
+    return authorize, done
+
+
+def bearer(c):
+    response = c.post("/api/auth/refresh", headers=FETCH)
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def test_wechat_qr_and_in_app_sign_in_reach_one_account_through_the_unionid(env):
+    c = env.client
+    qr, done = sso_login(c, "wechat")
+    assert (qr.netloc, qr.path) == ("open.weixin.qq.com", "/connect/qrconnect")
+    assert parse_qs(qr.query)["appid"] == ["wx-web"] and parse_qs(qr.query)["scope"] == ["snsapi_login"]
+    assert done.headers["location"] == "/#/app/agents"
+    account = c.get("/api/account", headers=bearer(c)).json()
+    assert account["display_name"] == "微信小明" and account["balance_cents"] == 1000
+    assert account["has_password"] is False
+
+    c.cookies.clear()
+    in_app, done = sso_login(c, "wechat", user_agent="Mozilla/5.0 (iPhone) MicroMessenger/8.0.50")
+    assert in_app.path == "/connect/oauth2/authorize" and parse_qs(in_app.query)["appid"] == ["wx-mp"]
+    assert parse_qs(in_app.query)["scope"] == ["snsapi_userinfo"]
+    assert done.headers["location"] == "/#/app/agents"
+    again = c.get("/api/account", headers=bearer(c)).json()
+    assert again["user_id"] == account["user_id"] and len(again["identities"]) == 1
+
+
+def test_wechat_refusing_the_code_returns_to_login(env):
+    c = env.client
+    start = c.get("/api/auth/sso/wechat/start", follow_redirects=False)
+    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+    done = c.get("/api/auth/sso/wechat/callback", params={"code": "stale", "state": state}, follow_redirects=False)
+    assert done.headers["location"] == "/#/login?sso_error=provider_token_failed"
+    assert "mum_refresh" not in c.cookies
+
+
+def test_an_account_keeps_its_wechat_identity_when_the_unionid_first_appears(env):
+    c = env.client
+    env.wechat_people["unionid"] = None  # website app not yet bound to the Open Platform
+    sso_login(c, "wechat")
+    before = c.get("/api/account", headers=bearer(c)).json()["user_id"]
+    env.wechat_people["unionid"] = "WX-UNION"
+    c.cookies.clear()
+    sso_login(c, "wechat")
+    assert c.get("/api/account", headers=bearer(c)).json()["user_id"] == before
+    with psycopg.connect(env.database_url) as conn:
+        assert conn.execute("SELECT subject FROM user_identities").fetchall() == [("union:WX-UNION",)]
+
+
+def test_linking_qq_to_an_email_account_and_unlinking_it(env):
+    c = env.client
+    alice = register_and_verify(env)
+    linking = c.post("/api/account/identities/qq/link", headers=alice)
+    assert linking.status_code == 200, linking.text
+    state = parse_qs(urlsplit(linking.json()["authorize_url"]).query)["state"][0]
+    done = c.get("/api/auth/sso/qq/callback", params={"code": "good-code", "state": state}, follow_redirects=False)
+    assert done.headers["location"] == "/#/app/account?linked=qq"
+    account = c.get("/api/account", headers=alice).json()
+    assert [i["provider"] for i in account["identities"]] == ["qq"] and account["has_password"]
+
+    # QQ now signs in to Alice's account instead of creating a new one.
+    c.cookies.clear()
+    sso_login(c, "qq")
+    assert c.get("/api/account", headers=bearer(c)).json()["user_id"] == account["user_id"]
+
+    # The same QQ cannot be linked to a second account.
+    c.cookies.clear()
+    bob = register_and_verify(env, email="bob@example.com")
+    state = parse_qs(urlsplit(c.post("/api/account/identities/qq/link", headers=bob).json()["authorize_url"]).query)
+    done = c.get("/api/auth/sso/qq/callback", params={"code": "good-code", "state": state["state"][0]},
+                 follow_redirects=False)
+    assert done.headers["location"] == "/#/app/account?sso_error=identity_in_use"
+    assert c.get("/api/account", headers=bob).json()["identities"] == []
+
+    identity_id = account["identities"][0]["id"]
+    assert c.delete(f"/api/account/identities/{identity_id}", headers=bob).status_code == 404
+    assert c.delete(f"/api/account/identities/{identity_id}", headers=alice).status_code == 204
+    assert c.get("/api/account", headers=alice).json()["identities"] == []
+
+
+def test_a_link_state_cannot_be_used_to_sign_in_to_its_owner(env):
+    """A link URL leaked to someone else must not log them in to the linking account."""
+    c = env.client
+    alice = register_and_verify(env)
+    state = parse_qs(urlsplit(c.post("/api/account/identities/qq/link", headers=alice).json()["authorize_url"]).query)
+    c.cookies.clear()  # another browser: it has neither Alice's session nor her state cookie
+    done = c.get("/api/auth/sso/qq/callback", params={"code": "good-code", "state": state["state"][0]},
+                 follow_redirects=False)
+    assert done.headers["location"] == "/#/login?sso_error=state_invalid"
+    assert "mum_refresh" not in c.cookies
+
+
+def test_the_only_sign_in_method_cannot_be_unlinked(env):
+    c = env.client
+    sso_login(c, "qq")
+    headers = bearer(c)
+    [identity] = c.get("/api/account", headers=headers).json()["identities"]
+    response = c.delete(f"/api/account/identities/{identity['id']}", headers=headers)
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "last_sign_in_method"
+
+
+def test_a_qq_account_binds_an_email_and_then_signs_in_with_it(env):
+    c = env.client
+    register_and_verify(env, email="taken@example.com")
+    c.cookies.clear()
+    sso_login(c, "qq")
+    headers = bearer(c)
+    taken = c.post("/api/account/email", json={"email": "taken@example.com", "password": "new-pass-123"},
+                   headers=headers)
+    assert taken.status_code == 409 and taken.json()["detail"]["code"] == "email_taken"
+
+    # An unfinished registration does not block the address; proving the mailbox wins.
+    c.post("/api/auth/register", json={"email": "Q@Example.com", "password": "someone-else-1"})
+    assert c.post("/api/account/email", json={"email": "Q@Example.com", "password": "new-pass-123"},
+                  headers=headers).status_code == 202
+    wrong = c.post("/api/account/email/verify", json={"code": "000000"}, headers=headers)
+    assert wrong.status_code == 400
+    code = env.mailer.codes["q@example.com"][-1]
+    bound = c.post("/api/account/email/verify", json={"code": code}, headers=headers)
+    assert bound.status_code == 200, bound.text
+    assert bound.json()["email"] == "q@example.com" and bound.json()["has_password"]
+    assert c.post("/api/account/email/verify", json={"code": code}, headers=headers).status_code == 409
+
+    login = c.post("/api/auth/login", json={"email": "q@example.com", "password": "new-pass-123"})
+    assert login.status_code == 200
+    assert login.json()["user"]["id"] == c.get("/api/account", headers=headers).json()["user_id"]
+    # With a password in place, QQ can now be unlinked.
+    [identity] = c.get("/api/account", headers=headers).json()["identities"]
+    assert c.delete(f"/api/account/identities/{identity['id']}", headers=headers).status_code == 204
+
+
+class _FakeResponse:
+    def __init__(self, payload=None, raw=b""):
+        self._payload, self.raw = payload, io.BytesIO(raw)
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._payload
+
+    def close(self):
+        pass
+
+
+def _frame(stream_id: int, payload: bytes) -> bytes:
+    return bytes([stream_id, 0, 0, 0]) + len(payload).to_bytes(4, "big") + payload
+
+
+def test_podman_exec_stream_demultiplexes_output_and_reports_exit_code():
+    ni = "你".encode()
+    frames = _frame(1, b"hello " + ni[:1]) + _frame(2, b"warn") + _frame(1, ni[1:] + "好".encode())
+    calls = []
+
+    class FakeApi:
+        def post(self, path, data=None, stream=False, timeout=None):
+            calls.append((path, json.loads(data)))
+            return _FakeResponse({"Id": "exec-1"}) if path.endswith("/exec") else _FakeResponse(raw=frames)
+
+        def get(self, path):
+            assert path == "/exec/exec-1/json"
+            return _FakeResponse({"ExitCode": 3})
+
+    class FakeClient:
+        api = FakeApi()
+
+        def close(self):
+            pass
+
+    runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48), client_factory=lambda host: FakeClient())
+    argv = hermes_console_command("hi")
+    events = list(runtime.exec_stream("local", "hermes-x", argv))
+
+    assert calls[0] == ("/containers/hermes-x/exec", {"AttachStdout": True, "AttachStderr": True,
+                                                      "AttachStdin": False, "Tty": False, "Cmd": argv})
+    stdout = "".join(e.text for e in events if isinstance(e, ExecOutput) and e.stream == "stdout")
+    assert stdout == "hello 你好"
+    assert ExecOutput("stderr", "warn") in events
+    assert events[-1] == ExecExit(3)
+
+
+TLS_ENV = {"DATABASE_URL": "postgresql://unused", "JWT_SECRET": "t" * 48,
+           "MODEL_CONFIG_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+
+
+def test_tls_settings_default_to_443_with_a_port_80_listener_and_validate_their_inputs(tmp_path):
+    acme = load_settings({**TLS_ENV, "TLS_MODE": "acme", "PUBLIC_BASE_URL": "https://Agents.Example.com"})
+    assert (acme.port, acme.http_port, acme.acme_domains, acme.cookie_secure) == (443, 80, ("agents.example.com",), True)
+    assert load_settings(TLS_ENV).port == 8080 and load_settings(TLS_ENV).http_port == 0
+    with pytest.raises(ConfigError, match="https://"):
+        load_settings({**TLS_ENV, "TLS_MODE": "acme", "PUBLIC_BASE_URL": "http://agents.example.com"})
+    with pytest.raises(ConfigError, match="HTTP_PORT"):
+        load_settings({**TLS_ENV, "TLS_MODE": "acme", "PUBLIC_BASE_URL": "https://a.example", "HTTP_PORT": "0"})
+    with pytest.raises(ConfigError, match="does not exist"):
+        load_settings({**TLS_ENV, "TLS_MODE": "files", "PUBLIC_BASE_URL": "https://a.example",
+                       "TLS_CERT_FILE": str(tmp_path / "missing.pem"), "TLS_KEY_FILE": str(tmp_path / "k.pem")})
+
+
+def test_port_80_answers_acme_challenges_and_redirects_only_to_the_public_origin():
+    import tls
+
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, public_base_url="https://agents.example.com")
+    challenges = {"tok123": "tok123.thumbprint"}
+    # No ``with``: uvicorn runs this app with lifespan="off".
+    c = TestClient(tls.http_listener_app(settings, challenges), base_url="http://evil.example")
+    answer = c.get("/.well-known/acme-challenge/tok123")
+    assert (answer.status_code, answer.text) == (200, "tok123.thumbprint")
+    redirect = c.get("/app?x=1", follow_redirects=False)
+    assert redirect.status_code == 308
+    assert redirect.headers["location"] == "https://agents.example.com/app?x=1"
+    assert c.get("/.well-known/acme-challenge/unknown", follow_redirects=False).status_code == 308
+
+
+def two_host_app(env, **overrides):
+    from config import HostConfig
+
+    hosts = (HostConfig("node-a", "unix:///run/a.sock", max_agents=1),
+             HostConfig("node-b", "unix:///run/b.sock", max_agents=2), *overrides.pop("extra_hosts", ()))
+    settings = dataclasses.replace(env.settings, agent_hosts=hosts, max_agents_per_user=10,
+                                   signup_bonus_cents=5000, **overrides)
+    return create_app(settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)
+
+
+def create(c, headers, name):
+    return c.post("/api/agents", json={"name": name}, headers=headers)
+
+
+def test_agents_are_placed_on_the_least_loaded_host_and_nothing_is_charged_when_all_are_full(env):
+    with TestClient(two_host_app(env)) as c:
+        env.client = c
+        headers = register_and_verify(env)
+        placed = []
+        for name in ("one", "two", "three"):
+            response = create(c, headers, name)
+            assert response.status_code == 202, response.text
+            placed.append(env.runtime.hosts[response.json()["container_name"]])
+        assert placed == ["node-a", "node-b", "node-b"]  # a tie goes to the first host in the file
+
+        balance = c.get("/api/account", headers=headers).json()["balance_cents"]
+        full = create(c, headers, "four")
+        assert full.status_code == 503 and full.json()["detail"]["code"] == "no_capacity"
+        assert c.get("/api/account", headers=headers).json()["balance_cents"] == balance
+        assert len(c.get("/api/agents", headers=headers).json()["items"]) == 3
+
+        # Terminating an agent frees its slot on that host.
+        first = c.get("/api/agents", headers=headers).json()["items"][-1]
+        assert c.post(f"/api/agents/{first['id']}/stop", headers=headers).status_code == 200
+        assert env.runtime.hosts[create(c, headers, "four").json()["container_name"]] == "node-a"
+
+
+def test_draining_and_unreachable_hosts_receive_no_new_agents(env):
+    from config import HostConfig
+
+    app = two_host_app(env, extra_hosts=(HostConfig("node-c", "unix:///run/c.sock", max_agents=5, draining=True),))
+    with TestClient(app) as c:
+        env.client = c
+        headers = register_and_verify(env)
+        app.state.host_health.record("node-a", False)
+        assert env.runtime.hosts[create(c, headers, "x").json()["container_name"]] == "node-b"
+        assert env.runtime.hosts[create(c, headers, "y").json()["container_name"]] == "node-b"
+        assert create(c, headers, "z").json()["detail"]["code"] == "no_capacity"  # node-c is draining
+        app.state.host_health.record("node-a", True)
+        assert env.runtime.hosts[create(c, headers, "z").json()["container_name"]] == "node-a"
+
+
+def test_an_unreachable_host_only_affects_its_own_agents(env):
+    with TestClient(two_host_app(env)) as c:
+        env.client = c
+        headers = register_and_verify(env)
+        on_a = create(c, headers, "on-a").json()
+        on_b = create(c, headers, "on-b").json()
+        for agent in (on_a, on_b):
+            deadline = time.monotonic() + 5
+            while c.get(f"/api/agents/{agent['id']}", headers=headers).json()["status"] != "running":
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+        env.runtime.down.add("node-a")
+
+        listing = c.get("/api/agents", headers=headers).json()
+        states = {item["name"]: item["container_state"] for item in listing["items"]}
+        assert listing["runtime_available"] is False and states == {"on-a": None, "on-b": "running"}
+
+        with c.stream("POST", f"/api/agents/{on_a['id']}/messages", json={"text": "hi"}, headers=headers) as r:
+            events = [json.loads(line) for line in r.iter_lines() if line]
+        assert events[-1]["type"] == "error"
+        with c.stream("POST", f"/api/agents/{on_b['id']}/messages", json={"text": "hi"}, headers=headers) as r:
+            events = [json.loads(line) for line in r.iter_lines() if line]
+        assert events[-1] == {"type": "done", "exit_code": 0}
+
+
+@pytest.mark.parametrize("hosts, error", [
+    ([{"name": "a", "podman_url": "unix:///a.sock"}, {"name": "b", "podman_url": "unix:///b.sock", "max_agents": 3}],
+     "max_agents is required"),
+    ([{"name": "a", "podman_url": "tcp://10.0.0.2:8080", "max_agents": 3}], "unix:///"),
+    ([{"name": "a", "podman_url": "ssh://10.0.0.2/run/podman.sock", "max_agents": 3}], "ssh://user@host"),
+    ([{"name": "a", "podman_url": "unix:///a", "max_agents": 1}, {"name": "a", "podman_url": "unix:///b", "max_agents": 1}],
+     "unique"),
+    ([{"name": "Bad Name", "podman_url": "unix:///a"}], "lowercase"),
+])
+def test_hosts_file_is_validated(tmp_path, hosts, error):
+    path = tmp_path / "hosts.json"
+    path.write_text(json.dumps({"hosts": hosts}))
+    with pytest.raises(ConfigError, match=error):
+        load_settings({**TLS_ENV, "AGENT_HOSTS_FILE": str(path)})
+
+
+FAKE_SSH = '''#!{python}
+"""Stands in for OpenSSH: logs its argv, then forwards -L local:remote Unix sockets."""
+import os, socket, sys, threading
+args = sys.argv[1:]
+if os.environ.get("FAKE_SSH_FAIL"):
+    sys.stderr.write("Host key verification failed.\\n")
+    sys.exit(255)
+with open(os.environ["FAKE_SSH_LOG"], "a") as log:
+    log.write(" ".join(args) + "\\n")
+local, remote = args[args.index("-L") + 1].split(":", 1)
+server = socket.socket(socket.AF_UNIX)
+server.bind(local)
+server.listen()
+
+def pipe(src, dst):
+    try:
+        while data := src.recv(65536):
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+while True:
+    conn, _ = server.accept()
+    upstream = socket.socket(socket.AF_UNIX)
+    upstream.connect(remote)
+    threading.Thread(target=pipe, args=(conn, upstream), daemon=True).start()
+    threading.Thread(target=pipe, args=(upstream, conn), daemon=True).start()
+'''
+
+
+@pytest.fixture
+def remote_podman(tmp_path, monkeypatch):
+    """A fake remote Podman API on a Unix socket, reachable only through a fake ``ssh`` on PATH."""
+    import http.server
+    import socketserver
+    import sys
+    import tempfile
+    import threading
+
+    sockets = Path(tempfile.mkdtemp(dir="/tmp"))  # Unix socket paths must stay short
+    remote = sockets / "podman.sock"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"OK"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_HEAD(self):  # podman-py pings with HEAD /_ping
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def address_string(self):
+            return "remote"
+
+        def log_message(self, *args):
+            pass
+
+    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+    server = Server(str(remote), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh = bin_dir / "ssh"
+    ssh.write_text(FAKE_SSH.replace("{python}", sys.executable))
+    ssh.chmod(0o755)
+    log = tmp_path / "ssh.log"
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_SSH_LOG", str(log))
+    key = tmp_path / "id_ed25519"
+    key.write_text("not a real key")
+    yield SimpleNamespace(remote=remote, log=log, key=key)
+    server.shutdown()
+    server.server_close()
+    shutil.rmtree(sockets, ignore_errors=True)
+
+
+def test_remote_hosts_are_reached_through_a_restartable_ssh_tunnel(remote_podman, monkeypatch):
+    from config import HostConfig
+
+    host = HostConfig("node-2", f"ssh://hermes@10.0.0.12:2222{remote_podman.remote}", max_agents=5,
+                      identity=str(remote_podman.key))
+    runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48, agent_hosts=(host,)))
+    try:
+        runtime.ping("node-2")
+        [argv] = remote_podman.log.read_text().splitlines()
+        assert "StrictHostKeyChecking=yes" in argv and "BatchMode=yes" in argv
+        assert f"-i {remote_podman.key}" in argv and "-p 2222" in argv and argv.endswith("hermes@10.0.0.12")
+
+        runtime.ping("node-2")  # reuses the open tunnel
+        assert len(remote_podman.log.read_text().splitlines()) == 1
+
+        tunnel = runtime._tunnels["node-2"]
+        tunnel._proc.kill()
+        tunnel._proc.wait()
+        runtime.ping("node-2")  # a dead tunnel is reopened on the next call
+        assert len(remote_podman.log.read_text().splitlines()) == 2
+    finally:
+        runtime.close()
+    assert not tunnel.local_socket.exists()
+
+    monkeypatch.setenv("FAKE_SSH_FAIL", "1")
+    failing = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48, agent_hosts=(host,)))
+    started = time.monotonic()
+    with pytest.raises(RuntimeUnavailable, match="Host key verification failed"):
+        failing.ping("node-2")
+    assert time.monotonic() - started < 5
+    with pytest.raises(RuntimeUnavailable, match="not configured"):
+        failing.ping("node-9")
+    failing.close()

@@ -1,0 +1,9 @@
+{
+  "hosts": [
+    {"name": "local", "podman_url": "unix:///run/user/1001/podman/podman.sock", "max_agents": 12},
+    {"name": "node-2", "podman_url": "ssh://hermesmgmt@10.0.0.12/run/user/1001/podman/podman.sock",
+     "identity": "~/.ssh/hermes_nodes", "max_agents": 28},
+    {"name": "node-3", "podman_url": "ssh://hermesmgmt@10.0.0.13:2222/run/user/1001/podman/podman.sock",
+     "identity": "~/.ssh/hermes_nodes", "max_agents": 28, "draining": true}
+  ]
+}

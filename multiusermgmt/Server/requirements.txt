@@ -1,0 +1,11 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+pydantic>=2.7,<3
+email-validator>=2.1,<3
+psycopg[binary,pool]>=3.2,<4
+pyjwt>=2.8,<3
+httpx>=0.27,<1
+podman>=5.0,<6
+cryptography>=42,<52
+# Built-in HTTPS: automatic Let's Encrypt certificates (TLS_MODE=acme).
+acme>=3,<6

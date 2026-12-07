@@ -1,0 +1,417 @@
+"""Podman operations for per-user Hermes Agent containers (podman-py, talking to the Podman API socket).
+
+Each agent is one container from the Hermes Agent image running ``hermes gateway run`` (kept
+alive and supervised inside the image) with a named volume at ``/opt/data`` (the agent's
+HERMES_HOME), so the agent's configuration, memory and sessions survive restarts. A console
+message runs ``hermes chat -Q`` through ``podman exec`` against the persistent gateway, continuing
+one named Hermes session per agent.
+
+The agent's backend model reaches the container as environment variables (``model_env``); the
+container's start command (``BOOT_SCRIPT``) writes them into Hermes' own config before the
+gateway starts. A container's environment is fixed when it is created, so changing the model
+configuration replaces the container (``replace``), keeping the data volume.
+
+Agents can be spread over several machines (``Settings.hosts()``); every call names the host the
+agent lives on. Remote hosts are reached through one long-lived SSH tunnel each (``SshTunnel``),
+which forwards that host's rootless Podman socket to a local socket.
+
+Every method is blocking; call it from a worker thread.
+"""
+
+from __future__ import annotations
+
+import codecs
+import json
+import logging
+import os
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urlsplit
+
+import requests
+import urllib3
+from podman import PodmanClient
+from podman.api import stream_frames
+from podman.errors import APIError, NotFound, PodmanError
+
+from config import LOCAL_HOST, HostConfig, Settings
+
+logger = logging.getLogger(__name__)
+
+LABEL_MANAGED = "io.hermes.multiusermgmt.managed"
+LABEL_OWNER = "io.hermes.multiusermgmt.owner"
+LABEL_AGENT = "io.hermes.multiusermgmt.agent"
+AGENT_DATA_DIR = "/opt/data"
+HERMES_SESSION_TITLE = "web-console"
+# Time the supervised gateway gets to shut down cleanly before Podman kills it.
+STOP_TIMEOUT_SECONDS = 20
+
+# Runs as the image's main program (main-wrapper.sh drops it to the hermes user). The image seeds
+# config.yaml with provider "auto" and an OpenRouter base_url, and Hermes lets config.yaml beat
+# HERMES_INFERENCE_PROVIDER, so the endpoint must be written into config.yaml itself. Values arrive
+# only as environment variables and are always quoted: user input is never part of the script text.
+# A failed config step is reported but does not keep the gateway from starting.
+BOOT_SCRIPT = """\
+marker="${HERMES_HOME:-/opt/data}/.multiusermgmt-model"
+warn() { echo "[multiusermgmt] could not apply the model configuration: $1" >&2; }
+if [ -n "${MUM_MODEL_BASE_URL:-}" ]; then
+  hermes config set model.provider custom || warn provider
+  hermes config set model.base_url "$MUM_MODEL_BASE_URL" || warn base_url
+  hermes config set model.default "$MUM_MODEL_NAME" || warn model
+  : > "$marker"
+elif [ -f "$marker" ]; then
+  hermes config set model.provider auto || warn provider
+  hermes config unset model.base_url || warn base_url
+  hermes config unset model.default || warn model
+  rm -f "$marker"
+fi
+exec hermes gateway run
+"""
+
+
+class RuntimeUnavailable(RuntimeError):
+    """The Podman service could not be reached or refused the request."""
+
+
+class ContainerMissing(RuntimeUnavailable):
+    """The agent's container no longer exists."""
+
+
+@dataclass(frozen=True)
+class AgentSpec:
+    agent_id: str
+    owner_id: str
+    container_name: str
+    volume_name: str
+    image: str
+    host: str = LOCAL_HOST
+
+
+@dataclass(frozen=True)
+class ContainerInfo:
+    id: str
+    name: str
+    state: str
+    agent_id: str | None
+
+
+@dataclass(frozen=True)
+class ExecOutput:
+    stream: str  # "stdout" | "stderr"
+    text: str
+
+
+@dataclass(frozen=True)
+class ExecExit:
+    exit_code: int | None  # None: the run was cut off before Podman reported an exit status
+
+
+ExecEvent = ExecOutput | ExecExit
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    base_url: str
+    model: str
+    api_token: str | None
+
+
+def model_env(config: ModelConfig | None) -> dict[str, str]:
+    """Container environment for an agent's backend model (empty: the image's own defaults).
+
+    ``MUM_MODEL_*`` drive ``BOOT_SCRIPT``. ``CUSTOM_BASE_URL`` also selects the endpoint at
+    runtime. The token rides in ``OPENAI_API_KEY`` paired with ``OPENAI_BASE_URL``: Hermes then
+    sends that key only to the configured endpoint's exact origin.
+    """
+    if config is None:
+        return {}
+    env = {"MUM_MODEL_BASE_URL": config.base_url, "MUM_MODEL_NAME": config.model,
+           "CUSTOM_BASE_URL": config.base_url, "OPENAI_BASE_URL": config.base_url}
+    if config.api_token:
+        env["OPENAI_API_KEY"] = config.api_token
+    return env
+
+
+class AgentRuntime(Protocol):
+    """``host`` is a name from ``Settings.hosts()``; ``AgentSpec.host`` says where an agent lives."""
+
+    def provision(self, spec: AgentSpec, env: dict[str, str]) -> str: ...
+    def replace(self, spec: AgentSpec, env: dict[str, str]) -> str: ...
+    def list_containers(self, host: str, owner_id: str) -> list[ContainerInfo]: ...
+    def list_managed_containers(self, host: str) -> list[ContainerInfo]: ...
+    def ensure_running(self, host: str, container_name: str) -> None: ...
+    def stop(self, host: str, container_name: str) -> None: ...
+    def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]: ...
+    def ping(self, host: str) -> None: ...
+    def close(self) -> None: ...
+
+
+def hermes_console_command(text: str) -> list[str]:
+    """argv for one console message. ``--query=`` keeps text that starts with ``-`` from parsing as a flag."""
+    return ["hermes", "chat", "-Q", f"--continue={HERMES_SESSION_TITLE}", "--create-if-missing", f"--query={text}"]
+
+
+def _labels(spec: AgentSpec) -> dict[str, str]:
+    return {LABEL_MANAGED: "true", LABEL_OWNER: spec.owner_id, LABEL_AGENT: spec.agent_id}
+
+
+def _tunnel_dir() -> Path:
+    # Short, private and per-user: a Unix socket path must stay under ~104 bytes.
+    path = Path(tempfile.gettempdir()) / f"hermes-mum-{os.getuid()}"
+    path.mkdir(mode=0o700, exist_ok=True)
+    if path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
+        raise RuntimeUnavailable(f"{path} must be owned by this user and private (mode 700)")
+    return path
+
+
+class SshTunnel:
+    """``ssh -L`` forwarding a remote host's Podman socket to a local socket; restarted when it dies.
+
+    The host key must already be trusted (``known_hosts``): an unknown or changed key fails instead
+    of being accepted, because the remote socket controls every container on that host.
+    """
+
+    START_TIMEOUT_SECONDS = 15
+
+    def __init__(self, host: HostConfig, socket_dir: Path) -> None:
+        parts = urlsplit(host.podman_url)
+        self.destination = f"{parts.username}@{parts.hostname}"
+        self._port = parts.port
+        self._remote_socket = parts.path
+        self._identity = host.identity
+        self.local_socket = socket_dir / f"{host.name}.sock"
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+
+    def command(self) -> list[str]:
+        argv = ["ssh", "-N", "-T",
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ExitOnForwardFailure=yes",
+                "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                "-o", "StreamLocalBindUnlink=yes",
+                "-L", f"{self.local_socket}:{self._remote_socket}"]
+        if self._port:
+            argv += ["-p", str(self._port)]
+        if self._identity:
+            argv += ["-i", self._identity, "-o", "IdentitiesOnly=yes"]
+        return argv + [self.destination]
+
+    def ensure(self) -> Path:
+        """The local socket, (re)starting ssh if needed. OpenSSH opens it only after authenticating."""
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None and self.local_socket.exists():
+                return self.local_socket
+            self._stop()
+            self.local_socket.unlink(missing_ok=True)
+            self._proc = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.PIPE)
+            deadline = time.monotonic() + self.START_TIMEOUT_SECONDS
+            while not self.local_socket.exists():
+                if self._proc.poll() is not None:
+                    error = self._proc.stderr.read().decode(errors="replace").strip()[-300:]
+                    self._proc = None
+                    raise RuntimeUnavailable(f"SSH tunnel to {self.destination} failed: {error or 'ssh exited'}")
+                if time.monotonic() > deadline:
+                    self._stop()
+                    raise RuntimeUnavailable(f"SSH tunnel to {self.destination} did not open within "
+                                             f"{self.START_TIMEOUT_SECONDS}s")
+                time.sleep(0.05)
+            return self.local_socket
+
+    def _stop(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+        self._proc = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop()
+            self.local_socket.unlink(missing_ok=True)
+
+
+class PodmanRuntime:
+    def __init__(self, settings: Settings,
+                 client_factory: Callable[[HostConfig], PodmanClient] | None = None) -> None:
+        self._settings = settings
+        self._hosts = {host.name: host for host in settings.hosts()}
+        self._tunnels: dict[str, SshTunnel] = {}
+        self._tunnels_lock = threading.Lock()
+        self._client_factory = client_factory or self._connect
+
+    def _connect(self, host: HostConfig) -> PodmanClient:
+        url = host.podman_url
+        if urlsplit(url).scheme == "ssh":
+            with self._tunnels_lock:
+                tunnel = self._tunnels.get(host.name)
+                if tunnel is None:
+                    tunnel = self._tunnels[host.name] = SshTunnel(host, _tunnel_dir())
+            url = f"unix://{tunnel.ensure()}"
+        return PodmanClient(base_url=url, timeout=60)
+
+    def close(self) -> None:
+        with self._tunnels_lock:
+            tunnels, self._tunnels = list(self._tunnels.values()), {}
+        for tunnel in tunnels:
+            tunnel.close()
+
+    @contextmanager
+    def _client(self, host_name: str) -> Iterator[PodmanClient]:
+        host = self._hosts.get(host_name)
+        if host is None:
+            raise RuntimeUnavailable(f"agent host {host_name!r} is not configured (AGENT_HOSTS_FILE)")
+        try:
+            client = self._client_factory(host)
+        except (PodmanError, requests.RequestException, OSError) as exc:
+            raise RuntimeUnavailable(f"cannot connect to Podman on host {host_name}: {exc}") from exc
+        try:
+            yield client
+        except NotFound as exc:
+            raise ContainerMissing(str(exc)) from exc
+        except (PodmanError, requests.RequestException, urllib3.exceptions.HTTPError, OSError) as exc:
+            raise RuntimeUnavailable(str(exc)) from exc
+        finally:
+            client.close()
+
+    def provision(self, spec: AgentSpec, env: dict[str, str]) -> str:
+        """Pull the image if missing, create the data volume and container, start it; returns the container id."""
+        with self._client(spec.host) as client:
+            client.images.pull(spec.image, policy="missing")
+            client.volumes.create(spec.volume_name, labels=_labels(spec))
+            try:
+                container = self._create(client, spec, env, spec.container_name)
+                container.start()
+            except Exception:
+                self._remove_quietly(client, spec)
+                raise
+            return container.id
+
+    def replace(self, spec: AgentSpec, env: dict[str, str]) -> str:
+        """Swap the agent's container for one created with ``env``; the data volume is kept.
+
+        The new container is created before the old one is touched, so a failed create leaves the
+        agent as it was. Returns the new container id.
+        """
+        staging = f"{spec.container_name}-next"
+        with self._client(spec.host) as client:
+            old = client.containers.get(spec.container_name)
+            try:
+                client.containers.get(staging).remove(force=True)  # left over from an interrupted swap
+            except NotFound:
+                pass
+            new = self._create(client, spec, env, staging)
+            try:
+                old.stop(timeout=STOP_TIMEOUT_SECONDS, ignore=True)
+                old.remove(force=True)
+            except Exception:
+                new.remove(force=True)
+                raise
+            new.rename(spec.container_name)
+            new.start()
+            return new.id
+
+    def _create(self, client: PodmanClient, spec: AgentSpec, env: dict[str, str], name: str):
+        s = self._settings
+        return client.containers.create(
+            spec.image,
+            command=["sh", "-c", BOOT_SCRIPT],
+            name=name,
+            hostname="hermes-agent",
+            labels=_labels(spec),
+            environment={**s.agent_env, **env},
+            volumes={spec.volume_name: {"bind": AGENT_DATA_DIR, "mode": "rw"}},
+            restart_policy={"Name": "always"},
+            mem_limit=s.agent_memory_limit,
+            nano_cpus=int(s.agent_cpus * 1_000_000_000),
+            pids_limit=s.agent_pids_limit,
+            security_opt=["no-new-privileges"],
+        )
+
+    def _remove_quietly(self, client: PodmanClient, spec: AgentSpec) -> None:
+        """Best-effort cleanup after a failed create, so a retry does not hit name conflicts."""
+        for remove in (lambda: client.containers.get(spec.container_name).remove(force=True),
+                       lambda: client.volumes.get(spec.volume_name).remove(force=True)):
+            try:
+                remove()
+            except (PodmanError, requests.RequestException):
+                logger.debug("cleanup after failed provisioning of %s", spec.container_name, exc_info=True)
+
+    def list_containers(self, host: str, owner_id: str) -> list[ContainerInfo]:
+        return self._list(host, [f"{LABEL_MANAGED}=true", f"{LABEL_OWNER}={owner_id}"])
+
+    def list_managed_containers(self, host: str) -> list[ContainerInfo]:
+        """Every container this platform created on ``host``, across all users."""
+        return self._list(host, [f"{LABEL_MANAGED}=true"])
+
+    def ping(self, host: str) -> None:
+        with self._client(host) as client:
+            if not client.ping():
+                raise RuntimeUnavailable(f"Podman on host {host} did not answer the ping")
+
+    def _list(self, host: str, labels: list[str]) -> list[ContainerInfo]:
+        with self._client(host) as client:
+            containers = client.containers.list(all=True, filters={"label": labels})
+            return [ContainerInfo(id=c.id, name=c.name, state=c.status, agent_id=c.labels.get(LABEL_AGENT))
+                    for c in containers]
+
+    def ensure_running(self, host: str, container_name: str) -> None:
+        with self._client(host) as client:
+            container = client.containers.get(container_name)
+            if container.status != "running":
+                container.start()
+
+    def stop(self, host: str, container_name: str) -> None:
+        """Stop the container for good. Idempotent: an already stopped container is left as it is.
+
+        The restart policy is dropped first so ``podman-restart.service`` does not revive it at boot.
+        Podman 4.x (Ubuntu 24.04) cannot change it on an existing container; there the server's
+        start-up pass (``agents_routes.stop_terminated_containers``) stops revived containers again.
+        """
+        with self._client(host) as client:
+            container = client.containers.get(container_name)
+            try:
+                container.update(restart_policy="no")
+            except (APIError, PodmanError):
+                logger.info("Podman kept the restart policy of %s; the start-up pass will re-stop it",
+                            container_name, exc_info=True)
+            container.stop(timeout=STOP_TIMEOUT_SECONDS, ignore=True)
+
+    def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]:
+        """Run ``argv`` in the container, yielding output as it arrives, then one ``ExecExit``."""
+        timeout = self._settings.agent_exec_timeout_seconds
+        deadline = time.monotonic() + timeout
+        with self._client(host) as client:
+            api = client.api
+            created = api.post(f"/containers/{container_name}/exec", data=json.dumps(
+                {"AttachStdout": True, "AttachStderr": True, "AttachStdin": False, "Tty": False, "Cmd": argv}))
+            created.raise_for_status()
+            exec_id = created.json()["Id"]
+            # Read timeout bounds silence between frames; the deadline bounds the whole run.
+            started = api.post(f"/exec/{exec_id}/start", data=json.dumps({"Detach": False, "Tty": False}),
+                               stream=True, timeout=(10, timeout))
+            started.raise_for_status()
+            # Incremental: a multi-byte character may be split across two frames.
+            decoders = {name: codecs.getincrementaldecoder("utf-8")(errors="replace") for name in ("stdout", "stderr")}
+            try:
+                for stdout, stderr in stream_frames(started, demux=True):
+                    for stream, raw in (("stdout", stdout), ("stderr", stderr)):
+                        if raw and (text := decoders[stream].decode(raw)):
+                            yield ExecOutput(stream, text)
+                    if time.monotonic() > deadline:
+                        yield ExecOutput("stderr", f"\n[已超过 {timeout} 秒的执行时限，停止接收输出]\n")
+                        yield ExecExit(None)
+                        return
+            finally:
+                started.close()
+            inspected = api.get(f"/exec/{exec_id}/json")
+            inspected.raise_for_status()
+            yield ExecExit(inspected.json().get("ExitCode"))
