@@ -65,7 +65,8 @@ export const STATUS_LABELS = {
   creating: '创建中',
   running: '运行中',
   failed: '创建失败',
-  stopped: '已终止',
+  paused: '已暂停',
+  deleting: '删除中',
   exited: '已停止',
   paused: '已暂停',
   missing: '容器缺失',
@@ -100,6 +101,41 @@ export function confirmDialog({ title, body, confirmLabel }) {
   return new Promise((resolve) => {
     dialog.addEventListener('close', () => {
       resolve(dialog.returnValue === 'confirm');
+      dialog.remove();
+    }, { once: true });
+  });
+}
+
+// Second confirmation for irreversible actions: the confirm button stays disabled until ``expected`` is typed.
+export function typedConfirmDialog({ title, body, expected, confirmLabel }) {
+  const titleId = `dialog-title-${++dialogCount}`;
+  const input = h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': '确认名称' });
+  const confirm = h('button', { class: 'btn btn-danger', value: 'confirm', disabled: true }, confirmLabel);
+  const dialog = h('dialog', { class: 'confirm-dialog', 'aria-labelledby': titleId },
+    h('form', { method: 'dialog' },
+      h('h2', { id: titleId }, title),
+      h('p', {}, body),
+      h('label', { class: 'field' }, h('span', { class: 'field-label' }, `请输入「${expected}」以确认`), input),
+      h('div', { class: 'dialog-actions' },
+        h('button', { class: 'btn btn-ghost', value: 'cancel' }, '取消'),
+        confirm)));
+  input.addEventListener('input', () => { confirm.disabled = input.value !== expected; });
+  // Enter in the text box must not submit before the name matches.
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && confirm.disabled) event.preventDefault();
+  });
+  document.body.append(dialog);
+  dialog.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      dialog.close('cancel');
+    }
+  });
+  dialog.showModal();
+  input.focus();
+  return new Promise((resolve) => {
+    dialog.addEventListener('close', () => {
+      resolve(dialog.returnValue === 'confirm' && input.value === expected ? input.value : null);
       dialog.remove();
     }, { once: true });
   });

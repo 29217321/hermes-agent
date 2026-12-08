@@ -1,7 +1,7 @@
 -- Adds per-agent model configuration to a database created before it existed
 -- (01_schema.sql already includes it). Safe to re-run.
 --
---   psql "postgresql://hermes_mum:<password>@127.0.0.1:5432/hermes_multiuser" -f sql/03_agent_model_config.sql
+--   psql "postgresql://hermes_mum:<password>@127.0.0.1:5432/multiusermgmt" -f sql/03_agent_model_config.sql
 
 BEGIN;
 

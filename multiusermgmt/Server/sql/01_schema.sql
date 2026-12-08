@@ -1,6 +1,6 @@
 -- Tables for the Hermes multi-user management service (PostgreSQL 13+).
 --
---   psql "postgresql://hermes_mum:<password>@127.0.0.1:5432/hermes_multiuser" -f sql/01_schema.sql
+--   psql "postgresql://hermes_mum:<password>@127.0.0.1:5432/multiusermgmt" -f sql/01_schema.sql
 --
 -- Safe to re-run: every object is created only when missing.
 
@@ -95,25 +95,30 @@ CREATE TABLE IF NOT EXISTS accounts (
     updated_at    timestamptz NOT NULL DEFAULT now()
 );
 
--- One Podman container (plus its data volume) running a Hermes Agent gateway.
+-- One Podman container running a Hermes Agent gateway, plus its data: a host directory (data_dir,
+-- <AGENT_DATA_ROOT>/users/<user_id>/agents/<agent id>/hermes-home, mounted as HERMES_HOME) or, for agents
+-- created before 06_agent_lifecycle.sql, a named Podman volume (volume_name).
+--   creating -> running <-> paused (container stopped, data kept); deleting -> row removed with container and data
+--   creating -> failed (refunded; can be deleted)
 CREATE TABLE IF NOT EXISTS agents (
     id             uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id        uuid        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     name           text        NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
     status         text        NOT NULL DEFAULT 'creating'
                                CONSTRAINT agents_status_check
-                               CHECK (status IN ('creating', 'running', 'failed', 'stopped')),
+                               CHECK (status IN ('creating', 'running', 'paused', 'failed', 'deleting')),
     -- Agent host (a name in AGENT_HOSTS_FILE) whose Podman runs the container and keeps its volume.
     host           text        NOT NULL DEFAULT 'local',
     container_name text        NOT NULL UNIQUE,
-    volume_name    text        NOT NULL UNIQUE,
+    volume_name    text        UNIQUE,
+    data_dir       text        UNIQUE,
     container_id   text,
     image          text        NOT NULL,
     error          text,
     -- Set while a message is executing, so one agent runs one command at a time across workers.
     busy_since     timestamptz,
-    -- Set when the user terminates the agent; its container is stopped and is never restarted.
-    stopped_at     timestamptz,
+    -- Set while the agent is paused.
+    paused_at      timestamptz,
     created_at     timestamptz NOT NULL DEFAULT now(),
     updated_at     timestamptz NOT NULL DEFAULT now()
 );

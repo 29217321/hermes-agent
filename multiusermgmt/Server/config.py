@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from host_install import HostInstall, InstallError
+
 SERVER_DIR = Path(__file__).resolve().parent
 
 
@@ -58,6 +60,8 @@ class HostConfig:
     identity: str | None = None
     # A draining host keeps its agents but receives no new ones.
     draining: bool = False
+    # Where this host keeps agent data (absolute path on that host); None = Settings.agent_data_root.
+    data_root: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,9 +102,14 @@ class Settings:
     qq_app_id: str = ""
     qq_app_key: str = ""
     podman_url: str = field(default_factory=_default_podman_url)
+    # Agent data on each host: <root>/users/<user id>/agents/<agent id>/hermes-home (see agent_runtime).
+    agent_data_root: str = str(Path.home() / "multiusermgmt_data")
     # From AGENT_HOSTS_FILE; empty means one unlimited host "local" at podman_url (see hosts()).
     agent_hosts: tuple[HostConfig, ...] = ()
     agent_image: str = "docker.io/nousresearch/hermes-agent:latest"
+    # Set: containers run the host's Hermes install (host_install.py) on agent_base_image instead of agent_image.
+    hermes_install: HostInstall | None = None
+    agent_base_image: str = "docker.io/library/ubuntu:24.04"
     agent_memory_limit: str = "2g"
     agent_cpus: float = 1.0
     agent_pids_limit: int = 512
@@ -111,6 +120,13 @@ class Settings:
     agent_create_fee_cents: int = 200
     agent_message_fee_cents: int = 0
     currency: str = "CNY"
+
+    def container_image(self) -> str:
+        return self.agent_base_image if self.hermes_install else self.agent_image
+
+    def data_root(self, host: str) -> str:
+        config = next((h for h in self.hosts() if h.name == host), None)
+        return (config.data_root if config and config.data_root else self.agent_data_root).rstrip("/")
 
     def hosts(self) -> tuple[HostConfig, ...]:
         return self.agent_hosts or (HostConfig(LOCAL_HOST, self.podman_url),)
@@ -168,11 +184,11 @@ def _model_config_key(raw: str) -> bytes:
     return key
 
 
-def _require_qualified_image(image: str) -> str:
+def _require_qualified_image(image: str, setting: str = "HERMES_AGENT_IMAGE") -> str:
     """Ubuntu's Podman has no unqualified-search registries, so ``hermes-agent:latest`` would never resolve."""
     first = image.split("/", 1)[0]
     if "/" not in image or not ("." in first or ":" in first or first == "localhost"):
-        raise ConfigError(f"HERMES_AGENT_IMAGE must include its registry, e.g. docker.io/{image} "
+        raise ConfigError(f"{setting} must include its registry, e.g. docker.io/{image} "
                           f"or localhost/{image}; got {image!r}")
     return image
 
@@ -188,8 +204,8 @@ def load_hosts_file(path: Path) -> tuple[HostConfig, ...]:
     hosts: list[HostConfig] = []
     for entry in entries:
         where = f"AGENT_HOSTS_FILE host {entry.get('name') if isinstance(entry, dict) else entry!r}"
-        if not isinstance(entry, dict) or set(entry) - {"name", "podman_url", "max_agents", "identity", "draining"}:
-            raise ConfigError(f"{where}: allowed keys are name, podman_url, max_agents, identity, draining")
+        if not isinstance(entry, dict) or set(entry) - {"name", "podman_url", "max_agents", "identity", "draining", "data_root"}:
+            raise ConfigError(f"{where}: allowed keys are name, podman_url, max_agents, identity, draining, data_root")
         name, url = entry.get("name"), entry.get("podman_url")
         if not isinstance(name, str) or not _HOST_NAME.match(name):
             raise ConfigError(f"{where}: name must be 1-32 lowercase letters, digits or '-'")
@@ -210,8 +226,11 @@ def load_hosts_file(path: Path) -> tuple[HostConfig, ...]:
             identity = str(Path(identity).expanduser())
             if not Path(identity).is_file():
                 raise ConfigError(f"{where}: identity file {identity} does not exist")
+        data_root = entry.get("data_root")
+        if data_root is not None and not (isinstance(data_root, str) and data_root.startswith("/")):
+            raise ConfigError(f"{where}: data_root must be an absolute path on that host")
         hosts.append(HostConfig(name=name, podman_url=url, max_agents=max_agents, identity=identity,
-                                draining=bool(entry.get("draining", False))))
+                                draining=bool(entry.get("draining", False)), data_root=data_root))
     names = [host.name for host in hosts]
     if len(set(names)) != len(names):
         raise ConfigError(f"AGENT_HOSTS_FILE {path}: host names must be unique")
@@ -231,7 +250,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
 
     database_url = text("DATABASE_URL")
     if not database_url:
-        raise ConfigError("DATABASE_URL is required, e.g. postgresql://hermes_mum:<password>@127.0.0.1:5432/hermes_multiuser")
+        raise ConfigError("DATABASE_URL is required, e.g. postgresql://hermes_mum:<password>@127.0.0.1:5432/multiusermgmt")
     jwt_secret = text("JWT_SECRET")
     if len(jwt_secret) < 32:
         raise ConfigError("JWT_SECRET must be at least 32 characters; generate one with "
@@ -268,6 +287,20 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         or ((urlsplit(public_base_url).hostname or "",) if tls_mode == "acme" else ())
     if tls_mode == "acme" and not http_port:
         raise ConfigError("TLS_MODE=acme answers the CA on port 80: HTTP_PORT must not be 0")
+
+    hermes_install = None
+    if install_dir := text("HERMES_INSTALL_DIR"):
+        root = _path(install_dir)
+        hermes_install = HostInstall(root, _path(text("HERMES_INSTALL_HOME")) if text("HERMES_INSTALL_HOME")
+                                     else root.parent)
+        try:
+            hermes_install.check()
+        except InstallError as exc:
+            raise ConfigError(str(exc)) from None
+
+    agent_data_root = str(Path(text("AGENT_DATA_ROOT", str(Path.home() / "multiusermgmt_data"))).expanduser())
+    if not agent_data_root.startswith("/"):
+        raise ConfigError("AGENT_DATA_ROOT must be an absolute path (or start with ~/)")
 
     agent_hosts: tuple[HostConfig, ...] = ()
     if hosts_file := text("AGENT_HOSTS_FILE"):
@@ -312,7 +345,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         qq_app_key=text("QQ_APP_KEY"),
         podman_url=text("PODMAN_URL", _default_podman_url()),
         agent_hosts=agent_hosts,
+        agent_data_root=agent_data_root,
         agent_image=_require_qualified_image(text("HERMES_AGENT_IMAGE", "docker.io/nousresearch/hermes-agent:latest")),
+        hermes_install=hermes_install,
+        agent_base_image=_require_qualified_image(text("AGENT_BASE_IMAGE", "docker.io/library/ubuntu:24.04"), "AGENT_BASE_IMAGE"),
         agent_memory_limit=text("AGENT_MEMORY_LIMIT", "2g"),
         agent_cpus=_float(env, "AGENT_CPUS", 1.0),
         agent_pids_limit=_int(env, "AGENT_PIDS_LIMIT", 512, minimum=16),

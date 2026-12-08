@@ -69,6 +69,17 @@ async def choose_host(conn: AsyncConnection, settings: Settings, health: HostHea
     return best[1]
 
 
+async def check_host_room(conn: AsyncConnection, settings: Settings, host: str) -> None:
+    """For resuming an agent on its own host: raises NoCapacity when that host is full. A draining host
+    still takes back its own agents. Call inside the transaction that marks the agent running."""
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('agent-placement', 0))")
+    config = next((h for h in settings.hosts() if h.name == host), None)
+    if config is None:
+        raise NoCapacity
+    if config.max_agents is not None and (await active_agents_per_host(conn)).get(host, 0) >= config.max_agents:
+        raise NoCapacity
+
+
 async def watch_hosts(runtime: AgentRuntime, settings: Settings, health: HostHealth,
                       interval: float = HEALTH_CHECK_SECONDS) -> None:
     """Pings every host now and then every ``interval`` seconds; runs until cancelled."""

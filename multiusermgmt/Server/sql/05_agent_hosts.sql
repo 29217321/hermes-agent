@@ -2,7 +2,7 @@
 -- includes it). Existing agents are assigned to the host named "local", which is also the name of
 -- the single default host when AGENT_HOSTS_FILE is not set. Safe to re-run.
 --
---   psql "postgresql://hermes_mum:<password>@127.0.0.1:5432/hermes_multiuser" -f sql/05_agent_hosts.sql
+--   psql "postgresql://hermes_mum:<password>@127.0.0.1:5432/multiusermgmt" -f sql/05_agent_hosts.sql
 
 BEGIN;
 

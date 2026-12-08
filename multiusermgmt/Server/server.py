@@ -55,7 +55,8 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
         app.state.pool = pool
         app.state.http = http_client or httpx.AsyncClient(timeout=10, follow_redirects=False)
         # In the background: stopping revived containers can take a while and must not delay start-up.
-        background = [asyncio.create_task(agents_routes.stop_terminated_containers(pool, app.state.runtime)),
+        background = [asyncio.create_task(agents_routes.stop_paused_containers(pool, app.state.runtime)),
+                      asyncio.create_task(agents_routes.finish_interrupted_deletes(pool, app.state.runtime)),
                       asyncio.create_task(placement.watch_hosts(app.state.runtime, settings, app.state.host_health))]
         try:
             await agents_routes.fail_interrupted_provisioning(pool)

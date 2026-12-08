@@ -7,25 +7,25 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone, UTC
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 import anyio
-from fastapi import APIRouter, BackgroundTasks, Query
+from fastapi import APIRouter, BackgroundTasks, Query, Response
 from fastapi.responses import StreamingResponse
 from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from agent_runtime import (AgentRuntime, AgentSpec, ContainerMissing, ExecExit, ExecOutput, RuntimeUnavailable,
-                           hermes_console_command, model_env)
+                           agent_data_dir, hermes_console_command, model_env)
 from billing import InsufficientBalance, apply_ledger_entry
 from config import Settings
 from deps import (CurrentUser, CurrentUserDep, HostHealthDep, PoolDep, RuntimeDep, SecretBoxDep, SettingsDep,
                   api_error)
 from model_config import KEEP_TOKEN, delete_model_config, load_model_config, model_summaries, save_model_config
-from placement import NoCapacity, choose_host
-from schemas import (AgentCreateIn, AgentListOut, AgentOut, MessageIn, MessageOut, ModelConfigIn, ModelConfigOut,
+from placement import NoCapacity, check_host_room, choose_host
+from schemas import (AgentCreateIn, AgentDeleteIn, AgentListOut, AgentOut, MessageIn, MessageOut, ModelConfigIn, ModelConfigOut,
                      ModelSummary)
 from secretbox import SecretBox
 
@@ -35,8 +35,10 @@ router = APIRouter(prefix="/api/agents", tags=["agents"])
 PROVISION_FAILED = "容器创建失败，请稍后重试或联系管理员"
 PROVISION_INTERRUPTED = "服务重启导致创建中断"
 STALE_PROVISIONING = timedelta(minutes=30)
-_AGENT_COLUMNS = """id, user_id, name, status, host, container_name, volume_name, container_id, image, error,
-                    busy_since, created_at, updated_at, stopped_at"""
+_AGENT_COLUMNS = """id, user_id, name, status, host, container_name, volume_name, data_dir, container_id, image,
+                    error, busy_since, created_at, updated_at, paused_at"""
+# Counted against MAX_AGENTS_PER_USER: a paused agent keeps its container and data, so it holds its slot.
+_HELD_STATUSES = ("creating", "running", "paused")
 
 
 def _model_summary(summary: dict | None) -> ModelSummary | None:
@@ -50,12 +52,13 @@ def _agent_out(row: dict, container_state: str | None = None, model: dict | None
     return AgentOut(id=row["id"], name=row["name"], status=row["status"], container_name=row["container_name"],
                     container_id=row["container_id"], image=row["image"], error=row["error"],
                     busy=row["busy_since"] is not None, created_at=row["created_at"], updated_at=row["updated_at"],
-                    stopped_at=row["stopped_at"], model=_model_summary(model), container_state=container_state)
+                    paused_at=row["paused_at"], model=_model_summary(model), container_state=container_state)
 
 
 def _spec(agent: dict) -> AgentSpec:
     return AgentSpec(agent_id=str(agent["id"]), owner_id=str(agent["user_id"]), container_name=agent["container_name"],
-                     volume_name=agent["volume_name"], image=agent["image"], host=agent["host"])
+                     volume_name=agent["volume_name"], image=agent["image"], host=agent["host"],
+                     data_dir=agent["data_dir"], name=agent["name"])
 
 
 def _busy_cutoff(settings: Settings) -> datetime:
@@ -102,10 +105,10 @@ async def fail_interrupted_provisioning(pool: AsyncConnectionPool) -> None:
             await fail_agent(conn, agent_id, PROVISION_INTERRUPTED)
 
 
-async def stop_terminated_containers(pool: AsyncConnectionPool, runtime: AgentRuntime) -> None:
-    """Stop the containers of terminated agents that a host reboot revived (Podman 4.x keeps restart=always)."""
+async def stop_paused_containers(pool: AsyncConnectionPool, runtime: AgentRuntime) -> None:
+    """Stop the containers of paused agents that a host reboot revived (Podman 4.x keeps restart=always)."""
     async with pool.connection() as conn:
-        cur = await conn.execute("SELECT host, container_name FROM agents WHERE status = 'stopped'")
+        cur = await conn.execute("SELECT host, container_name FROM agents WHERE status = 'paused'")
         rows = await cur.fetchall()
     by_host: dict[str, list[str]] = {}
     for row in rows:
@@ -115,17 +118,33 @@ async def stop_terminated_containers(pool: AsyncConnectionPool, runtime: AgentRu
             running = {c.name for c in await run_in_threadpool(runtime.list_managed_containers, host)
                        if c.state == "running"}
         except RuntimeUnavailable:
-            logger.warning("Podman on host %s unreachable at start-up; its terminated agents were not re-checked",
+            logger.warning("Podman on host %s unreachable at start-up; its paused agents were not re-checked",
                            host, exc_info=True)
             continue
         for name in names:
             if name not in running:
                 continue
-            logger.info("stopping %s on %s: its agent was terminated but the container is running again", name, host)
+            logger.info("stopping %s on %s: its agent is paused but the container is running again", name, host)
             try:
-                await run_in_threadpool(runtime.stop, host, name)
+                await run_in_threadpool(runtime.pause, host, name)
             except RuntimeUnavailable:
                 logger.warning("re-stopping %s failed", name, exc_info=True)
+
+
+async def finish_interrupted_deletes(pool: AsyncConnectionPool, runtime: AgentRuntime) -> None:
+    """Agents left "deleting" by a stopped server process: remove what is left of them."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(f"SELECT {_AGENT_COLUMNS} FROM agents WHERE status = 'deleting'")
+        rows = await cur.fetchall()
+    for row in rows:
+        try:
+            await run_in_threadpool(runtime.remove, _spec(row))
+        except RuntimeUnavailable:
+            logger.warning("finishing the delete of %s failed; retried at the next start", row["container_name"],
+                           exc_info=True)
+            continue
+        async with pool.connection() as conn:
+            await conn.execute("DELETE FROM agents WHERE id = %s AND status = 'deleting'", (row["id"],))
 
 
 async def provision_agent(pool: AsyncConnectionPool, runtime: AgentRuntime, box: SecretBox, spec: AgentSpec) -> None:
@@ -158,18 +177,20 @@ async def create_agent(payload: AgentCreateIn, background: BackgroundTasks, user
         async with pool.connection() as conn, conn.transaction():
             # Serialise this user's creates so the limit check cannot be raced.
             await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"agents:{user.id}",))
-            # Terminated agents no longer use CPU or memory, so they do not count toward the limit.
-            cur = await conn.execute(
-                "SELECT count(*) AS n FROM agents WHERE user_id = %s AND status IN ('creating', 'running')", (user.id,))
+            cur = await conn.execute("SELECT count(*) AS n FROM agents WHERE user_id = %s AND status = ANY(%s)",
+                                     (user.id, list(_HELD_STATUSES)))
             if (await cur.fetchone())["n"] >= settings.max_agents_per_user:
-                raise api_error(409, "agent_limit", f"每个账户最多可创建 {settings.max_agents_per_user} 个 Agent")
+                raise api_error(409, "agent_limit", f"每个账户最多保留 {settings.max_agents_per_user} 个 Agent"
+                                "（含已暂停的），请先删除不再需要的 Agent")
+            host = await choose_host(conn, settings, health)
             spec = AgentSpec(agent_id=str(agent_id), owner_id=str(user.id), container_name=container_name,
-                             volume_name=f"{container_name}-data", image=settings.agent_image,
-                             host=await choose_host(conn, settings, health))
+                             volume_name=None, image=settings.container_image(), host=host,
+                             data_dir=agent_data_dir(settings.data_root(host), str(user.id), str(agent_id)),
+                             name=payload.name)
             cur = await conn.execute(
-                f"""INSERT INTO agents (id, user_id, name, host, container_name, volume_name, image)
+                f"""INSERT INTO agents (id, user_id, name, host, container_name, data_dir, image)
                     VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING {_AGENT_COLUMNS}""",
-                (agent_id, user.id, payload.name, spec.host, spec.container_name, spec.volume_name, spec.image))
+                (agent_id, user.id, payload.name, spec.host, spec.container_name, spec.data_dir, spec.image))
             row = await cur.fetchone()
             if payload.llm is not None:
                 await save_model_config(conn, box, agent_id, payload.llm.base_url, payload.llm.model,
@@ -238,33 +259,97 @@ async def list_messages(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep
     return [MessageOut(**row) for row in reversed(rows)]
 
 
-@router.post("/{agent_id}/stop")
-async def stop_agent(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep, runtime: RuntimeDep) -> AgentOut:
-    """Terminate the agent: stop its container for good. The data volume and transcript are kept."""
+@router.post("/{agent_id}/pause")
+async def pause_agent(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep, runtime: RuntimeDep) -> AgentOut:
+    """Stop the agent's container and keep it, with all of the agent's Hermes data, for ``resume``.
+    A command that is running is interrupted."""
     await _owned_agent(pool, user, agent_id)
     # Marked first, so no new console command can start while the container is being stopped.
     async with pool.connection() as conn:
         cur = await conn.execute(
-            f"""UPDATE agents SET status = 'stopped', stopped_at = now(), updated_at = now()
+            f"""UPDATE agents SET status = 'paused', paused_at = now(), updated_at = now()
                  WHERE id = %s AND status = 'running' RETURNING {_AGENT_COLUMNS}""", (agent_id,))
         marked = await cur.fetchone()
     if marked is None:
         agent = await _owned_agent(pool, user, agent_id)
-        if agent["status"] == "stopped":
+        if agent["status"] == "paused":
             return _agent_out(agent)
-        raise api_error(409, "agent_not_ready", "Agent 尚未创建完成，暂时不能终止")
+        raise api_error(409, "agent_not_ready", "只有运行中的 Agent 可以暂停")
     try:
-        await run_in_threadpool(runtime.stop, marked["host"], marked["container_name"])
+        await run_in_threadpool(runtime.pause, marked["host"], marked["container_name"])
     except ContainerMissing:
-        pass  # already removed outside the platform: nothing left to stop
+        pass  # removed outside the platform; deleting the agent cleans up the rest
     except RuntimeUnavailable:
-        logger.warning("stopping %s failed", marked["container_name"], exc_info=True)
+        logger.warning("pausing %s failed", marked["container_name"], exc_info=True)
         async with pool.connection() as conn:
             await conn.execute(
-                """UPDATE agents SET status = 'running', stopped_at = NULL, updated_at = now()
-                    WHERE id = %s AND status = 'stopped'""", (agent_id,))
-        raise api_error(503, "runtime_unavailable", "容器运行时暂时不可用，Agent 未被终止，请稍后重试") from None
+                """UPDATE agents SET status = 'running', paused_at = NULL, updated_at = now()
+                    WHERE id = %s AND status = 'paused'""", (agent_id,))
+        raise api_error(503, "runtime_unavailable", "容器运行时暂时不可用，Agent 未暂停，请稍后重试") from None
     return _agent_out(marked)
+
+
+@router.post("/{agent_id}/resume")
+async def resume_agent(agent_id: uuid.UUID, user: CurrentUserDep, settings: SettingsDep, pool: PoolDep,
+                       runtime: RuntimeDep) -> AgentOut:
+    """Start a paused agent's container again on its host; its Hermes data is as it was when paused."""
+    agent = await _owned_agent(pool, user, agent_id)
+    if agent["status"] == "running":
+        return _agent_out(agent)
+    if agent["status"] != "paused":
+        raise api_error(409, "agent_not_paused", "只有已暂停的 Agent 可以恢复")
+    try:
+        async with pool.connection() as conn, conn.transaction():
+            await check_host_room(conn, settings, agent["host"])
+            cur = await conn.execute(
+                f"""UPDATE agents SET status = 'running', paused_at = NULL, updated_at = now()
+                     WHERE id = %s AND status = 'paused' RETURNING {_AGENT_COLUMNS}""", (agent_id,))
+            marked = await cur.fetchone()
+    except NoCapacity:
+        raise api_error(503, "no_capacity", "该 Agent 所在主机的资源已满，请稍后再试或联系管理员") from None
+    if marked is None:
+        raise api_error(409, "agent_not_paused", "Agent 状态已变化，请刷新后重试")
+    try:
+        await run_in_threadpool(runtime.resume, marked["host"], marked["container_name"])
+    except RuntimeUnavailable as exc:
+        logger.warning("resuming %s failed", marked["container_name"], exc_info=True)
+        async with pool.connection() as conn:
+            await conn.execute(
+                """UPDATE agents SET status = 'paused', paused_at = %s, updated_at = now()
+                    WHERE id = %s AND status = 'running'""", (agent["paused_at"], agent_id))
+        if isinstance(exc, ContainerMissing):
+            raise api_error(409, "container_missing", "该 Agent 的容器已不存在，无法恢复，只能删除") from None
+        raise api_error(503, "runtime_unavailable", "容器运行时暂时不可用，Agent 未恢复，请稍后重试") from None
+    return _agent_out(marked)
+
+
+@router.delete("/{agent_id}", status_code=204)
+async def delete_agent(agent_id: uuid.UUID, payload: AgentDeleteIn, user: CurrentUserDep, pool: PoolDep,
+                       runtime: RuntimeDep) -> Response:
+    """Delete the agent with its container, all of its Hermes data and its transcript. Irreversible: the
+    body must repeat the agent's name. Charges already made are not refunded; billing records stay."""
+    agent = await _owned_agent(pool, user, agent_id)
+    if payload.confirm_name != agent["name"]:
+        raise api_error(400, "confirm_name_mismatch", "输入的名称与 Agent 名称不一致，未删除")
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            f"""UPDATE agents SET status = 'deleting', updated_at = now()
+                 WHERE id = %s AND status IN ('running', 'paused', 'failed') RETURNING {_AGENT_COLUMNS}""",
+            (agent_id,))
+        marked = await cur.fetchone()
+    if marked is None:
+        raise api_error(409, "agent_not_ready", "Agent 正在创建或删除中，请稍后再试")
+    try:
+        await run_in_threadpool(runtime.remove, _spec(marked))
+    except RuntimeUnavailable:
+        logger.warning("deleting %s failed", marked["container_name"], exc_info=True)
+        async with pool.connection() as conn:
+            await conn.execute("UPDATE agents SET status = %s, updated_at = now() WHERE id = %s AND status = 'deleting'",
+                               (agent["status"], agent_id))
+        raise api_error(503, "runtime_unavailable", "容器运行时暂时不可用，Agent 未被删除，请稍后重试") from None
+    async with pool.connection() as conn:
+        await conn.execute("DELETE FROM agents WHERE id = %s", (agent_id,))
+    return Response(status_code=204)
 
 
 async def _model_config_out(pool: AsyncConnectionPool, agent_id: uuid.UUID,
@@ -286,8 +371,8 @@ async def _change_model_config(pool: AsyncConnectionPool, runtime: AgentRuntime,
     """Run ``change(conn)`` and restart the agent's container with the result, holding the console lock
     so no command runs inside a container that is being replaced."""
     agent = await _owned_agent(pool, user, agent_id)
-    if agent["status"] == "stopped":
-        raise api_error(409, "agent_stopped", "该 Agent 已终止，不能修改模型配置")
+    if agent["status"] == "paused":
+        raise api_error(409, "agent_paused", "该 Agent 已暂停，请先恢复再修改模型配置")
     if agent["status"] != "running":
         raise api_error(409, "agent_not_ready", "Agent 尚未创建完成，请稍后再配置")
     async with pool.connection() as conn, conn.transaction():
@@ -308,8 +393,16 @@ async def _change_model_config(pool: AsyncConnectionPool, runtime: AgentRuntime,
                                        apply_error="配置已保存，但重启容器失败，配置尚未生效。请稍后重新保存。")
     else:
         async with pool.connection() as conn:
-            await conn.execute("UPDATE agents SET container_id = %s, updated_at = now() WHERE id = %s",
-                               (container_id, agent_id))
+            cur = await conn.execute(
+                "UPDATE agents SET container_id = %s, updated_at = now() WHERE id = %s RETURNING status",
+                (container_id, agent_id))
+            current = await cur.fetchone()
+        if current is not None and current["status"] == "paused":
+            # Paused while the container was being replaced: the new one must not keep running.
+            try:
+                await run_in_threadpool(runtime.pause, agent["host"], agent["container_name"])
+            except RuntimeUnavailable:
+                logger.warning("re-pausing %s failed", agent["container_name"], exc_info=True)
     finally:
         with anyio.CancelScope(shield=True):
             async with pool.connection() as conn:
@@ -350,8 +443,8 @@ async def send_message(agent_id: uuid.UUID, payload: MessageIn, user: CurrentUse
     """Run one console input through the agent. The response is NDJSON, one event per line:
     ``start`` → ``output`` (``stream``, ``text``)* → ``done`` (``exit_code``) or ``error`` (``message``)."""
     agent = await _owned_agent(pool, user, agent_id)
-    if agent["status"] == "stopped":
-        raise api_error(409, "agent_stopped", "该 Agent 已终止，无法执行命令")
+    if agent["status"] == "paused":
+        raise api_error(409, "agent_paused", "该 Agent 已暂停，请先恢复")
     if agent["status"] != "running":
         raise api_error(409, "agent_not_ready", "Agent 尚未就绪，无法执行命令")
     busy_cutoff = _busy_cutoff(settings)
@@ -363,7 +456,7 @@ async def send_message(agent_id: uuid.UUID, payload: MessageIn, user: CurrentUse
                 RETURNING id""",
                 (agent_id, busy_cutoff))
             if await cur.fetchone() is None:
-                raise api_error(409, "agent_busy", "Agent 正在执行上一条命令或已终止，请刷新后重试")
+                raise api_error(409, "agent_busy", "Agent 正在执行上一条命令或已暂停，请刷新后重试")
             if settings.agent_message_fee_cents > 0:
                 await apply_ledger_entry(conn, user.id, -settings.agent_message_fee_cents, "agent_message",
                                          f"Agent「{agent['name']}」执行命令", agent_id)

@@ -9,7 +9,8 @@
 FastAPI + uvicorn (Server/server.py)，内置 HTTPS 与 Let's Encrypt 自动证书 (Server/tls.py)
   ├─ 注册与登录：邮箱验证码、微信、QQ ──→ 腾讯开放平台接口（仅在登录回调中调用）
   ├─ Agent 管理与对话 ──→ 本机 Podman socket，或经 SSH 隧道连到其他主机的 Podman socket（podman-py）
-  │                         └─ 每个 Agent 一个容器：hermes gateway run + 数据卷 /opt/data
+  │                         └─ 每个 Agent 一个容器：hermes gateway run + 宿主机目录
+  │                            <AGENT_DATA_ROOT>/users/<用户>/agents/<Agent>/hermes-home → /opt/data
   │                            新 Agent 放到负载最低的可用主机上，之后一直留在该主机
   └─ 用户、会话、Agent、消息、余额与账单 ──→ PostgreSQL
 ```
@@ -18,12 +19,14 @@ FastAPI + uvicorn (Server/server.py)，内置 HTTPS 与 Let's Encrypt 自动证�
 
 | 路径 | 内容 |
 |---|---|
+| `init.sh` | 在 Ubuntu 24.04 上准备和检查运行环境，并安装、启动服务（以服务用户运行，可重复执行） |
 | `Server/server.py` | 应用入口：组装 API 路由、静态页面、安全响应头，启动 uvicorn |
 | `Server/tls.py` | 内置 HTTPS：自动申请和续期 Let's Encrypt 证书（或加载自备证书），80 端口重定向与 ACME 验证 |
 | `Server/auth_routes.py` | 邮箱注册、验证码确认、密码登录、刷新登录状态、退出 |
 | `Server/sso.py` | 微信（网站扫码和公众号网页授权）与 QQ 互联的 OAuth 2.0 授权码流程，用于登录和账号绑定 |
 | `Server/agents_routes.py` | 创建 Agent、列出当前用户的容器、对话历史、流式执行命令 |
-| `Server/agent_runtime.py` | Podman 操作：拉取镜像、创建容器和数据卷、启动、按标签查询、流式 `exec`；到远程主机的 SSH 隧道 |
+| `Server/agent_runtime.py` | Podman 操作：拉取镜像、创建 Agent 的数据目录和容器、暂停、恢复、删除、按标签查询、流式 `exec`；到远程主机的 SSH 隧道 |
+| `Server/host_install.py`、`agent-base.Containerfile` | 宿主机安装模式：把服务用户已安装的 Hermes 只读挂载进容器运行；可选的基础镜像 |
 | `Server/placement.py`、`hosts.py` | 多主机：为新 Agent 选择主机、定时检查各主机是否可达；`python hosts.py` 查看各主机状态 |
 | `Server/account_routes.py`、`billing.py` | 账户信息、登录方式的绑定与解绑、余额、账单流水（余额变动与账单记录在同一事务中写入） |
 | `Server/model_config.py`、`secretbox.py` | 每个 Agent 的后端大模型配置：读写数据库，访问 Token 用 AES-256-GCM 加密保存 |
@@ -37,6 +40,36 @@ FastAPI + uvicorn (Server/server.py)，内置 HTTPS 与 Let's Encrypt 自动证�
 
 以下示例用专门的系统用户 `hermesmgmt` 运行服务，并使用**无 root 权限的 Podman**，用户在 Agent 中执行的命令不会以宿主机 root 身份运行。示例假设项目位于 `/home/hermesmgmt/multiusermgmt`。
 
+### 快速开始：`init.sh`
+
+以将要运行服务的普通用户（例如 `zhengc`）登录（直接 SSH 登录，不要经 `su` 切换），然后：
+
+```bash
+git clone -b multiusermgmt https://github.com/29217321/hermes-agent.git ~/hermes-mum
+cd ~/hermes-mum/multiusermgmt
+./init.sh --check     # 只检查，不做任何修改
+./init.sh             # 安装和配置缺少的部分，然后再检查一遍
+```
+
+脚本拒绝以 root 身份运行；只在系统级步骤中使用 sudo（会提示输入密码），其余步骤都以当前用户执行。它依次检查和准备：
+
+| 步骤 | 内容 |
+|---|---|
+| 系统 | Ubuntu 24.04 及以上、systemd 为 1 号进程且版本 ≥ 249、cgroup v2 |
+| 软件包 | 缺少时用 apt 安装：podman、uidmap、slirp4netns、passt、catatonit、dbus-user-session、postgresql、python3-venv、python3-pip、git、curl；并检查 Python ≥ 3.11、Podman ≥ 4.4、PostgreSQL ≥ 13 |
+| 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（新增委派后需重新登录，再运行一次脚本） |
+| Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；拉取镜像，并用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器 |
+| Hermes | 发现 `~/.hermes/hermes-agent` 时默认使用宿主机安装模式，并检查其依赖环境（`installs/<key>/facts.json`）；`--mode image` 改用镜像模式，`--hermes-dir` 指定其他安装位置 |
+| 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
+| Agent 数据目录 | 创建 `AGENT_DATA_ROOT`（默认 `~/multiusermgmt_data`，权限 700） |
+| 端口与防火墙 | 服务端口（默认 8080；开启 HTTPS 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；ufw 已启用时放行这些端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行放行 |
+| 数据库（最后一步） | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 10 张表；创建或更新角色和库，把 `DATABASE_URL` 写入 `.env`，执行 `sql/01`–`06`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；`--yes` 不提问 |
+| 后端 | `Server/.venv` 与依赖；生成 `Server/.env`（权限 600）：数据库地址、`JWT_SECRET`、`MODEL_CONFIG_KEY`、本机 IP 的 `PUBLIC_BASE_URL`、`HERMES_INSTALL_DIR`。**已有的值不会被覆盖**；然后按服务的方式加载一次配置以确认有效 |
+| HTTPS 端口 | 仅当 `TLS_MODE` 不是 `off` 时，允许普通用户绑定 80/443 |
+| 服务 | 写入并启动用户级 systemd 单元 `hermes-mum.service`，检查 `/api/health`（`--no-service` 跳过） |
+
+每一项输出 ✓（正常）、!（提醒）或 ✗（问题），最后汇总；有问题时退出码为 1，且不会启动服务。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
+
 ### 1. 安装系统软件包
 
 ```bash
@@ -49,13 +82,13 @@ sudo apt install -y postgresql podman uidmap slirp4netns dbus-user-session pytho
 ### 2. PostgreSQL
 
 ```bash
-sudo -u postgres psql -v app_password='换成强密码' < Server/sql/00_create_database.sql
-psql "postgresql://hermes_mum:换成强密码@127.0.0.1:5432/hermes_multiuser" -f Server/sql/01_schema.sql
+sudo -u postgres psql -v app_password='换成强密码' < Server/sql/00_create_database.sql   # 库名默认 multiusermgmt，可加 -v db_name=其他名字
+for f in Server/sql/0[1-9]_*.sql; do psql "postgresql://hermes_mum:换成强密码@127.0.0.1:5432/multiusermgmt" -f "$f"; done
 ```
 
 建库脚本通过标准输入传入，而不是 `-f`。原因是 Ubuntu 的家目录权限默认为 750，`postgres` 用户读不到你家目录下的文件。Ubuntu 默认允许本机 `127.0.0.1` 用密码（`scram-sha-256`）连接，无需修改 `pg_hba.conf`。`01_schema.sql` 可以重复执行，已存在的表和索引会被跳过。
 
-**升级已有数据库：** 用旧版本 `01_schema.sql` 建的库，按顺序执行 `sql/02_agent_stop.sql`（终止 Agent）、`sql/03_agent_model_config.sql`（模型配置）、`sql/04_account_linking.sql`（账号绑定）和 `sql/05_agent_hosts.sql`（多主机，已有 Agent 归入主机 `local`）。这些脚本都可以重复执行。
+**升级已有数据库：** 用旧版本 `01_schema.sql` 建的库，按顺序执行 `sql/02_agent_stop.sql`（终止 Agent）、`sql/03_agent_model_config.sql`（模型配置）、`sql/04_account_linking.sql`（账号绑定）、`sql/05_agent_hosts.sql`（多主机，已有 Agent 归入主机 `local`）和 `sql/06_agent_lifecycle.sql`（暂停、删除与 Agent 数据目录；原先“已终止”的 Agent 变为“已暂停”，可以恢复或删除，继续使用原来的数据卷）。这些脚本都可以重复执行。
 
 ### 3. 运行用户、Podman 与镜像
 
@@ -96,6 +129,76 @@ sudo systemctl daemon-reload
 - **平台统一配置：** 创建 `Server/agent.env`，写入模型服务的密钥，例如 `OPENROUTER_API_KEY=...`，再在 `.env` 中设置 `AGENT_ENV_FILE=agent.env`。所有 Agent 都会拿到这组变量；单独配置了模型的 Agent 以自己的配置为准。
 
 注意：Agent 能在容器中执行命令，**用户可以读出注入其容器的任何密钥**。用户填写的是自己的 Token，这一点无妨；但不要把平台的总密钥放进 `agent.env`，应为每个用户分配独立且限额的密钥，或接入一个按用户计量的模型网关。
+
+### 3a. Agent 容器的启动方式、运行身份与数据隔离
+
+**容器由谁启动：** 后端不调用 `podman` 命令，而是通过服务用户的 Podman API socket（`systemctl --user enable --now podman.socket`）创建和启动容器。收到请求时，systemd 按需拉起 `podman.service`（即 `podman system service`），由它创建容器。启动每个容器时，Podman 会先启动一个 `conmon` 进程：
+
+- **conmon 是什么：** Podman 自带的容器监控程序（container monitor，软件包 `conmon`），每个运行中的容器各有一个。它由 Podman 以 fork 方式启动，随即脱离 Podman 独立运行；再由它调用 OCI 运行时（`crun`）创建容器的 1 号进程，之后 `crun` 退出，conmon 留下来作为容器进程的父进程。它负责：保存容器的标准输出和日志、为 `podman exec` 和 attach 转接输入输出、在容器退出时记录退出码，并按 `restart=always` 重新拉起容器。正因为有 conmon，容器不依赖 Podman API 服务或后端进程持续运行。可以用 `ps -ef | grep conmon` 看到它们。
+
+- **容器归服务用户的 systemd 实例（`user@<uid>.service`）管理，不属于后端进程，也不属于 `podman.service`。** 后端重启、`podman.service` 空闲退出，都不影响容器（`podman.service` 的 `KillMode=process` 只结束 API 进程本身）。
+- **linger 正是为此需要：** 开启 linger 后，用户的 systemd 实例在开机时启动，退出登录后也不停止，它下面的 socket、后端服务和所有容器 scope 都保留。没有 linger，最后一个 SSH 会话退出时，这些都会被结束。
+- **systemd 中的位置：** Podman 使用 systemd cgroup 管理器时，conmon 和容器各自放在服务用户 systemd 实例下的 `libpod-conmon-<id>.scope` 和 `libpod-<id>.scope` 中。
+- **重启策略：** 容器创建时设为 `restart=always`，进程退出后由 `conmon` 重新拉起。主机重启后，由 `podman-restart.service` 启动这些容器，因此必须启用它。已暂停的 Agent 例外，见“暂停与删除”。
+- **自检：** `loginctl show-user $USER -p Linger`（应为 `yes`）；`podman info --format '{{.Host.CgroupManager}}'`（应为 `systemd`，否则检查 `dbus-user-session` 是否安装，并重新登录）；`systemctl --user list-units 'libpod-*'` 可以看到每个容器的 scope。
+
+**Hermes 从哪里来（两种模式）：**
+
+| | 镜像模式（默认） | 宿主机安装模式（`HERMES_INSTALL_DIR`） |
+|---|---|---|
+| 容器内的 Hermes | 镜像 `HERMES_AGENT_IMAGE` 自带 | 服务用户已安装的 Hermes，只读挂载进容器 |
+| 镜像 | `docker.io/nousresearch/hermes-agent` | 基础镜像 `AGENT_BASE_IMAGE`，默认 `ubuntu:24.04` |
+| 容器内运行身份 | 镜像的 `hermes` 用户（容器内 uid 10000，宿主机上为 subuid 中的一个） | `--userns=keep-id`：与服务用户相同的 uid，数据卷中的文件在宿主机上也属于服务用户 |
+| 升级 | 拉取新镜像后重建容器 | 在宿主机上 `hermes update`，然后 `python hosts.py --restart-agents` |
+
+两种模式都是无 root 容器：容器里的任何进程在宿主机上最多拥有服务用户的权限；容器都设置 `no-new-privileges`，宿主机安装模式还丢弃了所有 capabilities。
+
+**`no-new-privileges` 与降权：** 这是 Linux 内核的进程标志（`PR_SET_NO_NEW_PRIVS`）。设置后，进程及其子进程在执行程序时，**无法再获得比当前更多的权限**：setuid/setgid 程序（如 `sudo`、`su`、`passwd`）不会切换身份，文件 capabilities 不生效。它只阻止“权限变多”，不阻止“权限变少”：
+
+- **镜像模式：** 容器以容器内 root 启动，镜像的初始化程序随后用 `s6-setuidgid` 切换到 `hermes` 用户。`s6-setuidgid` 是由 root 主动调用 `setgid()`/`setuid()` 放弃权限，并不是执行 setuid 程序，所以不受该标志影响；`podman exec` 运行的 `hermes chat` 也经由同样的方式降到 `hermes`。降权之后，即使容器里有人运行 `sudo` 或某个 setuid 程序，也无法重新变回 root。
+- **宿主机安装模式：** 进程从一开始就以服务用户的 uid 运行（keep-id），没有降权步骤，该标志同样阻止任何提升。
+
+**宿主机安装模式的原理：** Hermes 的源码安装由三部分组成：源码目录（如 `~/.hermes/hermes-agent`）、依赖环境（`~/.hermes/installs/<key>/`，其中 `facts.json` 记录当前使用的 venv）和 Hermes 管理的 Python（`~/.hermes/tools/`）。这三个目录按原路径只读挂载进每个容器；**Hermes 主目录 `~/.hermes` 本身不挂载**，它里面有服务用户自己的配置、`.env` 和凭据。容器内按安装程序为沙箱准备的方式启动 Hermes：直接使用已提交的 venv 的 Python，并把 `HERMES_INSTALL_STATE_DIR` 指向 Agent 自己的数据目录。实测：只设置 `HERMES_HOME` 而不这样做时，Hermes 会为每个主目录重新构建一套依赖（约 700 MB，且需要联网）；这样做之后，每个 Agent 的主目录启动时约 40 KB，也不会向共享的安装写入任何内容。venv 的路径在每次容器启动和每条命令执行时从 `facts.json` 读取，所以 `hermes update` 后重启容器即可使用新版本。
+
+配置示例（`.env`），之后服务启动时会检查安装是否完整：
+
+```ini
+HERMES_INSTALL_DIR=/home/zhengc/.hermes/hermes-agent
+# 可选：带 git、curl 等常用工具的基础镜像
+# podman build -t localhost/hermes-agent-base:24.04 -f agent-base.Containerfile .
+# AGENT_BASE_IMAGE=localhost/hermes-agent-base:24.04
+```
+
+**模式只在创建容器时生效，请在创建 Agent 之前选定：** 两种模式下数据卷中文件的属主不同（镜像模式为容器内 uid 10000，宿主机安装模式为服务用户），已在一种模式下创建的 Agent 不要切换到另一种模式（修改模型配置会按当前模式重建容器）。
+
+**升级宿主机上的 Hermes：** `hermes update` 之后，正在运行的 Agent 仍在使用旧代码，而且旧的依赖环境可能被 Hermes 清理掉，因此要接着运行 `.venv/bin/python hosts.py --restart-agents`。在多台主机上使用这个模式时，每台主机都要在**相同路径**装好**同一版本**的 Hermes。
+
+**运行期数据与隔离：** Hermes 的全部运行期数据都写在 `HERMES_HOME` 下：`config.yaml`、`.env`、`state.db`（会话与消息）、`sessions/`、`memories/`、`skills/`、`cron/`、`logs/`、`kanban.db`、缓存，以及网关的锁和 socket；另外还在 `$HOME/.local/state/hermes/` 下写网关锁。两种模式都把 `HERMES_HOME` 和 `HOME` 设为容器内的 `/opt/data`，它挂载的是**宿主机上这个 Agent 自己的目录**。
+
+**文件系统映射（每个网页用户、每个 Agent）：**
+
+```text
+<AGENT_DATA_ROOT>                                   默认 ~/multiusermgmt_data，权限 700，属于服务用户
+└── users/
+    └── <网页用户 ID>/                              一个注册用户一个目录（700）
+        └── agents/
+            └── <Agent ID>/                         一个 Agent 一个目录（700）
+                ├── agent.json                      清单：用户 ID、Agent ID 与名称、主机、容器名、创建时间
+                └── hermes-home/                    → 容器内 /opt/data = HERMES_HOME 和 HOME
+                    ├── config.yaml、.env            Agent 自己的 Hermes 配置（含模型配置）
+                    ├── state.db                    会话与消息
+                    ├── sessions/ memories/ skills/ cron/ logs/ …
+                    └── .multiusermgmt/             宿主机安装模式的启动器与安装状态（平台使用）
+```
+
+- **对应关系：** 网页用户和 Agent 的 ID 都是数据库中的 UUID；完整路径保存在 `agents.data_dir`，容器带有 `io.hermes.multiusermgmt.owner`（用户 ID）和 `io.hermes.multiusermgmt.agent`（Agent ID）标签。`python hosts.py --list-agents [--user 邮箱]` 列出每个用户的每个 Agent 对应的容器、主机和数据目录。
+- **隔离：** 每个容器只挂载自己的 `hermes-home`，看不到其他 Agent 的目录，同一用户的两个 Agent 之间也是如此。目录权限为 700，宿主机上的其他用户无法进入。
+- **文件属主：** 宿主机安装模式下，`hermes-home` 中的文件属于服务用户，可以直接查看、备份。镜像模式下属于镜像的 `hermes` 用户，在宿主机上显示为某个 subuid（如 109999），需要用 `podman unshare ls -l <目录>` 查看，或用 `podman unshare` 执行备份命令。
+- **谁来创建和删除目录：** 后端通过 Podman API 运行一个短暂的辅助容器（无网络、`no-new-privileges`），由它在数据根目录下创建或删除 `users/<用户>/agents/<Agent>`。这样远程主机也不需要额外的访问方式，镜像模式下属于 subuid 的文件也能删除。本机的数据根目录由后端自动创建；**远程主机需要事先创建好**，可在 `hosts.json` 中用 `data_root` 为每台主机单独指定（绝对路径）。
+- **持久化：** 修改模型配置时容器会被替换，暂停时容器会停止，这两种情况都保留目录，记忆和会话不受影响。只有“删除”才会删除目录。备份：`tar -C <AGENT_DATA_ROOT>/users/<用户>/agents -czf agent.tgz <Agent ID>`（镜像模式下在命令前加 `podman unshare`）。
+- **旧版本创建的 Agent：** 升级前创建的 Agent 继续使用原来的命名数据卷（`agents.volume_name`），`hosts.py --list-agents` 会显示卷名；删除时一并删除数据卷。
+
+**容器之间的网络：** 容器使用无 root 网络，可以访问外网（用于调用模型服务），但不能访问宿主机的 `127.0.0.1`。Agent 可以访问宿主机所在的局域网，所以 PostgreSQL 应只监听 `127.0.0.1`（Ubuntu 默认如此），其他内网服务也不应依赖“只有内网能访问”来保证安全。
 
 ### 4. 后端
 
@@ -227,7 +330,8 @@ sudo sysctl --system
 | 创建新 Agent | `POST /api/agents` 返回 202，页面轮询 `GET /api/agents/{id}` 直到状态为 `running` |
 | 我的 Agent 列表 | `GET /api/agents`：数据库中的 Agent，加上 Podman 中按所有者标签查询到的实时容器状态 |
 | 与 Agent 对话 | `GET /api/agents/{id}/messages` 读取历史；`POST /api/agents/{id}/messages` 以 NDJSON 流式返回输出 |
-| 终止 Agent（详情页右上角，需确认） | `POST /api/agents/{id}/stop` |
+| 暂停、恢复 Agent（详情页右上角“暂停”/“恢复”） | `POST /api/agents/{id}/pause`，`POST /api/agents/{id}/resume` |
+| 删除 Agent（详情页右上角“删除”，需两次确认，第二次输入 Agent 名称） | `DELETE /api/agents/{id}`，请求体 `{"confirm_name": "<Agent 名称>"}` |
 | 配置后端大模型（创建页可选；详情页右上角“模型配置”） | `POST /api/agents` 的 `model_config` 字段；`GET`、`PUT`、`DELETE /api/agents/{id}/model-config` |
 | 平台容量 | 所有主机都已满、排空或不可达时，`POST /api/agents` 返回 503（`no_capacity`），不扣费 |
 | 账户信息 | `GET /api/account`（用户 ID、邮箱、余额、登录方式），`GET /api/account/billing`（账单分页） |
@@ -247,11 +351,24 @@ hermes chat -Q --continue=web-console --create-if-missing --query=<用户输入>
 - **模型名称必填。** Hermes 镜像默认的模型名是 `anthropic/claude-opus-4.6`，发给其他服务通常会报错。本地模型服务不需要鉴权时，Token 可以留空。
 - **Token 只写不读。** Token 用 `MODEL_CONFIG_KEY` 加密，并与所属 Agent 的 ID 绑定：密文复制到别的 Agent 上无法解密。所有接口和页面只返回 Token 的末四位；修改配置时 Token 留空，会保留原来的 Token。
 - **如何交给 Hermes：** 容器启动时，配置以环境变量的形式传入（`MUM_MODEL_BASE_URL`、`MUM_MODEL_NAME`、`CUSTOM_BASE_URL`，以及配对的 `OPENAI_BASE_URL` 与 `OPENAI_API_KEY`）。容器的启动脚本先运行 `hermes config set`，把 `model.provider` 设为 `custom`，写入 `model.base_url` 和 `model.default`，再启动 `hermes gateway run`。之所以不能只设置环境变量：镜像首次启动生成的 `config.yaml` 自带 `provider: auto` 和 OpenRouter 的地址，Hermes 以配置文件为准。Token 与 `OPENAI_BASE_URL` 配对后，Hermes 只会把它发往这个地址的同一个协议、主机和端口。清除配置后，启动脚本把这三项恢复为 Hermes 的默认值；用户自己在容器里手动改过的模型配置不受影响。
-- **修改配置会重建容器。** 容器的环境变量只能在创建时设定，所以保存配置时会用新的环境变量建一个容器，替换旧容器。数据卷保留，记忆和对话记录不受影响。顺序是：先建好新容器，再停止并删除旧容器，最后把新容器改成原来的名字并启动；新容器创建失败时，原来的 Agent 不受影响。替换期间这个 Agent 不接受新命令。如果连不上 Podman，配置照样保存，接口返回 `applied: false`，页面提示稍后重新保存。已终止的 Agent 不能修改配置。
+- **修改配置会重建容器。** 容器的环境变量只能在创建时设定，所以保存配置时会用新的环境变量建一个容器，替换旧容器。数据卷保留，记忆和对话记录不受影响。顺序是：先建好新容器，再停止并删除旧容器，最后把新容器改成原来的名字并启动；新容器创建失败时，原来的 Agent 不受影响。替换期间这个 Agent 不接受新命令。如果连不上 Podman，配置照样保存，接口返回 `applied: false`，页面提示稍后重新保存。已暂停的 Agent 需要先恢复才能修改配置。
 
-**终止 Agent：** 先把数据库中的状态改为 `stopped`，此后不能再开始新命令；再停止容器。正在执行的命令会被中断。容器、数据卷和对话记录都会保留，页面上的对话窗口变为只读。已终止的 Agent 不占用数量上限，但也不能重新启动，已扣除的创建费用不退还。如果当时连不上 Podman，接口返回 503，状态恢复为运行中。
+**暂停与删除：**
 
-**主机重启后，已终止的 Agent 不会恢复运行。** 容器创建时的重启策略是 `always`。终止时，后端先尝试把它改为 `no`，Podman 5 支持这一操作。Ubuntu 24.04 的 Podman 4.9 不能修改已有容器的重启策略，所以开机时 `podman-restart.service` 仍会拉起这些容器；后端每次启动都会查出数据库中已终止、却又在运行的容器，再停止一次。因此，systemd 单元要排在 `podman-restart.service` 之后启动。
+| | 暂停 | 恢复 | 删除 |
+|---|---|---|---|
+| 容器 | 停止，保留 | 重新启动 | 删除（包括替换中途留下的容器） |
+| Agent 数据（`hermes-home`） | 保留 | 原样使用 | 删除整个 `users/<用户>/agents/<Agent>` 目录（旧 Agent 删除数据卷） |
+| 对话记录、模型配置 | 保留 | 保留 | 删除（账单记录保留，与 Agent 解除关联） |
+| 数量上限 | 仍占用名额 | — | 释放名额 |
+| 主机容量 | 不占用 | 需要所在主机有空位，否则返回 503 | 释放 |
+| 适用状态 | 运行中 | 已暂停 | 运行中、已暂停、创建失败 |
+
+- **暂停：** 先把状态改为 `paused`，此后不能再开始新命令；再停止容器，正在执行的命令会被中断。页面的对话窗口变为只读。连不上 Podman 时返回 503，状态恢复为运行中。
+- **恢复：** Agent 只能回到原来的主机（数据在那里）。恢复后，记忆、会话和配置与暂停前完全相同。容器已被人为删除时，只能删除这个 Agent。
+- **删除需两次确认：** 第一次说明后果并建议改用暂停；第二次必须输入 Agent 名称，按钮才可点击。服务端也会核对请求中的名称，名称不符返回 400。删除期间状态为 `deleting`；连不上 Podman 时返回 503，Agent 恢复原状态，不会丢数据。服务在删除中途重启时，下次启动会继续完成删除。已扣除的费用不退还。
+
+**主机重启后，已暂停的 Agent 不会自动运行。** 容器创建时的重启策略是 `always`。暂停时，后端先尝试把它改为 `no`，恢复时改回 `always`，Podman 5 支持这一操作。Ubuntu 24.04 的 Podman 4.9 不能修改已有容器的重启策略，所以开机时 `podman-restart.service` 仍会拉起这些容器；后端每次启动都会查出数据库中已暂停、却又在运行的容器，再停止一次。因此，systemd 单元要排在 `podman-restart.service` 之后启动。
 
 **默认收费规则：** 注册赠送 10.00 元，每创建一个 Agent 扣 2.00 元；创建失败会自动退款。每条命令默认不收费。金额以分为单位配置（`SIGNUP_BONUS_CENTS`、`AGENT_CREATE_FEE_CENTS`、`AGENT_MESSAGE_FEE_CENTS`）。目前没有充值页面，管理员可以在一个事务中手动充值：
 
@@ -281,7 +398,7 @@ python3 -m venv .venv-test && .venv-test/bin/pip install -r requirements-dev.txt
 .venv-test/bin/python -m pytest -q tests
 ```
 
-测试用 `pgserver` 在临时目录启动 PostgreSQL，并加载 `sql/01_schema.sql`。它的预编译包只支持 Python 3.11 和 3.12。测试覆盖：邮箱注册、登录、刷新和退出；重复注册不能篡改密码；登录锁定；Agent 创建、列表、流式对话、历史记录和扣费；终止 Agent（拒绝新命令、保留记录、释放数量上限、运行时不可用时回滚、先取消重启策略再停止、Podman 拒绝修改策略时仍停止、服务重启后再次停止复活的容器）；镜像名必须带仓库地址；模型配置（创建时传入容器、Token 不出现在任何接口响应和数据库明文中、修改时替换容器、不填 Token 时保留原值、其他用户无权访问、地址校验、Podman 不可用时配置仍保存、已终止的 Agent 拒绝修改）；加密密文与 Agent 和密钥绑定；容器启动脚本（用真实 `sh` 运行：写入与恢复 Hermes 配置、模型名中的 shell 语法不会被执行）；容器替换先建新再删旧、建新失败时不动旧容器；创建失败退款；数量上限和余额不足时整笔回滚；跨用户访问；QQ 登录与伪造 state；微信扫码与微信内登录按 unionid 进入同一账户、unionid 首次出现时保留原账户、授权码被拒；绑定与解绑 QQ、已被其他账户使用时拒绝绑定、泄露的绑定链接不能用于登录、不能解绑唯一登录方式、QQ 账户绑定邮箱后用邮箱登录；HTTPS 配置校验、80 端口的 ACME 应答与重定向；多主机（新 Agent 放到负载最低的主机、平局按配置顺序、全满时 503 且不扣费、终止后释放名额、跳过排空和不可达的主机、一台主机不可达只影响它上面的 Agent、主机配置文件校验，以及经 SSH 隧道访问远程 Podman：用一个真正转发 Unix socket 的替身 `ssh` 验证参数、复用连接、隧道断开后重连、主机指纹验证失败时立即报错）；Podman 输出流的拆分和退出码读取。
+测试用 `pgserver` 在临时目录启动 PostgreSQL，并加载 `sql/01_schema.sql`。它的预编译包只支持 Python 3.11 和 3.12。测试覆盖：暂停与恢复（保留容器、数据和对话记录，暂停期间拒绝命令和修改配置，Podman 不可用时回滚，开机后再次停止被拉起的已暂停容器）；删除（名称不符或缺少确认时拒绝，删除容器、数据目录和对话记录，保留账单，Podman 不可用时回滚，重启后完成中断的删除）；已暂停的 Agent 占用数量上限、不占主机容量、主机满时不能恢复；数据目录按用户和 Agent 划分、ID 必须是 UUID；辅助容器脚本用真实 `sh` 创建和删除单个 Agent 的目录；宿主机安装模式（三个目录只读挂载、Hermes 主目录不挂载、keep-id 与丢弃 capabilities、平台变量优先于 `AGENT_ENV_FILE`、容器内启动脚本用真实 `sh` 解析格式化和紧凑两种 `facts.json`、命令参数不经 shell 解析、环境缺失时给出修复提示、启动时检查安装是否完整）；邮箱注册、登录、刷新和退出；重复注册不能篡改密码；登录锁定；Agent 创建、列表、流式对话、历史记录和扣费；暂停时先取消重启策略再停止、Podman 拒绝修改策略时仍停止、恢复时改回 always；镜像名必须带仓库地址；模型配置（创建时传入容器、Token 不出现在任何接口响应和数据库明文中、修改时替换容器、不填 Token 时保留原值、其他用户无权访问、地址校验、Podman 不可用时配置仍保存、已终止的 Agent 拒绝修改）；加密密文与 Agent 和密钥绑定；容器启动脚本（用真实 `sh` 运行：写入与恢复 Hermes 配置、模型名中的 shell 语法不会被执行）；容器替换先建新再删旧、建新失败时不动旧容器；创建失败退款；数量上限和余额不足时整笔回滚；跨用户访问；QQ 登录与伪造 state；微信扫码与微信内登录按 unionid 进入同一账户、unionid 首次出现时保留原账户、授权码被拒；绑定与解绑 QQ、已被其他账户使用时拒绝绑定、泄露的绑定链接不能用于登录、不能解绑唯一登录方式、QQ 账户绑定邮箱后用邮箱登录；HTTPS 配置校验、80 端口的 ACME 应答与重定向；多主机（新 Agent 放到负载最低的主机、平局按配置顺序、全满时 503 且不扣费、终止后释放名额、跳过排空和不可达的主机、一台主机不可达只影响它上面的 Agent、主机配置文件校验，以及经 SSH 隧道访问远程 Podman：用一个真正转发 Unix socket 的替身 `ssh` 验证参数、复用连接、隧道断开后重连、主机指纹验证失败时立即报错）；Podman 输出流的拆分和退出码读取。
 
 内置 HTTPS 的 ACME 流程另外用 Let's Encrypt 的测试 CA [Pebble](https://github.com/letsencrypt/pebble) 在本机完整运行过：申请证书、HTTP-01 验证、以 TLS 1.3 提供服务、80 端口重定向、续期后不重启即换上新证书、Ctrl+C 后两个端口都正常关闭。这项验证需要下载 Pebble，不在 pytest 测试中。
 
@@ -290,8 +407,11 @@ python3 -m venv .venv-test && .venv-test/bin/pip install -r requirements-dev.txt
 - **Podman：** 测试使用了替身，未在 Ubuntu 上实际创建过容器。代码按 podman-py 5.8 的接口编写；Podman 4.9 服务端接受 podman-py 5.x 请求路径中的 API 版本号，但个别接口参数（如拉取镜像时的 `policy`）没有在 4.9 上实际验证。
 - **微信与 QQ：** 按官方 OAuth 接口实现，微信和 QQ 的流程（含账号绑定）都用模拟接口测试过；尚未用真实的 AppID 走完整个流程。
 - **内置 HTTPS：** 已用 Pebble 验证 ACME 流程，尚未向正式的 Let's Encrypt 申请过证书。
+- **Agent 数据目录：** 目录布局、辅助容器的参数和脚本已测试（脚本用 `sh` 在本机运行），尚未在 Ubuntu 的 Podman 中实际运行辅助容器。暂停、恢复和两次确认删除已在浏览器中用替身容器运行时验证。
+- **init.sh：** 已通过 shellcheck；数据库步骤的 SQL 和 `.env` 写入已在本机验证；其余步骤尚未在 Ubuntu 上实际运行。
+- **宿主机安装模式：** 启动脚本已在本机对真实的 Hermes 安装运行（不经容器）：能启动 Hermes、Agent 主目录约 40 KB、不写入共享安装；尚未在 Ubuntu 的 Podman 容器中实际运行。
 - **多主机：** 调度和 SSH 隧道已测试（隧道测试使用替身 `ssh`；`hosts.py` 已用真实的 OpenSSH 客户端确认连接失败时的报错），尚未连接过真实的远程 Podman 主机。
 - **模型配置在官方镜像中的实际效果：** 启动脚本已在本机 `sh` 上验证过调用的命令和参数，但 `hermes config set model.provider custom` 等命令尚未在官方镜像中实际运行，也未确认 Hermes 网关会用它们请求你的模型服务。部署后，建议创建一个配置了模型的 Agent，确认它能正常回答。
 - **Hermes 命令：** `hermes chat -Q --continue=<名称> --create-if-missing` 依据 Hermes 源码中的参数定义编写，未在官方镜像内实际执行。如果新会话需要先完成模型配置（`hermes setup`），第一条消息会返回相应提示。
-- **未实现：** 重新启动已终止的 Agent，删除 Agent 及其数据卷，充值，合并两个都已存在的账户（可以改用账号绑定），修改已绑定的邮箱，在主机之间迁移 Agent，管理后台。
+- **未实现：** 充值，合并两个都已存在的账户（可以改用账号绑定），修改已绑定的邮箱，在主机之间迁移 Agent，管理后台。
 - **中断执行：** 用户关闭页面时，容器中正在执行的命令不会被终止，会一直运行到结束或超时（`AGENT_EXEC_TIMEOUT_SECONDS`）。

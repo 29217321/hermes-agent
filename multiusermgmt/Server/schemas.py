@@ -171,7 +171,7 @@ class AgentCreateIn(BaseModel):
 class AgentOut(BaseModel):
     id: uuid.UUID
     name: str
-    status: Literal["creating", "running", "failed", "stopped"]
+    status: Literal["creating", "running", "paused", "failed", "deleting"]
     container_name: str
     container_id: str | None
     image: str
@@ -179,10 +179,15 @@ class AgentOut(BaseModel):
     busy: bool
     created_at: datetime
     updated_at: datetime
-    stopped_at: datetime | None
+    paused_at: datetime | None
     model: ModelSummary | None = None
     # Live Podman state ("running", "exited", ...); "missing" when the container is gone, None when unknown.
     container_state: str | None = None
+
+
+class AgentDeleteIn(BaseModel):
+    # The agent's name, typed again by the user: the second confirmation of an irreversible delete.
+    confirm_name: str = Field(min_length=1, max_length=64)
 
 
 class AgentListOut(BaseModel):

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 SERVER_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVER_DIR))
 
-from agent_runtime import ContainerInfo, ExecExit, ExecOutput, RuntimeUnavailable
+from agent_runtime import ContainerInfo, ContainerMissing, ExecExit, ExecOutput, RuntimeUnavailable
 from config import Settings
 from server import create_app
 
@@ -38,7 +38,10 @@ class FakeRuntime:
         self.owners: dict[str, str] = {}
         self.containers: dict[str, ContainerInfo] = {}
         self.commands: list[tuple[str, list[str]]] = []
-        self.stopped: list[str] = []
+        self.paused: list[str] = []
+        self.resumed: list[str] = []
+        self.removed: list = []          # AgentSpecs passed to remove()
+        self.specs: dict[str, object] = {}  # container name -> AgentSpec it was provisioned with
         self.envs: dict[str, dict[str, str]] = {}  # container name -> environment it was (re)created with
         self.replaced: list[str] = []
         self.fail_provision = False
@@ -52,6 +55,7 @@ class FakeRuntime:
         if self.fail_provision:
             raise RuntimeError("image pull failed")
         self._reach(spec.host)
+        self.specs[spec.container_name] = spec
         self.hosts[spec.container_name] = spec.host
         self.envs[spec.container_name] = env
         self.containers[spec.container_name] = ContainerInfo(
@@ -78,14 +82,31 @@ class FakeRuntime:
         self._reach(host)
         assert self.hosts[container_name] == host
 
-    def stop(self, host, container_name):
+    def _set_state(self, container_name, state):
+        old = self.containers[container_name]
+        self.containers[container_name] = ContainerInfo(id=old.id, name=container_name, state=state,
+                                                        agent_id=old.agent_id)
+
+    def pause(self, host, container_name):
         if self.unavailable:
             raise RuntimeUnavailable("podman socket unreachable")
         assert self.hosts[container_name] == host
-        self.stopped.append(container_name)
-        self.containers[container_name] = ContainerInfo(
-            id=self.containers[container_name].id, name=container_name, state="exited",
-            agent_id=self.containers[container_name].agent_id)
+        self.paused.append(container_name)
+        self._set_state(container_name, "exited")
+
+    def resume(self, host, container_name):
+        if self.unavailable:
+            raise RuntimeUnavailable("podman socket unreachable")
+        if container_name not in self.containers:
+            raise ContainerMissing(container_name)
+        self.resumed.append(container_name)
+        self._set_state(container_name, "running")
+
+    def remove(self, spec):
+        if self.unavailable:
+            raise RuntimeUnavailable("podman socket unreachable")
+        self.removed.append(spec)
+        self.containers.pop(spec.container_name, None)
 
     def exec_stream(self, host, container_name, argv):
         assert self.hosts[container_name] == host

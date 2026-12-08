@@ -16,6 +16,7 @@ from podman.errors import APIError
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +24,7 @@ from agent_runtime import (BOOT_SCRIPT, STOP_TIMEOUT_SECONDS, AgentSpec, ExecExi
                            hermes_console_command)
 from podman.errors import NotFound
 from secretbox import SecretBox
-from agent_runtime import ContainerInfo, RuntimeUnavailable
+from agent_runtime import RuntimeUnavailable
 from config import ConfigError, Settings, load_settings
 from server import create_app
 
@@ -153,56 +154,102 @@ def test_agent_limit_and_insufficient_balance(env):
     assert c.get("/api/agents", headers=poor).json()["items"] == []  # the agent row rolled back with the charge
 
 
-def test_terminating_an_agent_stops_its_container_and_frees_a_slot(env):
+def test_pausing_keeps_the_container_and_data_and_resuming_brings_it_back(env):
     c, auth = env.client, register_and_verify(env)
-    ids = [c.post("/api/agents", json={"name": n}, headers=auth).json()["id"] for n in ("a", "b", "c")]
-    c.post(f"/api/agents/{ids[0]}/messages", json={"text": "hi"}, headers=auth)
-    container = c.get(f"/api/agents/{ids[0]}", headers=auth).json()["container_name"]
+    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
+    url = f"/api/agents/{agent['id']}"
+    c.post(f"{url}/messages", json={"text": "hi"}, headers=auth)
+    container = agent["container_name"]
 
     other = register_and_verify(env, "mallory@example.com")
-    assert c.post(f"/api/agents/{ids[0]}/stop", headers=other).status_code == 404
+    assert c.post(f"{url}/pause", headers=other).status_code == 404
 
-    stopped = c.post(f"/api/agents/{ids[0]}/stop", headers=auth)
-    assert stopped.status_code == 200
-    assert stopped.json()["status"] == "stopped" and stopped.json()["stopped_at"]
-    assert env.runtime.stopped == [container]
-    assert c.post(f"/api/agents/{ids[0]}/stop", headers=auth).status_code == 200  # idempotent
-    assert env.runtime.stopped == [container]
-
-    refused = c.post(f"/api/agents/{ids[0]}/messages", json={"text": "hi"}, headers=auth)
-    assert refused.json()["detail"]["code"] == "agent_stopped"
-    assert len(c.get(f"/api/agents/{ids[0]}/messages", headers=auth).json()) == 2  # transcript kept
+    paused = c.post(f"{url}/pause", headers=auth)
+    assert paused.status_code == 200 and paused.json()["status"] == "paused" and paused.json()["paused_at"]
+    assert env.runtime.paused == [container] and env.runtime.removed == []
+    assert c.post(f"{url}/pause", headers=auth).status_code == 200 and env.runtime.paused == [container]  # idempotent
+    refused = c.post(f"{url}/messages", json={"text": "hi"}, headers=auth)
+    assert refused.json()["detail"]["code"] == "agent_paused"
+    assert c.put(f"{url}/model-config", json=MODEL, headers=auth).json()["detail"]["code"] == "agent_paused"
     listed = {a["id"]: (a["status"], a["container_state"]) for a in c.get("/api/agents", headers=auth).json()["items"]}
-    assert listed[ids[0]] == ("stopped", "exited")
+    assert listed[agent["id"]] == ("paused", "exited")
+
+    resumed = c.post(f"{url}/resume", headers=auth)
+    assert resumed.status_code == 200 and resumed.json()["status"] == "running" and resumed.json()["paused_at"] is None
+    assert env.runtime.resumed == [container]
+    assert len(c.get(f"{url}/messages", headers=auth).json()) == 2  # transcript kept across the pause
+    assert c.post(f"{url}/messages", json={"text": "again"}, headers=auth).status_code == 200
+
+
+def test_paused_agents_hold_their_slot_until_deleted(env):
+    c, auth = env.client, register_and_verify(env)
+    ids = [c.post("/api/agents", json={"name": n}, headers=auth).json()["id"] for n in ("a", "b", "c")]
+    c.post(f"/api/agents/{ids[0]}/pause", headers=auth)
+    assert c.post("/api/agents", json={"name": "d"}, headers=auth).json()["detail"]["code"] == "agent_limit"
+    assert c.request("DELETE", f"/api/agents/{ids[0]}", json={"confirm_name": "a"}, headers=auth).status_code == 204
     assert c.post("/api/agents", json={"name": "d"}, headers=auth).status_code == 202
 
 
-def test_terminate_is_rolled_back_when_podman_is_unreachable(env):
+def test_deleting_an_agent_removes_its_container_data_and_transcript_after_a_second_confirmation(env):
+    c, auth = env.client, register_and_verify(env)
+    agent = c.post("/api/agents", json={"name": "研究助手"}, headers=auth).json()
+    url = f"/api/agents/{agent['id']}"
+    c.post(f"{url}/messages", json={"text": "hi"}, headers=auth)
+    spec = env.runtime.specs[agent["container_name"]]
+    assert spec.data_dir.endswith(f"/users/{spec.owner_id}/agents/{agent['id']}/hermes-home")
+
+    other = register_and_verify(env, "mallory@example.com")
+    assert c.request("DELETE", url, json={"confirm_name": "研究助手"}, headers=other).status_code == 404
+    wrong = c.request("DELETE", url, json={"confirm_name": "研究"}, headers=auth)
+    assert wrong.status_code == 400 and wrong.json()["detail"]["code"] == "confirm_name_mismatch"
+    assert c.request("DELETE", url, headers=auth).status_code == 422  # no confirmation at all
+    assert env.runtime.removed == []
+
+    env.runtime.unavailable = True
+    assert c.request("DELETE", url, json={"confirm_name": "研究助手"}, headers=auth).status_code == 503
+    assert c.get(url, headers=auth).json()["status"] == "running"  # rolled back, nothing lost
+    env.runtime.unavailable = False
+
+    assert c.request("DELETE", url, json={"confirm_name": "研究助手"}, headers=auth).status_code == 204
+    assert [s.data_dir for s in env.runtime.removed] == [spec.data_dir]
+    assert c.get(url, headers=auth).status_code == 404
+    with psycopg.connect(env.database_url) as conn:
+        assert conn.execute("SELECT count(*) FROM agent_messages").fetchone()[0] == 0
+        # The creation charge stays in the ledger, detached from the deleted agent.
+        assert conn.execute("SELECT agent_id FROM billing_records WHERE kind = 'agent_create'").fetchall() == [(None,)]
+
+
+def test_pause_is_rolled_back_when_podman_is_unreachable(env):
     c, auth = env.client, register_and_verify(env)
     agent_id = c.post("/api/agents", json={"name": "a"}, headers=auth).json()["id"]
     env.runtime.unavailable = True
-    assert c.post(f"/api/agents/{agent_id}/stop", headers=auth).status_code == 503
+    assert c.post(f"/api/agents/{agent_id}/pause", headers=auth).status_code == 503
     agent = c.get(f"/api/agents/{agent_id}", headers=auth).json()
-    assert (agent["status"], agent["stopped_at"]) == ("running", None)
+    assert (agent["status"], agent["paused_at"]) == ("running", None)
 
 
-def test_restart_revives_nothing_a_user_terminated(env):
-    """Podman 4.x (Ubuntu 24.04) keeps restart=always, so podman-restart.service revives stopped containers
+def test_restart_revives_nothing_a_user_paused_and_finishes_interrupted_deletes(env):
+    """Podman 4.x (Ubuntu 24.04) keeps restart=always, so podman-restart.service revives paused containers
     at boot; the next server start must stop them again and leave running agents alone."""
     c, auth = env.client, register_and_verify(env)
-    keep, ended = (c.post("/api/agents", json={"name": n}, headers=auth).json() for n in ("keep", "ended"))
-    c.post(f"/api/agents/{ended['id']}/stop", headers=auth)
-    revived = env.runtime.containers[ended["container_name"]]
-    env.runtime.containers[ended["container_name"]] = ContainerInfo(revived.id, revived.name, "running", revived.agent_id)
-    env.runtime.stopped.clear()
+    keep, ended, gone = (c.post("/api/agents", json={"name": n}, headers=auth).json() for n in ("keep", "ended", "gone"))
+    c.post(f"/api/agents/{ended['id']}/pause", headers=auth)
+    env.runtime._set_state(ended["container_name"], "running")
+    env.runtime.paused.clear()
+    with psycopg.connect(env.database_url) as conn:  # a delete cut short by a server stop
+        conn.execute("UPDATE agents SET status = 'deleting' WHERE id = %s", (gone["id"],))
+        conn.commit()
 
     with TestClient(create_app(env.settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)):
-        deadline = time.monotonic() + 5  # the re-stop pass runs in the background after start-up
-        while not env.runtime.stopped and time.monotonic() < deadline:
+        deadline = time.monotonic() + 5  # both passes run in the background after start-up
+        while (not env.runtime.paused or not env.runtime.removed) and time.monotonic() < deadline:
             time.sleep(0.05)
+        time.sleep(0.1)
 
-    assert env.runtime.stopped == [ended["container_name"]]
+    assert env.runtime.paused == [ended["container_name"]]
     assert env.runtime.containers[keep["container_name"]].state == "running"
+    assert [s.container_name for s in env.runtime.removed] == [gone["container_name"]]
+    assert c.get(f"/api/agents/{gone['id']}", headers=auth).status_code == 404
 
 
 BASE_ENV = {"DATABASE_URL": "postgresql://x", "JWT_SECRET": "t" * 48,
@@ -292,8 +339,8 @@ def test_model_config_is_saved_even_when_the_container_cannot_restart(env):
     assert c.get(f"/api/agents/{agent['id']}", headers=auth).json()["busy"] is False
 
     env.runtime.unavailable = False
-    c.post(f"/api/agents/{agent['id']}/stop", headers=auth)
-    assert c.put(url, json=MODEL, headers=auth).json()["detail"]["code"] == "agent_stopped"
+    c.post(f"/api/agents/{agent['id']}/pause", headers=auth)
+    assert c.put(url, json=MODEL, headers=auth).json()["detail"]["code"] == "agent_paused"
 
 
 def test_secret_box_ties_a_ciphertext_to_its_agent_and_key():
@@ -395,10 +442,15 @@ def test_podman_replace_creates_the_new_container_before_touching_the_old_one():
 
 
 @pytest.mark.parametrize("refuses_update", [False, True])
-def test_podman_stop_disables_restart_before_stopping(refuses_update):
+def test_podman_pause_disables_restart_and_resume_restores_it(refuses_update):
     calls = []
 
     class FakeContainer:
+        status = "exited"
+
+        def start(self):
+            calls.append(("start", {}))
+
         def update(self, **kwargs):
             calls.append(("update", kwargs))
             if refuses_update:  # a Podman that cannot change the restart policy of an existing container
@@ -417,9 +469,13 @@ def test_podman_stop_disables_restart_before_stopping(refuses_update):
         def close(self):
             pass
 
-    PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48), client_factory=lambda host: FakeClient()).stop("local", "hermes-x")
+    runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48), client_factory=lambda host: FakeClient())
+    runtime.pause("local", "hermes-x")
     assert calls == [("update", {"restart_policy": "no"}),
                      ("stop", {"timeout": STOP_TIMEOUT_SECONDS, "ignore": True})]
+    calls.clear()
+    runtime.resume("local", "hermes-x")
+    assert calls == [("update", {"restart_policy": "always"}), ("start", {})]
 
 
 def test_qq_sign_in_creates_one_user_and_rejects_forged_state(env):
@@ -715,10 +771,13 @@ def test_agents_are_placed_on_the_least_loaded_host_and_nothing_is_charged_when_
         assert c.get("/api/account", headers=headers).json()["balance_cents"] == balance
         assert len(c.get("/api/agents", headers=headers).json()["items"]) == 3
 
-        # Terminating an agent frees its slot on that host.
+        # A paused agent frees its host's capacity (not its data), so it can only resume when there is room.
         first = c.get("/api/agents", headers=headers).json()["items"][-1]
-        assert c.post(f"/api/agents/{first['id']}/stop", headers=headers).status_code == 200
+        assert c.post(f"/api/agents/{first['id']}/pause", headers=headers).status_code == 200
         assert env.runtime.hosts[create(c, headers, "four").json()["container_name"]] == "node-a"
+        full_host = c.post(f"/api/agents/{first['id']}/resume", headers=headers)
+        assert full_host.status_code == 503 and full_host.json()["detail"]["code"] == "no_capacity"
+        assert c.get(f"/api/agents/{first['id']}", headers=headers).json()["status"] == "paused"
 
 
 def test_draining_and_unreachable_hosts_receive_no_new_agents(env):
@@ -897,3 +956,227 @@ def test_remote_hosts_are_reached_through_a_restartable_ssh_tunnel(remote_podman
     with pytest.raises(RuntimeUnavailable, match="not configured"):
         failing.ping("node-9")
     failing.close()
+
+
+def fake_host_install(tmp_path, facts_text=None):
+    """A Hermes install laid out like the installer's: checkout, installs/<key>/facts.json, tools/python."""
+    import host_install
+
+    home = tmp_path / "hermes-home"
+    root = home / "hermes-agent"
+    root.mkdir(parents=True)
+    (root / "hermes_bootstrap.py").write_text("")
+    install = host_install.HostInstall(root, home)
+    python = install.tools_dir / "python-3.14" / "bin" / "python3"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\nprintf "%s|" "$MUM_HERMES_BOOT_PY" "$@" > "$ARGS_LOG"\n')
+    python.chmod(0o755)
+    venv = install.state_dir / "environments" / "gen1" / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").symlink_to(python)
+    install.state_dir.joinpath("facts.json").write_text(
+        facts_text or json.dumps({"packages": {"venv": {"environment": str(venv), "extras": ["all"]}}, "schema": 1},
+                                 indent=2))
+    return install, venv
+
+
+def test_host_install_is_mounted_read_only_and_hermes_runs_as_the_service_user(tmp_path):
+    import host_install
+
+    install, _ = fake_host_install(tmp_path)
+    install.check()
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, hermes_install=install,
+                        agent_env={"HERMES_HOME": "/elsewhere", "OPENROUTER_API_KEY": "k"})
+    created = {}
+
+    class FakeClient:
+        class containers:
+            @staticmethod
+            def create(image, **kwargs):
+                created.update(kwargs, image=image)
+                raise APIError("stop here")
+
+            @staticmethod
+            def get(name):
+                raise NotFound(name)
+
+        class images:
+            @staticmethod
+            def pull(*args, **kwargs):
+                pass
+
+        class volumes:
+            @staticmethod
+            def create(*args, **kwargs):
+                pass
+
+            @staticmethod
+            def get(name):
+                raise NotFound(name)
+
+        def close(self):
+            pass
+
+    spec = AgentSpec("a1", "o1", "hermes-x", "hermes-x-data", settings.container_image())
+    with pytest.raises(RuntimeUnavailable):
+        PodmanRuntime(settings, client_factory=lambda host: FakeClient()).provision(spec, {"MUM_MODEL_NAME": "m"})
+    assert created["image"] == "docker.io/library/ubuntu:24.04"
+    assert created["userns_mode"] == "keep-id" and created["cap_drop"] == ["ALL"] and created["init"] is True
+    assert {(m["source"], m["target"], m["read_only"]) for m in created["mounts"]} == {
+        (str(p.resolve()), str(p.resolve()), True) for p in (install.root, install.state_dir, install.tools_dir)}
+    assert str(install.home.resolve()) not in {m["source"] for m in created["mounts"]}  # the owner's .env stays out
+    env = created["environment"]
+    assert env["HERMES_HOME"] == env["HOME"] == "/opt/data"  # the platform's value wins over AGENT_ENV_FILE
+    assert env["OPENROUTER_API_KEY"] == "k" and env["MUM_MODEL_NAME"] == "m"
+    assert created["command"] == ["sh", "-c", host_install.PRELUDE + BOOT_SCRIPT]
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_container_launcher_starts_hermes_on_the_committed_environment(tmp_path, compact):
+    import host_install
+
+    install, venv = fake_host_install(tmp_path)
+    if compact:
+        install.state_dir.joinpath("facts.json").write_text(json.dumps(
+            {"schema": 1, "packages": {"venv": {"extras": ["all"], "environment": str(venv)}}}))
+    data = tmp_path / "data"
+    data.mkdir()
+    log = tmp_path / "args.log"
+    env = {**install.container_env(), "HOME": str(data), "MUM_LAUNCHER_DIR": str(data / "bin"),
+           "PATH": f"{data / 'bin'}:/usr/bin:/bin", "ARGS_LOG": str(log)}
+    # As the console runs it: argv straight to the launcher.
+    subprocess.run(["sh", "-c", host_install.LAUNCHER, "hermes", "chat", "--query=-x $(touch pwned)"],
+                   env=env, cwd=data, check=True)
+    assert log.read_text() == f"{host_install.BOOT_PY}|-I|-c|{host_install.BOOT_PY}|chat|--query=-x $(touch pwned)|"
+    assert not (data / "pwned").exists()
+    # As the boot script installs it: a ``hermes`` command on PATH.
+    subprocess.run(["sh", "-c", host_install.PRELUDE + 'hermes gateway run'], env=env, cwd=data, check=True)
+    assert log.read_text().endswith("|gateway|run|")
+
+
+def test_container_launcher_explains_a_missing_environment(tmp_path):
+    import host_install
+
+    install, _ = fake_host_install(tmp_path, facts_text="{}")
+    result = subprocess.run(["sh", "-c", host_install.LAUNCHER, "hermes", "chat"], env=install.container_env(),
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 127 and "hermes pm repair" in result.stderr
+
+
+def test_host_install_settings_are_checked_at_start_up(tmp_path):
+    install, venv = fake_host_install(tmp_path)
+    settings = load_settings({**TLS_ENV, "HERMES_INSTALL_DIR": str(install.root)})
+    assert settings.hermes_install.home == install.home and settings.container_image() == "docker.io/library/ubuntu:24.04"
+    with pytest.raises(ConfigError, match="not a Hermes source install"):
+        load_settings({**TLS_ENV, "HERMES_INSTALL_DIR": str(tmp_path)})
+    # An environment on an interpreter outside the mounts would not start in the container.
+    (venv / "bin" / "python").unlink()
+    (venv / "bin" / "python").symlink_to(sys.executable)
+    with pytest.raises(ConfigError, match="outside"):
+        load_settings({**TLS_ENV, "HERMES_INSTALL_DIR": str(install.root)})
+
+
+AGENT_UUID = "6f0b8a9e-0d3c-4c8e-9d6c-2f1e7b9a1c11"
+OWNER_UUID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+
+
+def test_agent_data_directory_layout_is_per_user_and_per_agent():
+    from agent_runtime import agent_data_dir, data_root_of
+
+    path = agent_data_dir("/srv/mum-data/", OWNER_UUID, AGENT_UUID)
+    assert path == f"/srv/mum-data/users/{OWNER_UUID}/agents/{AGENT_UUID}/hermes-home"
+    spec = AgentSpec(AGENT_UUID, OWNER_UUID, "hermes-x", None, "img", data_dir=path)
+    assert data_root_of(spec) == "/srv/mum-data"
+    with pytest.raises(ValueError):
+        agent_data_dir("/srv", "../../etc", AGENT_UUID)  # ids must be UUIDs: no path tricks
+
+
+def _run_helper_script(script, root, **env):
+    subprocess.run(["sh", "-c", script], check=True, env={"PATH": os.environ["PATH"], "HELPER_ROOT": str(root), **env})
+
+
+def test_data_helper_scripts_create_and_remove_one_agents_directory(tmp_path):
+    from agent_runtime import PREPARE_SCRIPT, REMOVE_SCRIPT, agent_relative_dir
+
+    rel = agent_relative_dir(OWNER_UUID, AGENT_UUID)
+    manifest = json.dumps({"agent_id": AGENT_UUID, "agent_name": "名字 $(touch pwned)"}, ensure_ascii=False)
+    common = {"AGENT_REL": rel, "OWNER_ID": OWNER_UUID}
+    # Without HOME_UID (host-install mode); with it, the container's root chowns hermes-home to the image's user.
+    _run_helper_script(PREPARE_SCRIPT, tmp_path, AGENT_MANIFEST=manifest, **common)
+    agent_dir = tmp_path / rel
+    assert (agent_dir / "hermes-home").is_dir() and json.loads((agent_dir / "agent.json").read_text()) == json.loads(manifest)
+    assert oct((agent_dir / "hermes-home").stat().st_mode & 0o777) == "0o700"
+    assert not (tmp_path / "pwned").exists()
+    sibling = tmp_path / agent_relative_dir(OWNER_UUID, "11111111-2222-4333-8444-555555555555") / "hermes-home"
+    sibling.mkdir(parents=True)
+    (agent_dir / "hermes-home" / "state.db").write_text("x")
+
+    _run_helper_script(REMOVE_SCRIPT, tmp_path, **common)
+    assert not agent_dir.exists() and sibling.is_dir()  # only this agent's directory goes
+    sibling.rmdir()
+    sibling.parent.rmdir()
+    _run_helper_script(REMOVE_SCRIPT, tmp_path, **{**common, "AGENT_REL": rel})  # idempotent; empties users/<id>
+    assert not (tmp_path / "users" / OWNER_UUID).exists()
+
+
+def test_provision_and_remove_use_the_host_directory_through_a_helper_container(tmp_path):
+    from agent_runtime import PREPARE_SCRIPT, REMOVE_SCRIPT, agent_data_dir
+
+    root = tmp_path / "data"
+    events = []
+
+    class Helper:
+        def __init__(self, kwargs):
+            self.kwargs = kwargs
+
+        def start(self):
+            events.append(("helper", self.kwargs["command"][0], self.kwargs["mounts"][0]["source"],
+                           self.kwargs["environment"].get("HOME_UID")))
+
+        def wait(self):
+            return 0
+
+        def remove(self, force):
+            events.append(("helper.remove",))
+
+    class Agent:
+        id = "cid"
+
+        def start(self):
+            events.append(("agent.start",))
+
+    class FakeClient:
+        class images:
+            @staticmethod
+            def pull(image, policy):
+                pass
+
+        class containers:
+            @staticmethod
+            def create(image, **kwargs):
+                if "entrypoint" in kwargs:
+                    assert kwargs["network_mode"] == "none" and kwargs["user"] == "0"
+                    return Helper(kwargs)
+                events.append(("agent.create", kwargs["mounts"], "volumes" in kwargs))
+                return Agent()
+
+            @staticmethod
+            def get(name):
+                raise NotFound(name)
+
+        def close(self):
+            pass
+
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, agent_data_root=str(root))
+    data_dir = agent_data_dir(str(root), OWNER_UUID, AGENT_UUID)
+    spec = AgentSpec(AGENT_UUID, OWNER_UUID, "hermes-x", None, "img", data_dir=data_dir, name="a")
+    runtime = PodmanRuntime(settings, client_factory=lambda host: FakeClient())
+    assert runtime.provision(spec, {}) == "cid"
+    assert root.is_dir() and oct(root.stat().st_mode & 0o777) == "0o700"  # the local root is created here
+    assert events[0] == ("helper", PREPARE_SCRIPT, str(root), "10000")  # image mode: owned by the image's hermes
+    assert events[2] == ("agent.create", [{"type": "bind", "source": data_dir, "target": "/opt/data",
+                                           "read_only": False}], False)
+
+    events.clear()
+    runtime.remove(spec)
+    assert events == [("helper", REMOVE_SCRIPT, str(root), None), ("helper.remove",)]

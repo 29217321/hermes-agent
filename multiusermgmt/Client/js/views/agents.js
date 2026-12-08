@@ -1,7 +1,9 @@
 // "我的 Agent 列表" and the per-agent console page.
 
 import { api } from '../api.js';
-import { confirmDialog, formatTime, h, setStatus, sleep, statusBadge, statusLine, withBusy } from '../dom.js';
+import {
+  confirmDialog, formatTime, h, setStatus, sleep, statusBadge, statusLine, typedConfirmDialog, withBusy,
+} from '../dom.js';
 import { navigate } from '../router.js';
 import { createTerminal } from '../terminal.js';
 import { modelSummaryText, openModelConfigDialog } from './model-config.js';
@@ -64,18 +66,28 @@ export function renderAgentConsole(pane, agentId) {
   const meta = h('code', { class: 'agent-container' });
   const body = h('div', { class: 'console-body' });
   const modelLine = h('span', { class: 'agent-meta' });
-  const stopButton = h('button', { class: 'btn btn-danger btn-small', type: 'button' }, '终止该 Agent');
+  const pauseButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '暂停');
+  const resumeButton = h('button', { class: 'btn btn-primary btn-small', type: 'button' }, '恢复');
+  const deleteButton = h('button', { class: 'btn btn-danger btn-small', type: 'button' }, '删除');
   const modelButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '模型配置');
-  stopButton.hidden = true;
-  modelButton.hidden = true;
+  for (const button of [pauseButton, resumeButton, deleteButton, modelButton]) button.hidden = true;
   let current = null;
 
   pane.replaceChildren(h('section', { class: 'panel panel-console' },
     h('a', { class: 'back-link', href: '#/app/agents' }, '← 我的 Agent 列表'),
     h('header', { class: 'panel-head' },
       h('div', { class: 'console-heading' }, h('div', { class: 'console-title' }, heading, badgeSlot), meta, modelLine),
-      h('div', { class: 'console-actions' }, modelButton, stopButton)),
+      h('div', { class: 'console-actions' }, modelButton, pauseButton, resumeButton, deleteButton)),
     status, body));
+
+  // Which actions the agent's state allows: running → pause; paused → resume; anything settled → delete.
+  const showActions = (agent) => {
+    badgeSlot.replaceChildren(statusBadge(agent));
+    pauseButton.hidden = agent.status !== 'running';
+    modelButton.hidden = agent.status !== 'running';
+    resumeButton.hidden = agent.status !== 'paused';
+    deleteButton.hidden = !['running', 'paused', 'failed'].includes(agent.status);
+  };
 
   modelButton.addEventListener('click', async () => {
     try {
@@ -93,26 +105,70 @@ export function renderAgentConsole(pane, agentId) {
     }
   });
 
-  const showStopped = (agent) => {
-    badgeSlot.replaceChildren(statusBadge(agent));
-    stopButton.hidden = true;
-    modelButton.hidden = true;
-    setStatus(status, `该 Agent 已于 ${formatTime(agent.stopped_at)} 终止，容器已停止。对话记录仍可查看。`, 'info');
+  const showPaused = (agent) => {
+    showActions(agent);
+    setStatus(status, `该 Agent 已于 ${formatTime(agent.paused_at)} 暂停：容器已停止，记忆、会话和配置都已保留。`
+      + '点击“恢复”继续使用。', 'info');
   };
 
-  stopButton.addEventListener('click', async () => {
+  pauseButton.addEventListener('click', async () => {
     const confirmed = await confirmDialog({
-      title: `终止「${heading.textContent}」？`,
-      body: '将停止这个 Agent 的容器，正在执行的命令会被中断，之后无法再向它发送指令。对话记录和数据卷会保留，已扣除的创建费用不退还。',
-      confirmLabel: '终止 Agent',
+      title: `暂停「${current.name}」？`,
+      body: '将停止这个 Agent 的容器，正在执行的命令会被中断。容器和 Agent 的全部数据都会保留，之后可以随时恢复。'
+        + '暂停期间仍占用你的 Agent 数量名额。',
+      confirmLabel: '暂停 Agent',
     });
     if (!confirmed || disposed) return;
-    await withBusy(stopButton, '正在终止…', async () => {
+    await withBusy(pauseButton, '正在暂停…', async () => {
       try {
-        const agent = await api(`/api/agents/${agentId}/stop`, { method: 'POST' });
+        const agent = await api(`/api/agents/${agentId}/pause`, { method: 'POST' });
         if (disposed) return;
-        showStopped(agent);
-        terminal?.lock('该 Agent 已终止。');
+        current = agent;
+        showPaused(agent);
+        terminal?.lock('该 Agent 已暂停。');
+      } catch (error) {
+        if (!disposed) setStatus(status, error.message, 'error');
+      }
+    });
+  });
+
+  resumeButton.addEventListener('click', async () => {
+    await withBusy(resumeButton, '正在恢复…', async () => {
+      try {
+        await api(`/api/agents/${agentId}/resume`, { method: 'POST' });
+        if (disposed) return;
+        terminal?.dispose();
+        terminal = null;
+        await show();
+        if (!disposed) setStatus(status, 'Agent 已恢复运行，之前的记忆和会话都在。', 'success');
+      } catch (error) {
+        if (!disposed) setStatus(status, error.message, 'error');
+      }
+    });
+  });
+
+  // Two confirmations: a warning, then the agent's name typed by hand (also checked by the server).
+  deleteButton.addEventListener('click', async () => {
+    const name = current.name;
+    const first = await confirmDialog({
+      title: `删除「${name}」？`,
+      body: '将永久删除这个 Agent 的容器，以及它的全部数据：记忆、会话、技能、配置和对话记录。此操作无法撤销。'
+        + '如果之后还想使用，请改用“暂停”。已扣除的费用不退还。',
+      confirmLabel: '继续删除',
+    });
+    if (!first || disposed) return;
+    const typed = await typedConfirmDialog({
+      title: '再次确认删除',
+      body: '删除后数据无法恢复。',
+      expected: name,
+      confirmLabel: '永久删除',
+    });
+    if (typed === null || disposed) return;
+    await withBusy(deleteButton, '正在删除…', async () => {
+      try {
+        await api(`/api/agents/${agentId}`, { method: 'DELETE', body: { confirm_name: typed } });
+        if (disposed) return;
+        navigate('/app/agents');
       } catch (error) {
         if (!disposed) setStatus(status, error.message, 'error');
       }
@@ -135,7 +191,7 @@ export function renderAgentConsole(pane, agentId) {
     if (disposed) return;
     current = agent;
     heading.textContent = agent.name;
-    badgeSlot.replaceChildren(statusBadge(agent));
+    showActions(agent);
     meta.textContent = agent.container_name;
     modelLine.textContent = modelSummaryText(agent.model);
     if (agent.status === 'creating') {
@@ -145,15 +201,17 @@ export function renderAgentConsole(pane, agentId) {
       return;
     }
     if (agent.status === 'failed') {
-      setStatus(status, `${agent.error ?? '创建失败'}。可以重新创建一个 Agent。`, 'error');
+      setStatus(status, `${agent.error ?? '创建失败'}。创建费用已退还，可以删除它后重新创建。`, 'error');
       return;
     }
-    const stopped = agent.status === 'stopped';
-    if (stopped) showStopped(agent);
+    if (agent.status === 'deleting') {
+      setStatus(status, '该 Agent 正在删除。', 'info');
+      return;
+    }
+    const paused = agent.status === 'paused';
+    if (paused) showPaused(agent);
     else setStatus(status, '');
-    stopButton.hidden = stopped;
-    modelButton.hidden = stopped;
-    terminal = createTerminal(agent, { readOnly: stopped });
+    terminal = createTerminal(agent, { readOnly: paused });
     body.replaceChildren(terminal.element);
     terminal.focus();
   };

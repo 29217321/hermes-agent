@@ -73,7 +73,8 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .badge-running { background: #dcf3e8; color: var(--success); }
 .badge-creating { background: #fff1d6; color: var(--warning); }
 .badge-failed, .badge-missing { background: #fdecea; color: var(--danger); }
-.badge-stopped, .badge-exited { background: #e9edec; color: #4d5c58; }
+.badge-paused, .badge-exited { background: #e9edec; color: #4d5c58; }
+.badge-deleting { background: #fdecea; color: var(--danger); }
 
 /* ---------- Auth ---------- */
 .auth-page {

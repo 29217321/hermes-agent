@@ -15,6 +15,22 @@ Agents can be spread over several machines (``Settings.hosts()``); every call na
 agent lives on. Remote hosts are reached through one long-lived SSH tunnel each (``SshTunnel``),
 which forwards that host's rootless Podman socket to a local socket.
 
+Two ways to provide Hermes in the container:
+
+* image mode (default): the Hermes Agent image; its init drops privileges to its ``hermes`` user.
+* host-install mode (``HERMES_INSTALL_DIR``): a plain base image plus the service user's own Hermes
+  install mounted read-only (``host_install``). The container uses ``--userns=keep-id``, so Hermes runs
+  with the service user's uid and files in the agent's volume belong to that user on the host.
+
+Agent data lives in a host directory, one per agent (``agent_data_dir``):
+
+    <data root>/users/<user id>/agents/<agent id>/agent.json     who owns it, which container uses it
+    <data root>/users/<user id>/agents/<agent id>/hermes-home/   bind-mounted as /opt/data = HERMES_HOME
+
+It is created and deleted by a short-lived helper container through the same Podman API (so remote
+hosts need no other access, and files owned by the container's subordinate uids can be removed).
+Agents created before this layout keep their named volume (``AgentSpec.volume_name``).
+
 Every method is blocking; call it from a worker thread.
 """
 
@@ -28,6 +44,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -41,6 +58,7 @@ from podman import PodmanClient
 from podman.api import stream_frames
 from podman.errors import APIError, NotFound, PodmanError
 
+import host_install
 from config import LOCAL_HOST, HostConfig, Settings
 
 logger = logging.getLogger(__name__)
@@ -48,7 +66,7 @@ logger = logging.getLogger(__name__)
 LABEL_MANAGED = "io.hermes.multiusermgmt.managed"
 LABEL_OWNER = "io.hermes.multiusermgmt.owner"
 LABEL_AGENT = "io.hermes.multiusermgmt.agent"
-AGENT_DATA_DIR = "/opt/data"
+AGENT_DATA_DIR = host_install.AGENT_DATA_DIR
 HERMES_SESSION_TITLE = "web-console"
 # Time the supervised gateway gets to shut down cleanly before Podman kills it.
 STOP_TIMEOUT_SECONDS = 20
@@ -89,9 +107,48 @@ class AgentSpec:
     agent_id: str
     owner_id: str
     container_name: str
-    volume_name: str
+    volume_name: str | None  # legacy agents only
     image: str
     host: str = LOCAL_HOST
+    data_dir: str | None = None  # host path of the agent's hermes-home (agent_data_dir)
+    name: str = ""
+
+
+HELPER_ROOT = "/agent-data"
+IMAGE_HERMES_UID = 10000  # the Hermes image's ``hermes`` user (Dockerfile: useradd -u 10000)
+
+
+def agent_relative_dir(owner_id: str, agent_id: str) -> str:
+    """``users/<user id>/agents/<agent id>``; both must be UUIDs, so the path cannot leave the data root."""
+    return f"users/{uuid.UUID(owner_id)}/agents/{uuid.UUID(agent_id)}"
+
+
+def agent_data_dir(data_root: str, owner_id: str, agent_id: str) -> str:
+    return f"{data_root.rstrip('/')}/{agent_relative_dir(owner_id, agent_id)}/hermes-home"
+
+
+def data_root_of(spec: AgentSpec) -> str:
+    """The data root a stored ``data_dir`` was created under (it may differ from today's setting)."""
+    suffix = f"/{agent_relative_dir(spec.owner_id, spec.agent_id)}/hermes-home"
+    if not spec.data_dir or not spec.data_dir.endswith(suffix):
+        raise ValueError(f"unexpected agent data directory {spec.data_dir!r}")
+    return spec.data_dir[: -len(suffix)] or "/"
+
+
+# Helper container scripts. Paths arrive as environment variables, never as script text.
+PREPARE_SCRIPT = """\
+set -eu
+dir="$HELPER_ROOT/$AGENT_REL"
+mkdir -p "$dir/hermes-home"
+chmod 700 "$HELPER_ROOT/users/$OWNER_ID" "$dir" "$dir/hermes-home"
+printf '%s\\n' "$AGENT_MANIFEST" > "$dir/agent.json"
+if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$dir/hermes-home"; fi
+"""
+REMOVE_SCRIPT = """\
+set -eu
+rm -rf "$HELPER_ROOT/$AGENT_REL"
+rmdir "$HELPER_ROOT/users/$OWNER_ID/agents" "$HELPER_ROOT/users/$OWNER_ID" 2>/dev/null || true
+"""
 
 
 @dataclass(frozen=True)
@@ -147,7 +204,9 @@ class AgentRuntime(Protocol):
     def list_containers(self, host: str, owner_id: str) -> list[ContainerInfo]: ...
     def list_managed_containers(self, host: str) -> list[ContainerInfo]: ...
     def ensure_running(self, host: str, container_name: str) -> None: ...
-    def stop(self, host: str, container_name: str) -> None: ...
+    def pause(self, host: str, container_name: str) -> None: ...
+    def resume(self, host: str, container_name: str) -> None: ...
+    def remove(self, spec: AgentSpec) -> None: ...
     def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]: ...
     def ping(self, host: str) -> None: ...
     def close(self) -> None: ...
@@ -283,10 +342,14 @@ class PodmanRuntime:
             client.close()
 
     def provision(self, spec: AgentSpec, env: dict[str, str]) -> str:
-        """Pull the image if missing, create the data volume and container, start it; returns the container id."""
+        """Pull the image if missing, create the agent's data directory and container, start it; returns the
+        container id."""
         with self._client(spec.host) as client:
             client.images.pull(spec.image, policy="missing")
-            client.volumes.create(spec.volume_name, labels=_labels(spec))
+            if spec.data_dir:
+                self._prepare_data_dir(client, spec)
+            else:
+                client.volumes.create(spec.volume_name, labels=_labels(spec))
             try:
                 container = self._create(client, spec, env, spec.container_name)
                 container.start()
@@ -319,31 +382,114 @@ class PodmanRuntime:
             new.start()
             return new.id
 
+    def _ensure_local_root(self, host: str, root: str) -> None:
+        """A unix:// host is this machine: create the data root here. A remote host must already have it."""
+        config = next(h for h in self._settings.hosts() if h.name == host)
+        if urlsplit(config.podman_url).scheme == "unix":
+            Path(root).mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def _run_helper(self, client: PodmanClient, image: str, root: str, script: str, env: dict[str, str]) -> None:
+        """Runs ``script`` as the container's root (= the service user on the host) with ``root`` at HELPER_ROOT."""
+        helper = client.containers.create(
+            image, entrypoint=["/bin/sh", "-c"], command=[script], user="0",
+            environment={"HELPER_ROOT": HELPER_ROOT, **env},
+            mounts=[{"type": "bind", "source": root, "target": HELPER_ROOT, "read_only": False}],
+            network_mode="none", security_opt=["no-new-privileges"],
+            labels={"io.hermes.multiusermgmt.helper": "true"})
+        try:
+            helper.start()
+            code = helper.wait()
+            if code != 0:
+                output = b"".join(helper.logs(stdout=True, stderr=True)).decode(errors="replace").strip()
+                raise RuntimeUnavailable(f"agent data helper exited with {code}: {output[-300:]}")
+        finally:
+            try:
+                helper.remove(force=True)
+            except (PodmanError, requests.RequestException):
+                logger.debug("removing the data helper container failed", exc_info=True)
+
+    def _prepare_data_dir(self, client: PodmanClient, spec: AgentSpec) -> None:
+        root = data_root_of(spec)
+        self._ensure_local_root(spec.host, root)
+        manifest = json.dumps({"user_id": spec.owner_id, "agent_id": spec.agent_id, "agent_name": spec.name,
+                               "host": spec.host, "container": spec.container_name,
+                               "hermes_home": spec.data_dir, "mounted_at": AGENT_DATA_DIR,
+                               "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                              ensure_ascii=False)
+        env = {"AGENT_REL": agent_relative_dir(spec.owner_id, spec.agent_id), "OWNER_ID": spec.owner_id,
+               "AGENT_MANIFEST": manifest}
+        if self._settings.hermes_install is None:
+            # Image mode: Hermes runs as the image's hermes user; host-install mode runs as the service user.
+            env["HOME_UID"] = str(IMAGE_HERMES_UID)
+        self._run_helper(client, spec.image, root, PREPARE_SCRIPT, env)
+
     def _create(self, client: PodmanClient, spec: AgentSpec, env: dict[str, str], name: str):
         s = self._settings
+        options: dict = {"mounts": []}
+        script = BOOT_SCRIPT
+        if s.hermes_install is not None:
+            # Platform variables last: neither AGENT_ENV_FILE nor a model config may move the install.
+            env = {**env, **s.hermes_install.container_env()}
+            script = host_install.PRELUDE + BOOT_SCRIPT
+            options = {"mounts": s.hermes_install.mounts(), "userns_mode": "keep-id", "init": True,
+                       "cap_drop": ["ALL"], "working_dir": AGENT_DATA_DIR}
+        if spec.data_dir:
+            options["mounts"] = [*options["mounts"], {"type": "bind", "source": spec.data_dir,
+                                                       "target": AGENT_DATA_DIR, "read_only": False}]
+        else:
+            options["volumes"] = {spec.volume_name: {"bind": AGENT_DATA_DIR, "mode": "rw"}}
+        if not options["mounts"]:
+            del options["mounts"]
         return client.containers.create(
             spec.image,
-            command=["sh", "-c", BOOT_SCRIPT],
+            command=["sh", "-c", script],
             name=name,
             hostname="hermes-agent",
             labels=_labels(spec),
             environment={**s.agent_env, **env},
-            volumes={spec.volume_name: {"bind": AGENT_DATA_DIR, "mode": "rw"}},
             restart_policy={"Name": "always"},
             mem_limit=s.agent_memory_limit,
             nano_cpus=int(s.agent_cpus * 1_000_000_000),
             pids_limit=s.agent_pids_limit,
             security_opt=["no-new-privileges"],
+            **options,
         )
 
     def _remove_quietly(self, client: PodmanClient, spec: AgentSpec) -> None:
-        """Best-effort cleanup after a failed create, so a retry does not hit name conflicts."""
-        for remove in (lambda: client.containers.get(spec.container_name).remove(force=True),
-                       lambda: client.volumes.get(spec.volume_name).remove(force=True)):
+        """Best-effort cleanup after a failed create, so a retry does not hit name conflicts. A data
+        directory is kept: deleting the agent removes it."""
+        removals = [lambda: client.containers.get(spec.container_name).remove(force=True)]
+        if spec.volume_name:
+            removals.append(lambda: client.volumes.get(spec.volume_name).remove(force=True))
+        for remove in removals:
             try:
                 remove()
             except (PodmanError, requests.RequestException):
                 logger.debug("cleanup after failed provisioning of %s", spec.container_name, exc_info=True)
+
+    def remove(self, spec: AgentSpec) -> None:
+        """Delete the agent for good: its container (and an interrupted swap's), its volume or data directory.
+        Idempotent: parts already gone are skipped."""
+        with self._client(spec.host) as client:
+            for name in (spec.container_name, f"{spec.container_name}-next"):
+                try:
+                    client.containers.get(name).remove(force=True)
+                except NotFound:
+                    pass
+            if spec.volume_name:
+                try:
+                    client.volumes.get(spec.volume_name).remove(force=True)
+                except NotFound:
+                    pass
+            if spec.data_dir:
+                root = data_root_of(spec)
+                config = next(h for h in self._settings.hosts() if h.name == spec.host)
+                if urlsplit(config.podman_url).scheme == "unix" and not Path(root).is_dir():
+                    return  # nothing was ever written here
+                client.images.pull(spec.image, policy="missing")
+                self._run_helper(client, spec.image, root, REMOVE_SCRIPT,
+                                 {"AGENT_REL": agent_relative_dir(spec.owner_id, spec.agent_id),
+                                  "OWNER_ID": spec.owner_id})
 
     def list_containers(self, host: str, owner_id: str) -> list[ContainerInfo]:
         return self._list(host, [f"{LABEL_MANAGED}=true", f"{LABEL_OWNER}={owner_id}"])
@@ -369,12 +515,17 @@ class PodmanRuntime:
             if container.status != "running":
                 container.start()
 
-    def stop(self, host: str, container_name: str) -> None:
-        """Stop the container for good. Idempotent: an already stopped container is left as it is.
+    def restart(self, host: str, container_name: str) -> None:
+        """Restart a running container, e.g. so it runs the host's Hermes after ``hermes update``."""
+        with self._client(host) as client:
+            client.containers.get(container_name).restart(timeout=STOP_TIMEOUT_SECONDS)
+
+    def pause(self, host: str, container_name: str) -> None:
+        """Stop the container, keeping it and the agent's data. Idempotent.
 
         The restart policy is dropped first so ``podman-restart.service`` does not revive it at boot.
         Podman 4.x (Ubuntu 24.04) cannot change it on an existing container; there the server's
-        start-up pass (``agents_routes.stop_terminated_containers``) stops revived containers again.
+        start-up pass (``agents_routes.stop_paused_containers``) stops revived containers again.
         """
         with self._client(host) as client:
             container = client.containers.get(container_name)
@@ -385,10 +536,24 @@ class PodmanRuntime:
                             container_name, exc_info=True)
             container.stop(timeout=STOP_TIMEOUT_SECONDS, ignore=True)
 
+    def resume(self, host: str, container_name: str) -> None:
+        """Start a paused container again, restoring ``restart=always``."""
+        with self._client(host) as client:
+            container = client.containers.get(container_name)
+            try:
+                container.update(restart_policy="always")
+            except (APIError, PodmanError):
+                logger.info("Podman kept the restart policy of %s", container_name, exc_info=True)
+            if container.status != "running":
+                container.start()
+
     def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]:
         """Run ``argv`` in the container, yielding output as it arrives, then one ``ExecExit``."""
         timeout = self._settings.agent_exec_timeout_seconds
         deadline = time.monotonic() + timeout
+        if self._settings.hermes_install is not None and argv[:1] == ["hermes"]:
+            # Not the launcher file in the agent's volume: the user can change that one.
+            argv = ["sh", "-c", host_install.LAUNCHER, "hermes", *argv[1:]]
         with self._client(host) as client:
             api = client.api
             created = api.post(f"/containers/{container_name}/exec", data=json.dumps(

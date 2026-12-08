@@ -140,10 +140,10 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   if (agent.busy) state.textContent = '上一条命令可能仍在执行';
 
   // Read-only: the transcript stays visible, the input line goes away.
-  function lock(notice) {
+  function lock(notice, label = '已暂停') {
     controller?.abort();
     form.hidden = true;
-    state.textContent = '已终止';
+    state.textContent = label;
     state.classList.remove('busy');
     if (notice) append(h('div', { class: 'term-entry term-muted' }, notice));
   }
