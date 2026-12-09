@@ -1136,6 +1136,9 @@ def test_provision_and_remove_use_the_host_directory_through_a_helper_container(
         def wait(self):
             return 0
 
+        def logs(self, **kwargs):
+            return iter([b""])
+
         def remove(self, force):
             events.append(("helper.remove",))
 
@@ -1180,3 +1183,127 @@ def test_provision_and_remove_use_the_host_directory_through_a_helper_container(
     events.clear()
     runtime.remove(spec)
     assert events == [("helper", REMOVE_SCRIPT, str(root), None), ("helper.remove",)]
+
+
+def _probe_client(events, *, root_ok=True, hermes_output="Hermes Agent v0.23.5 (2026.9.24)\nUp to date", rootless=True):
+    class Helper:
+        def __init__(self, kwargs):
+            self.kwargs = kwargs
+
+        def start(self):
+            events.append(self.kwargs)
+
+        def wait(self):
+            if self.kwargs["mounts"] and self.kwargs["mounts"][-1].get("target") == "/agent-data":
+                return 0 if root_ok else 1
+            return 0
+
+        def logs(self, **kwargs):
+            if self.kwargs.get("userns_mode") == "keep-id":
+                return iter([hermes_output.encode()])
+            return iter([b"" if root_ok else b"statfs: no such file or directory"])
+
+        def remove(self, force):
+            pass
+
+    class FakeClient:
+        @staticmethod
+        def info():
+            return {"version": {"Version": "4.9.3"}, "host": {"security": {"rootless": rootless}, "memTotal": 16 * 1024**3,
+                                                              "cpus": 8, "cgroupManager": "systemd"}}
+
+        class images:
+            @staticmethod
+            def pull(image, policy):
+                events.append(("pull", image))
+
+        class containers:
+            @staticmethod
+            def create(image, **kwargs):
+                return Helper(kwargs)
+
+        def close(self):
+            pass
+
+    return FakeClient
+
+
+def test_probe_checks_podman_the_data_root_and_the_hermes_install_on_the_target_host(tmp_path):
+    from agent_runtime import PROBE_HERMES_SCRIPT
+    from config import HostConfig
+
+    install, _ = fake_host_install(tmp_path)
+    node = HostConfig("node-2", "ssh://z@10.0.0.12/run/user/1001/podman/podman.sock", max_agents=4,
+                      data_root="/srv/node2-data")
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, hermes_install=install, agent_hosts=(node,))
+    events = []
+    facts = PodmanRuntime(settings, client_factory=lambda host: _probe_client(events)()).probe("node-2")
+    assert facts["podman"] == "4.9.3" and facts["mem_total"] == 16 * 1024**3 and facts["data_root"] == "/srv/node2-data"
+    assert facts["hermes"] == "Hermes Agent v0.23.5 (2026.9.24)"
+    root_check, hermes_check = events[1], events[2]
+    assert root_check["mounts"] == [{"type": "bind", "source": "/srv/node2-data", "target": "/agent-data", "read_only": False}]
+    assert hermes_check["userns_mode"] == "keep-id" and hermes_check["command"] == [PROBE_HERMES_SCRIPT]
+    assert {m["source"] for m in hermes_check["mounts"]} == {m["source"] for m in install.mounts()}
+
+    with pytest.raises(RuntimeUnavailable, match="data root /srv/node2-data is missing"):
+        PodmanRuntime(settings, client_factory=lambda host: _probe_client([], root_ok=False)()).probe("node-2")
+    with pytest.raises(RuntimeUnavailable, match="not rootless"):
+        PodmanRuntime(settings, client_factory=lambda host: _probe_client([], rootless=False)()).probe("node-2")
+
+
+def test_probe_hermes_script_asks_only_for_the_version(tmp_path):
+    from agent_runtime import PROBE_HERMES_SCRIPT
+
+    install, _ = fake_host_install(tmp_path)
+    log = tmp_path / "args.log"
+    subprocess.run(["sh", "-c", PROBE_HERMES_SCRIPT], check=True,
+                   env={**install.container_env(), "ARGS_LOG": str(log), "PATH": "/usr/bin:/bin"})
+    assert log.read_text().endswith("|--version|")  # never an interactive `hermes` without arguments
+
+
+def test_max_agents_suggestion_reserves_memory_for_the_host():
+    import hosts
+
+    assert hosts.parse_size("2g") == 2 * 1024**3 and hosts.parse_size("512M") == 512 * 1024**2
+    assert hosts.parse_size("1.5g") == int(1.5 * 1024**3)
+    assert hosts.suggest_max_agents(16 * 1024**3, "2g") == 7
+    assert hosts.suggest_max_agents(2 * 1024**3, "2g") == 1  # always at least one
+
+
+def test_add_host_creates_the_hosts_file_with_this_machine_first(tmp_path, monkeypatch, capsys):
+    import hosts
+    from config import ConfigError
+
+    hosts_file = tmp_path / "hosts.json"
+    monkeypatch.setenv("AGENT_HOSTS_FILE", str(hosts_file))
+    probed = []
+
+    def fake_probe(settings, host):
+        probed.append(host.name)
+        return {"podman": "4.9.3", "cgroup_manager": "systemd", "cpus": 4, "mem_total": 8 * 1024**3,
+                "image": "img", "data_root": host.data_root or settings.agent_data_root, "hermes": None}
+
+    monkeypatch.setattr(hosts, "probe_host", fake_probe)
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, podman_url="unix:///run/user/1000/podman/podman.sock")
+    url = "ssh://zhengc@10.0.0.12/run/user/1001/podman/podman.sock"
+    assert hosts.add_host(settings, "node-2", url, max_agents=None, data_root="/home/zhengc/multiusermgmt_data",
+                          identity=None, local_max_agents=None) == 0
+    document = json.loads(hosts_file.read_text())
+    assert document == {"hosts": [
+        {"name": "local", "podman_url": "unix:///run/user/1000/podman/podman.sock", "max_agents": 3},
+        {"name": "node-2", "podman_url": url, "max_agents": 3, "data_root": "/home/zhengc/multiusermgmt_data"}]}
+    assert probed == ["local", "node-2"]
+    assert hosts.load_hosts_file(hosts_file)[1].data_root == "/home/zhengc/multiusermgmt_data"
+
+    probed.clear()
+    with pytest.raises(ConfigError, match="already"):
+        hosts.add_host(settings, "node-2", url.replace("12", "13"), max_agents=2, data_root=None, identity=None,
+                       local_max_agents=None)
+    with pytest.raises(ConfigError, match="absolute"):
+        hosts.add_host(settings, "node-3", url.replace("12", "13"), max_agents=2, data_root="relative/dir",
+                       identity=None, local_max_agents=None)
+    with pytest.raises(ConfigError, match="ssh://user@host"):
+        hosts.add_host(settings, "node-3", "ssh://10.0.0.13/x.sock", max_agents=2, data_root=None, identity=None,
+                       local_max_agents=None)
+    assert probed == []  # invalid entries never reach the network
+    assert json.loads(hosts_file.read_text()) == document

@@ -144,6 +144,8 @@ chmod 700 "$HELPER_ROOT/users/$OWNER_ID" "$dir" "$dir/hermes-home"
 printf '%s\\n' "$AGENT_MANIFEST" > "$dir/agent.json"
 if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$dir/hermes-home"; fi
 """
+# ``hermes --version`` through the host-install launcher (which execs with "$@").
+PROBE_HERMES_SCRIPT = "set -- --version\n" + host_install.LAUNCHER
 REMOVE_SCRIPT = """\
 set -eu
 rm -rf "$HELPER_ROOT/$AGENT_REL"
@@ -209,6 +211,7 @@ class AgentRuntime(Protocol):
     def remove(self, spec: AgentSpec) -> None: ...
     def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]: ...
     def ping(self, host: str) -> None: ...
+    def probe(self, host: str) -> dict: ...
     def close(self) -> None: ...
 
 
@@ -388,20 +391,28 @@ class PodmanRuntime:
         if urlsplit(config.podman_url).scheme == "unix":
             Path(root).mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    def _run_helper(self, client: PodmanClient, image: str, root: str, script: str, env: dict[str, str]) -> None:
-        """Runs ``script`` as the container's root (= the service user on the host) with ``root`` at HELPER_ROOT."""
+    def _run_helper(self, client: PodmanClient, image: str, root: str | None, script: str, env: dict[str, str],
+                    *, mounts: list[dict] | None = None, keep_id: bool = False) -> str:
+        """Runs ``script`` in a throw-away container without network; returns its output, raises on failure.
+
+        By default as the container's root (= the service user on the host) with ``root`` at HELPER_ROOT;
+        ``keep_id`` runs it as the service user's uid instead, like a host-install agent."""
+        options: dict = {"userns_mode": "keep-id"} if keep_id else {"user": "0"}
+        all_mounts = list(mounts or [])
+        if root is not None:
+            all_mounts.append({"type": "bind", "source": root, "target": HELPER_ROOT, "read_only": False})
         helper = client.containers.create(
-            image, entrypoint=["/bin/sh", "-c"], command=[script], user="0",
-            environment={"HELPER_ROOT": HELPER_ROOT, **env},
-            mounts=[{"type": "bind", "source": root, "target": HELPER_ROOT, "read_only": False}],
+            image, entrypoint=["/bin/sh", "-c"], command=[script],
+            environment={"HELPER_ROOT": HELPER_ROOT, **env}, mounts=all_mounts,
             network_mode="none", security_opt=["no-new-privileges"],
-            labels={"io.hermes.multiusermgmt.helper": "true"})
+            labels={"io.hermes.multiusermgmt.helper": "true"}, **options)
         try:
             helper.start()
             code = helper.wait()
+            output = b"".join(helper.logs(stdout=True, stderr=True)).decode(errors="replace").strip()
             if code != 0:
-                output = b"".join(helper.logs(stdout=True, stderr=True)).decode(errors="replace").strip()
-                raise RuntimeUnavailable(f"agent data helper exited with {code}: {output[-300:]}")
+                raise RuntimeUnavailable(f"helper container exited with {code}: {output[-300:]}")
+            return output
         finally:
             try:
                 helper.remove(force=True)
@@ -497,6 +508,41 @@ class PodmanRuntime:
     def list_managed_containers(self, host: str) -> list[ContainerInfo]:
         """Every container this platform created on ``host``, across all users."""
         return self._list(host, [f"{LABEL_MANAGED}=true"])
+
+    def probe(self, host: str) -> dict:
+        """Everything an agent on ``host`` needs, checked through that host's Podman API (and tunnel):
+        rootless Podman, the agent image, the data root and, in host-install mode, the Hermes install.
+        Raises RuntimeUnavailable naming the first problem. Used before a host is added (hosts.py)."""
+        s = self._settings
+        image = s.container_image()
+        root = s.data_root(host)
+        with self._client(host) as client:
+            info = client.info()
+            facts = {"podman": info["version"]["Version"], "rootless": info["host"]["security"]["rootless"],
+                     "mem_total": info["host"]["memTotal"], "cpus": info["host"]["cpus"],
+                     "cgroup_manager": info["host"].get("cgroupManager"), "image": image, "data_root": root,
+                     "hermes": None}
+            if not facts["rootless"]:
+                raise RuntimeUnavailable(f"Podman on host {host} is not rootless")
+            client.images.pull(image, policy="missing")
+            try:
+                self._run_helper(client, image, root, 'test -d "$HELPER_ROOT" && test -w "$HELPER_ROOT"', {})
+            except RuntimeUnavailable as exc:
+                raise RuntimeUnavailable(f"data root {root} is missing or not writable on host {host}; "
+                                         f"create it there (mkdir -m 700 {root}): {exc}") from None
+            if s.hermes_install is not None:
+                # Starts Hermes like an agent would (keep-id, read-only install), on a scratch home.
+                env = {**s.hermes_install.container_env(), "HOME": "/tmp/probe", "HERMES_HOME": "/tmp/probe",
+                       "HERMES_INSTALL_STATE_DIR": "/tmp/probe/.state"}
+                try:
+                    output = self._run_helper(client, image, None, PROBE_HERMES_SCRIPT, env,
+                                              mounts=s.hermes_install.mounts(), keep_id=True)
+                except RuntimeUnavailable as exc:
+                    raise RuntimeUnavailable(f"the Hermes install {s.hermes_install.root} does not start on host "
+                                             f"{host} (install the same version at the same path): {exc}") from None
+                lines = output.splitlines()
+                facts["hermes"] = next((line for line in lines if line.startswith("Hermes Agent")), lines[0] if lines else "")
+        return facts
 
     def ping(self, host: str) -> None:
         with self._client(host) as client:

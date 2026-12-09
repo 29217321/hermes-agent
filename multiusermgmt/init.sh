@@ -5,15 +5,22 @@
 # (apt, subuid/subgid, linger, cgroup delegation, sysctl, firewall, PostgreSQL role) and does everything
 # else as you. Without sudo it still checks everything and prints what an administrator must run.
 #
-#   ./init.sh                       # install / configure what is missing, then check everything
+# Two roles. The master runs the web service, its database and (as host "local") agents; a slave only
+# runs agent containers, which the master drives through an SSH tunnel to the slave's Podman API socket.
+#
+#   ./init.sh                       # master: install / configure what is missing, then check everything
 #   ./init.sh --check               # check only; change nothing (exit 1 if anything needs fixing)
 #   ./init.sh --mode image          # agents run the Hermes Agent image instead of your Hermes install
 #   ./init.sh --no-service          # do not install / start the hermes-mum systemd user service
 #   ./init.sh --yes                 # no questions: keep or generate the database settings
+#   ./init.sh --role slave --master-key 'ssh-ed25519 AAAA... hermes-mum@master'   [--data-root DIR]
+#                                   # slave: rootless Podman + data root + the master's key; prints step 3
+#   ./init.sh --add-slave NAME ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock [--data-root DIR]
+#                                   # master: trust and probe the slave, add it to hosts.json, restart
 #
-# The last step creates the PostgreSQL database: it asks for the database name (default multiusermgmt),
-# the database user and its password. Safe to run again: every step checks first and only changes what is
-# missing. Existing values in Server/.env are never overwritten (except DATABASE_URL, when you change it).
+# The master's last step creates the PostgreSQL database: it asks for the database name (default
+# multiusermgmt), the database user and its password. Safe to run again: every step checks first and only
+# changes what is missing. Existing values in Server/.env are never overwritten (except DATABASE_URL).
 set -Eeuo pipefail
 
 # ---------------------------------------------------------------------------------------------------
@@ -39,18 +46,25 @@ HERMES_IMAGE_DEFAULT="docker.io/nousresearch/hermes-agent:latest"
 APT_PACKAGES=(
   systemd dbus-user-session                       # user systemd instance + user D-Bus (systemctl --user)
   podman uidmap slirp4netns passt catatonit       # rootless Podman, its user namespaces, networking, --init
-  postgresql postgresql-contrib
-  python3 python3-venv python3-pip
-  git curl ca-certificates
+  python3 curl ca-certificates
 )
+MASTER_PACKAGES=(postgresql postgresql-contrib python3-venv python3-pip git openssh-client)
+SLAVE_PACKAGES=(openssh-server)                   # the master reaches this host's Podman socket over SSH
+SLAVE_KEY_DEFAULT="$HOME/.ssh/hermes_nodes"       # the master's key for its slaves
 
 CHECK_ONLY=0
 INSTALL_SERVICE=1
 ASSUME_YES=0
 MODE=""                  # host | image; default: host when a Hermes install is found
 HERMES_DIR=""
+ROLE=master
+MASTER_KEY=""
+DATA_ROOT_ARG=""
+ADD_SLAVE_NAME=""
+ADD_SLAVE_URL=""
+MAX_AGENTS_ARG=""
 
-usage() { sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -59,12 +73,23 @@ while [ $# -gt 0 ]; do
     --yes|-y) ASSUME_YES=1 ;;
     --mode) MODE="${2:-}"; shift ;;
     --hermes-dir) HERMES_DIR="${2:-}"; shift ;;
+    --role) ROLE="${2:-}"; shift ;;
+    --master-key) MASTER_KEY="${2:-}"; shift ;;
+    --master-key-file) MASTER_KEY="$(cat "${2:?}")"; shift ;;
+    --data-root) DATA_ROOT_ARG="${2:-}"; shift ;;
+    --add-slave) ADD_SLAVE_NAME="${2:-}"; ADD_SLAVE_URL="${3:-}"; shift 2 ;;
+    --max-agents) MAX_AGENTS_ARG="${2:-}"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
 done
 case "$MODE" in ""|host|image) ;; *) echo "--mode must be host or image" >&2; exit 2 ;; esac
+case "$ROLE" in master|slave) ;; worker) ROLE=slave ;; *) echo "--role must be master or slave" >&2; exit 2 ;; esac
+if [ -n "$ADD_SLAVE_NAME" ] && { [ -z "$ADD_SLAVE_URL" ] || [ "$ROLE" != master ]; }; then
+  echo "--add-slave NAME SSH_URL runs on the master" >&2; exit 2
+fi
+if [ "$ROLE" = slave ]; then APT_PACKAGES+=("${SLAVE_PACKAGES[@]}"); else APT_PACKAGES+=("${MASTER_PACKAGES[@]}"); fi
 INTERACTIVE=0
 if [ "$ASSUME_YES" = 0 ] && [ "$CHECK_ONLY" = 0 ] && [ -t 0 ] && { : </dev/tty; } 2>/dev/null; then INTERACTIVE=1; fi
 
@@ -164,11 +189,89 @@ case "$SUDO_STATE" in
   ask) ok "sudo available (member of a sudo group; you will be asked for your password once)";;
   no)  warn "no sudo rights: system-wide steps are checked, and the commands an administrator must run are listed at the end";;
 esac
-info "Needs root once: apt packages, subuid/subgid, loginctl enable-linger, cgroup delegation, sysctl for ports < 1024,"
-info "ufw rules, PostgreSQL role/database. Runs as $ME: Podman, podman.socket, podman-restart.service, the service."
+info "Role: $ROLE. Needs root once: apt packages, subuid/subgid, loginctl enable-linger, cgroup delegation,"
+if [ "$ROLE" = master ]; then
+  info "sysctl for ports < 1024, ufw rules, PostgreSQL role/database. Runs as $ME: Podman, podman.socket,"
+  info "podman-restart.service, the web service."
+else
+  info "sshd settings, ufw rule for SSH. Runs as $ME: Podman, podman.socket, podman-restart.service,"
+  info "the data root, the master's key in ~/.ssh/authorized_keys. No web service and no database here."
+fi
 if [ "$SUDO_STATE" != no ]; then
   warn "$ME can use sudo. Web users run arbitrary commands in their agents; a container escape would get $ME's rights. Fine for testing; for production use a dedicated user without sudo."
 fi
+finish() {
+  section "Summary"
+  if [ "${#ADMIN_STEPS[@]}" -gt 0 ]; then
+    printf '  %sAn administrator must run these for %s, then run ./init.sh again:%s\n' "$Y" "$ME" "$N"
+    for step in "${ADMIN_STEPS[@]}"; do info "- $step"; done
+  fi
+  if [ "$PROBLEMS" -eq 0 ]; then
+    printf '  %s✓ %s%s (%d warning(s)).\n' "$G" "$1" "$N" "$WARNINGS"
+    shift
+    for line in "$@"; do info "$line"; done
+    exit 0
+  fi
+  printf '  %s✗ %d problem(s)%s, %d warning(s).' "$R" "$PROBLEMS" "$N" "$WARNINGS"
+  [ "$CHECK_ONLY" = 1 ] && printf ' Run ./init.sh without --check to fix what it can.'
+  printf '\n'
+  exit 1
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Master: add a slave host (./init.sh --add-slave NAME URL), then stop
+# ---------------------------------------------------------------------------------------------------
+if [ -n "$ADD_SLAVE_NAME" ]; then
+  section "Add slave host '$ADD_SLAVE_NAME'"
+  [ -x "$VENV/bin/python" ] && [ -f "$ENV_FILE" ] || die "set up the master first: ./init.sh"
+  [ "$CHECK_ONLY" = 0 ] || die "--add-slave changes the configuration; it has no --check mode"
+  read -r _ SL_HOST SL_PORT < <("$VENV/bin/python" -c 'import sys; from urllib.parse import urlsplit
+u = urlsplit(sys.argv[1])
+if u.scheme != "ssh" or not (u.username and u.hostname and u.path.endswith(".sock")): sys.exit(1)
+print(u.username, u.hostname, u.port or 22)' "$ADD_SLAVE_URL") || die "the URL must look like ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock"
+  SL_SPEC="$SL_HOST"; [ "$SL_PORT" = 22 ] || SL_SPEC="[$SL_HOST]:$SL_PORT"
+  [ -f "$SLAVE_KEY_DEFAULT" ] || die "no $SLAVE_KEY_DEFAULT yet: run ./init.sh once on this master"
+  ok "SSH key $SLAVE_KEY_DEFAULT"
+
+  # The tunnel insists on a known host key (StrictHostKeyChecking=yes); trust it once, after a fingerprint check.
+  if ssh-keygen -F "$SL_SPEC" >/dev/null 2>&1; then
+    ok "host key of $SL_SPEC already in ~/.ssh/known_hosts"
+  else
+    keys="$(ssh-keyscan -T 10 -p "$SL_PORT" -t ed25519,ecdsa,rsa "$SL_HOST" 2>/dev/null || true)"
+    [ -n "$keys" ] || die "cannot reach SSH on $SL_HOST:$SL_PORT"
+    info "host key fingerprints offered by $SL_HOST:"
+    while read -r line; do info "  $line"; done < <(ssh-keygen -lf - <<<"$keys")
+    info "compare on the slave: for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf \$k; done"
+    if [ "$INTERACTIVE" = 1 ]; then
+      [[ "$(ask "Do they match the slave's own fingerprints? (y/n)" n)" =~ ^[Yy] ]] || die "not trusted; nothing changed"
+    else
+      warn "--yes: trusting the host key without a fingerprint check"
+    fi
+    mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
+    printf '%s\n' "$keys" >> "$HOME/.ssh/known_hosts"; chmod 600 "$HOME/.ssh/known_hosts"
+    ok "host key of $SL_SPEC added to ~/.ssh/known_hosts"
+  fi
+
+  args=(--add-host "$ADD_SLAVE_NAME" "$ADD_SLAVE_URL" --identity "$SLAVE_KEY_DEFAULT")
+  [ -z "$DATA_ROOT_ARG" ] || args+=(--data-root "$DATA_ROOT_ARG")
+  [ -z "$MAX_AGENTS_ARG" ] || args+=(--max-agents "$MAX_AGENTS_ARG")
+  info "→ probe the slave through its SSH tunnel and add it (Server/hosts.py ${args[*]})"
+  if (cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py "${args[@]}"); then
+    ok "slave '$ADD_SLAVE_NAME' added"
+    [ -n "$(env_get AGENT_HOSTS_FILE)" ] || env_set AGENT_HOSTS_FILE hosts.json
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}"
+    if systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null; then
+      systemctl --user restart "$UNIT_NAME" && ok "restarted $UNIT_NAME: new agents may now be placed on '$ADD_SLAVE_NAME'"
+    else
+      info "start the service to use it: systemctl --user start $UNIT_NAME"
+    fi
+    (cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py) || true
+  else
+    bad "slave '$ADD_SLAVE_NAME' was not added (see above); fix it on the slave and run this again"
+  fi
+  finish "slave added" "Status of all hosts: (cd Server && .venv/bin/python hosts.py)"
+fi
+
 # ---------------------------------------------------------------------------------------------------
 # 1. Operating system and systemd
 # ---------------------------------------------------------------------------------------------------
@@ -345,6 +448,89 @@ if podman image exists "$IMAGE" 2>/dev/null; then
     got="$(podman run --rm --memory=64m --cpus=0.5 --pids-limit=64 --entrypoint=true "$IMAGE" 2>&1 && echo ok || true)"
     if [ "$got" = ok ]; then ok "test container ran with resource limits"; else bad "test container failed: $got"; fi
   fi
+fi
+
+# ---------------------------------------------------------------------------------------------------
+# Slave: data root, sshd, the master's key; then print the command for the master
+# ---------------------------------------------------------------------------------------------------
+if [ "$ROLE" = slave ]; then
+  section "Agent data directory"
+  DATA_ROOT="${DATA_ROOT_ARG:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
+  case "$DATA_ROOT" in /*) ;; *) die "--data-root must be an absolute path" ;; esac
+  if [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ]; then ok "$DATA_ROOT (owned by $ME)"
+  else fix "mkdir -m 700 $DATA_ROOT" mkdir -p -m 700 "$DATA_ROOT" && ok "created $DATA_ROOT" || true; fi
+  if [ -d "$DATA_ROOT" ] && [ "$(stat -c %a "$DATA_ROOT")" != 700 ]; then
+    fix "chmod 700 $DATA_ROOT" chmod 700 "$DATA_ROOT" && ok "permissions set to 700" || true
+  fi
+
+  section "SSH server (the master's way in)"
+  if systemctl is-active --quiet ssh.socket 2>/dev/null || systemctl is-active --quiet ssh 2>/dev/null; then
+    ok "sshd is running"
+  else
+    start_ssh() { need_sudo || return 1; sudo systemctl enable --now ssh; }
+    fix "sudo systemctl enable --now ssh" start_ssh && ok "sshd started" || true
+  fi
+  SSH_PORT=22
+  CURRENT_STEP="sudo sshd -T (read the effective sshd settings)"
+  if need_sudo; then
+    sshd_settings="$(sudo sshd -T -C "user=$ME,host=master,addr=127.0.0.1" 2>/dev/null || true)"
+    SSH_PORT="$(awk '$1 == "port" {print $2; exit}' <<<"$sshd_settings")"; SSH_PORT="${SSH_PORT:-22}"
+    streamlocal="$(awk '$1 == "allowstreamlocalforwarding" {print $2}' <<<"$sshd_settings")"
+    disabled="$(awk '$1 == "disableforwarding" {print $2}' <<<"$sshd_settings")"
+    if [[ "$streamlocal" =~ ^(yes|all|local)$ ]] && [ "$disabled" != yes ]; then
+      ok "sshd allows forwarding Unix sockets for $ME (AllowStreamLocalForwarding $streamlocal)"
+    else
+      allow_streamlocal() {
+        need_sudo || return 1
+        printf 'Match User %s\n    AllowStreamLocalForwarding local\n    DisableForwarding no\n' "$ME" \
+          | sudo tee /etc/ssh/sshd_config.d/50-hermes-mum.conf >/dev/null
+        sudo sshd -t && sudo systemctl reload ssh
+      }
+      fix "allow Unix socket forwarding for $ME (/etc/ssh/sshd_config.d/50-hermes-mum.conf)" allow_streamlocal \
+        && ok "sshd now allows it" || true
+    fi
+    if command -v ufw >/dev/null && grep -q 'Status: active' <<<"$(sudo ufw status 2>/dev/null || true)"; then
+      if grep -qE "^($SSH_PORT(/tcp)?|OpenSSH)[[:space:]]+ALLOW" <<<"$(sudo ufw status)"; then ok "ufw allows SSH ($SSH_PORT/tcp)"
+      else
+        open_ssh() { need_sudo || return 1; sudo ufw allow "$SSH_PORT/tcp" comment 'hermes-mum master' >/dev/null; }
+        fix "sudo ufw allow $SSH_PORT/tcp" open_ssh && ok "ufw now allows $SSH_PORT/tcp" || true
+      fi
+    else
+      ok "no active ufw firewall in the way"
+    fi
+  fi
+
+  section "The master's key"
+  AUTH_KEYS="$HOME/.ssh/authorized_keys"
+  if [ -z "$MASTER_KEY" ]; then
+    if grep -q 'hermes-mum' "$AUTH_KEYS" 2>/dev/null; then ok "a hermes-mum master key is in $AUTH_KEYS"
+    else bad "no master key: run again with --master-key '<the line init.sh printed on the master>'"; fi
+  else
+    read -r key_type key_blob _ <<<"$MASTER_KEY"
+    [[ "$key_type" =~ ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa)$ ]] && [ -n "$key_blob" ] \
+      || die "--master-key is not an SSH public key line"
+    if grep -qF "$key_blob" "$AUTH_KEYS" 2>/dev/null; then
+      ok "master key already in $AUTH_KEYS"
+    else
+      # The key may only forward: no shell, no commands, no agent or X11 forwarding.
+      add_key() {
+        mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
+        printf 'restrict,port-forwarding,command="/bin/false" %s\n' "$MASTER_KEY" >> "$AUTH_KEYS"
+        chmod 600 "$AUTH_KEYS"
+      }
+      fix "add the master key to $AUTH_KEYS (forwarding only)" add_key && ok "master key added (forwarding only)" || true
+    fi
+  fi
+
+  ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  NAME="$(hostname -s | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9-' | cut -c1-32)"
+  PORT_PART=""; [ "$SSH_PORT" = 22 ] || PORT_PART=":$SSH_PORT"
+  MEM_GIB="$(awk '/MemTotal/ {printf "%.1f", $2 / 1048576}' /proc/meminfo)"
+  finish "slave ready" \
+    "This host: $ADDR, $(nproc) CPUs, $MEM_GIB GiB. Its host key fingerprints (the master will ask):" \
+    "  $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub')" \
+    "Now run on the master (in multiusermgmt/):" \
+    "  ./init.sh --add-slave ${NAME:-node} ssh://$ME@$ADDR$PORT_PART$XDG_RUNTIME_DIR/podman/podman.sock --data-root $DATA_ROOT"
 fi
 
 # ---------------------------------------------------------------------------------------------------
@@ -643,20 +829,30 @@ WantedBy=default.target"
 fi
 
 # ---------------------------------------------------------------------------------------------------
-# Summary
+# 13. Slave hosts: the master's SSH key
 # ---------------------------------------------------------------------------------------------------
-section "Summary"
-if [ "${#ADMIN_STEPS[@]}" -gt 0 ]; then
-  printf '  %sAn administrator must run these for %s, then run ./init.sh again:%s\n' "$Y" "$ME" "$N"
-  for step in "${ADMIN_STEPS[@]}"; do info "- $step"; done
+section "Slave hosts"
+if [ -f "$SLAVE_KEY_DEFAULT" ]; then
+  ok "SSH key for slave hosts: $SLAVE_KEY_DEFAULT"
+elif [ "$CHECK_ONLY" = 0 ]; then
+  make_key() { mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; ssh-keygen -q -t ed25519 -N '' -C "hermes-mum@$(hostname -s)" -f "$SLAVE_KEY_DEFAULT"; }
+  fix "ssh-keygen -t ed25519 -f $SLAVE_KEY_DEFAULT" make_key && ok "created $SLAVE_KEY_DEFAULT" || true
+else
+  info "no SSH key for slave hosts yet (created by ./init.sh)"
 fi
-if [ "$PROBLEMS" -eq 0 ]; then
-  printf '  %s✓ ready%s (%d warning(s)). Open %s in a browser.\n' "$G" "$N" "$WARNINGS" "$(env_get PUBLIC_BASE_URL)"
-  info "Logs: journalctl --user -u $UNIT_NAME -f"
-  info "Agents and their data directories: (cd Server && .venv/bin/python hosts.py --list-agents)"
-  exit 0
+HOSTS_FILE="$(env_get AGENT_HOSTS_FILE)"
+if [ -n "$HOSTS_FILE" ]; then
+  ok "hosts file: Server/$HOSTS_FILE ($(cd "$SERVER_DIR" && "$VENV/bin/python" -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["hosts"]))' "$HOSTS_FILE" 2>/dev/null || echo '?') hosts)"
+else
+  info "single host: agents run on this machine only"
 fi
-printf '  %s✗ %d problem(s)%s, %d warning(s).' "$R" "$PROBLEMS" "$N" "$WARNINGS"
-[ "$CHECK_ONLY" = 1 ] && printf ' Run ./init.sh without --check to fix what it can.'
-printf '\n'
-exit 1
+if [ -f "$SLAVE_KEY_DEFAULT.pub" ]; then
+  info "To add a slave host (another Ubuntu 24.04 machine with the same user and, in host-install mode,"
+  info "the same Hermes install path):"
+  info "  1. on the slave, in multiusermgmt/:  ./init.sh --role slave --master-key '$(cat "$SLAVE_KEY_DEFAULT.pub")'"
+  info "  2. here: run the ./init.sh --add-slave ... command the slave prints"
+fi
+
+finish "ready. Open $(env_get PUBLIC_BASE_URL) in a browser" \
+  "Logs: journalctl --user -u $UNIT_NAME -f" \
+  "Hosts: (cd Server && .venv/bin/python hosts.py)    Agents and data: hosts.py --list-agents"

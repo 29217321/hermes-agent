@@ -67,6 +67,7 @@ cd ~/hermes-mum/multiusermgmt
 | 后端 | `Server/.venv` 与依赖；生成 `Server/.env`（权限 600）：数据库地址、`JWT_SECRET`、`MODEL_CONFIG_KEY`、本机 IP 的 `PUBLIC_BASE_URL`、`HERMES_INSTALL_DIR`。**已有的值不会被覆盖**；然后按服务的方式加载一次配置以确认有效 |
 | HTTPS 端口 | 仅当 `TLS_MODE` 不是 `off` 时，允许普通用户绑定 80/443 |
 | 服务 | 写入并启动用户级 systemd 单元 `hermes-mum.service`，检查 `/api/health`（`--no-service` 跳过） |
+| Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；`--role slave` 与 `--add-slave` 见第 7 节 |
 
 每一项输出 ✓（正常）、!（提醒）或 ✗（问题），最后汇总；有问题时退出码为 1，且不会启动服务。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
 
@@ -285,37 +286,72 @@ sudo sysctl --system
   - 可以解绑微信或 QQ，但必须保留至少一种登录方式：没有绑定邮箱密码时，不能解绑最后一个第三方账号。
   - 一个微信或 QQ 账号只能属于一个账户。如果它已经登录过另一个账户，绑定会被拒绝，页面提示先在那个账户里解绑。系统不自动合并两个已有的账户，因为两边可能都有 Agent 和余额。
 
-### 7. 多台主机（可选）
+### 7. 多台主机：Master 与 Slave（可选）
 
-一台主机放不下所有 Agent 时，可以加入更多主机。服务只部署在一台机器上，其他主机只需要运行 Podman；服务通过 SSH 隧道使用它们的无 root Podman socket，**不在网络上开放 Podman 接口**。
+一台主机放不下所有 Agent 时，可以加入更多主机。
 
-**原理：** 创建 Agent 时，服务在同一个数据库事务中为它选择主机：跳过“排空”状态的主机、最近一次检查不可达的主机和已满的主机，在其余主机中选负载比例（运行中的 Agent 数 ÷ `max_agents`）最低的一台；负载相同时按配置文件中的顺序。选择过程持有全局锁，多个服务进程同时创建也不会超额。所有主机都不可用时，接口返回 503 且不扣费。Agent 的数据卷在所在主机上，**之后一直留在该主机**。服务每 30 秒检查一次各主机能否连通；一台主机不可达时，只影响该主机上的 Agent：列表中它们的容器状态显示为未知，对话返回“运行时暂时不可用”，其他主机上的 Agent 照常工作。同一用户的多个 Agent 可能分布在不同主机上，一台主机故障不会让该用户的所有 Agent 同时停止。
+| | Master（主节点） | Slave（从节点） |
+|---|---|---|
+| 运行什么 | Web 服务（`server.py`）、PostgreSQL，并作为主机 `local` 运行 Agent | 只运行 Agent 容器 |
+| 需要 `server.py` 吗 | 需要，只有这一份 | **不需要**，也没有单独的 Slave 模式 |
+| 对外提供 | 网页与 API（8080 或 443/80） | 只有 SSH，供 Master 连入 |
+| 准备方式 | `./init.sh` | `./init.sh --role slave --master-key '…'` |
 
-**加入一台新主机（以 `node-2` 为例）：**
+**为什么 Slave 不运行后端：** Master 需要在 Slave 上做的事（创建、暂停、删除容器，执行命令并流式读取输出，管理数据目录）都由 Slave 自己的无 root Podman API 完成。Master 通过 SSH 隧道直接使用这个 API，认证和加密由 SSH 提供。如果再在 Slave 上运行一个后端，就要多一个对外开放的网络服务，还要为它另做认证、TLS 和版本同步，却不能多做任何事。
 
-1. 在新主机上完成第 1 步（只需 `podman uidmap slirp4netns dbus-user-session`）和第 3 步：创建 `hermesmgmt` 用户、开启 linger、启用 `podman.socket` 和 `podman-restart.service`、拉取镜像、检查 cgroup 委派。记下该用户的 uid（`id -u hermesmgmt`）。
-2. 在运行服务的机器上，以 `hermesmgmt` 用户生成专用密钥，并信任新主机：
+**SSH 隧道是什么时候建立的：** 不是 `init.sh` 建立的。`init.sh` 只准备好两端：Slave 上的 `podman.socket`、Master 的公钥（只允许端口转发），以及 Master 的 `known_hosts` 和 `hosts.json`。隧道由**运行中的后端**按需建立：第一次访问某台 Slave 时（服务启动后第一次健康检查就会触发），`agent_runtime.SshTunnel` 启动 `ssh -N -L <本地 socket>:<Slave 的 podman.sock> 用户@Slave`。本地 socket 位于 `$TMPDIR/hermes-mum-<uid>/<主机名>.sock`（目录权限 700）。每台 Slave 一个长期运行的 `ssh` 进程，断开后在下一次访问时自动重连；服务停止时关闭。
+
+**主机信息记录在哪里：** 没有数据库表。主机清单在 `AGENT_HOSTS_FILE`（默认 `Server/hosts.json`）中，服务启动时读取；数据库只在 `agents.host` 中记录每个 Agent 所在主机的名字。健康状态只保存在内存中：`placement.watch_hosts` 随服务启动（`server.py` 的 lifespan），每 30 秒通过各主机的 API 调用 `/_ping`，结果写入 `placement.HostHealth`，选择主机时跳过不可达的主机。`python hosts.py` 可以随时查看各主机的连通性、Agent 数和上限。
+
+**没有自动扩容：** 加入主机是运维操作，按下面三步进行；加入之后，新 Agent 自动分配到负载最低的可用主机。
+
+**加入一台 Slave（以 `node-2`、地址 10.0.0.12 为例）：**
+
+1. **Master 上**运行一次 `./init.sh`。它会生成 Master 连接 Slave 用的密钥 `~/.ssh/hermes_nodes`，并在最后打印第 2 步要用的完整命令（包含公钥）。
+2. **Slave 上**（全新的 Ubuntu 24.04，用户名与 Master 相同，例如 zhengc；宿主机安装模式下，把 Hermes 装在**相同路径**、**相同版本**）：
 
    ```bash
-   ssh-keygen -t ed25519 -f ~/.ssh/hermes_nodes -N ''
-   ssh-copy-id -i ~/.ssh/hermes_nodes.pub hermesmgmt@10.0.0.12
-   ssh -i ~/.ssh/hermes_nodes hermesmgmt@10.0.0.12 true   # 核对并接受主机指纹，写入 known_hosts
+   git clone -b multiusermgmt https://github.com/29217321/hermes-agent.git ~/hermes-mum
+   cd ~/hermes-mum/multiusermgmt
+   ./init.sh --role slave --master-key 'ssh-ed25519 AAAA… hermes-mum@master'
    ```
 
-   服务连接时要求主机指纹已在 `known_hosts` 中，未知或变化的指纹会被拒绝，以防中间人攻击。可选加固：在新主机 `authorized_keys` 中这把公钥的行首加上 `restrict,port-forwarding`，只允许转发；修改后用下面的 `python hosts.py` 确认仍能连通。
-3. 把 `Server/hosts.example.json` 复制为 `Server/hosts.json` 并修改，然后在 `.env` 中设置 `AGENT_HOSTS_FILE=hosts.json`：
+   脚本完成以下工作：
+   - 安装 Podman 及无 root 所需组件，配置 subuid/subgid、linger 和 cgroup 委派，启用 `podman.socket` 和 `podman-restart.service`，并用与 Agent 相同的选项运行一个测试容器。
+   - 创建数据根目录 `~/multiusermgmt_data`（700）。
+   - 确认 sshd 已运行，且允许该用户转发 Unix socket（必要时写入 `/etc/ssh/sshd_config.d/50-hermes-mum.conf`）；ufw 已启用时放行 SSH 端口。
+   - 把 Master 的公钥写入 `~/.ssh/authorized_keys`，前面加上 `restrict,port-forwarding,command="/bin/false"`：这把钥匙只能转发，不能登录 shell，也不能执行命令。
 
-   | 字段 | 说明 |
-   |---|---|
-   | `name` | 主机名，小写字母、数字和 `-`。**原来那台主机必须命名为 `local`**：升级前创建的 Agent 都记在 `local` 下 |
-   | `podman_url` | 本机为 `unix:///run/user/<uid>/podman/podman.sock`；其他主机为 `ssh://hermesmgmt@<地址>[:端口]/run/user/<uid>/podman/podman.sock` |
-   | `max_agents` | 这台主机最多放多少个运行中的 Agent。可按 (内存 − 2 GB) ÷ `AGENT_MEMORY_LIMIT` 估算，并参考 CPU 核数与 `AGENT_CPUS`。有多台主机时必填 |
-   | `identity` | SSH 私钥路径（可选；默认使用 `~/.ssh` 中的密钥） |
-   | `draining` | 设为 `true` 后，该主机不再接收新 Agent，已有 Agent 照常运行。用于准备下线或维护 |
+   结束时，脚本打印本机的主机指纹和第 3 步的命令。Slave 上不安装 PostgreSQL，也不运行 Web 服务。
+3. **Master 上**运行 Slave 打印的命令：
 
-4. 重启服务，然后运行 `.venv/bin/python hosts.py`，确认每台主机显示 `ok`，并查看各主机上运行中的 Agent 数和上限。
+   ```bash
+   ./init.sh --add-slave node-2 ssh://zhengc@10.0.0.12/run/user/1000/podman/podman.sock --data-root /home/zhengc/multiusermgmt_data
+   ```
 
-**目前没有自动迁移：** 一台主机永久下线时，它上面的 Agent 需要手动迁移：用 `podman volume export` / `podman volume import` 搬运数据卷，再修改数据库中该 Agent 的 `host`，并在新主机上创建容器。没有共享存储，一台主机故障时，这台主机上的 Agent 要等主机恢复后才能继续使用。
+   脚本依次：
+   - 获取 Slave 的主机指纹并请你与第 2 步打印的指纹核对，确认后写入 `known_hosts`。
+   - **通过与服务完全相同的 SSH 隧道**检查 Slave：Podman 是否为无 root 模式、能否拉取 Agent 镜像、数据根目录是否存在且可写；宿主机安装模式下，还会用 keep-id 和只读挂载在 Slave 上实际启动一次 `hermes --version`，确认 Hermes 安装可用。
+   - 根据 Slave 的内存计算 `max_agents`（(内存 − 2 GiB) ÷ `AGENT_MEMORY_LIMIT`，可用 `--max-agents` 指定）。
+   - 写入 `Server/hosts.json`。第一次写入时，先把 Master 本机作为主机 `local` 加入：已有的 Agent 都在 `local` 上。
+   - 设置 `AGENT_HOSTS_FILE`，重启服务，最后显示各主机状态。
+
+   任何一项检查失败，`hosts.json` 都不会改动。
+
+`hosts.json` 的字段：
+
+| 字段 | 说明 |
+|---|---|
+| `name` | 主机名，小写字母、数字和 `-`。Master 本机固定为 `local` |
+| `podman_url` | 本机为 `unix:///run/user/<uid>/podman/podman.sock`；Slave 为 `ssh://用户@地址[:端口]/run/user/<uid>/podman/podman.sock` |
+| `max_agents` | 这台主机最多放多少个运行中的 Agent。有多台主机时必填。只想让 Master 提供 Web 服务、不运行 Agent，可把 `local` 设为 `0` |
+| `identity` | SSH 私钥路径（`--add-slave` 使用 `~/.ssh/hermes_nodes`） |
+| `data_root` | 这台主机上的数据根目录（绝对路径）；不写则使用 Master 的 `AGENT_DATA_ROOT` |
+| `draining` | 设为 `true` 后，该主机不再接收新 Agent，已有 Agent 照常运行。用于准备下线或维护；修改后重启服务 |
+
+**选择主机的规则：** 创建 Agent 时，服务在同一个数据库事务中选择主机：跳过“排空”的主机、最近一次检查不可达的主机和已满的主机，在其余主机中选负载比例（运行中的 Agent 数 ÷ `max_agents`）最低的一台；负载相同时按配置文件中的顺序。选择过程持有全局锁，多个服务进程同时创建也不会超额。所有主机都不可用时，接口返回 503 且不扣费。Agent 的数据在所在主机上，**之后一直留在该主机**。一台主机不可达时，只影响它上面的 Agent。
+
+**目前没有自动迁移：** 一台主机永久下线时，它上面的 Agent 需要手动迁移：把 `users/<用户>/agents/<Agent>` 目录复制到新主机的数据根目录下，再修改数据库中该 Agent 的 `host` 和 `data_dir`，并在新主机上创建容器。没有共享存储，一台主机故障时，这台主机上的 Agent 要等主机恢复后才能继续使用。
 
 ## 功能与接口
 
@@ -398,7 +434,7 @@ python3 -m venv .venv-test && .venv-test/bin/pip install -r requirements-dev.txt
 .venv-test/bin/python -m pytest -q tests
 ```
 
-测试用 `pgserver` 在临时目录启动 PostgreSQL，并加载 `sql/01_schema.sql`。它的预编译包只支持 Python 3.11 和 3.12。测试覆盖：暂停与恢复（保留容器、数据和对话记录，暂停期间拒绝命令和修改配置，Podman 不可用时回滚，开机后再次停止被拉起的已暂停容器）；删除（名称不符或缺少确认时拒绝，删除容器、数据目录和对话记录，保留账单，Podman 不可用时回滚，重启后完成中断的删除）；已暂停的 Agent 占用数量上限、不占主机容量、主机满时不能恢复；数据目录按用户和 Agent 划分、ID 必须是 UUID；辅助容器脚本用真实 `sh` 创建和删除单个 Agent 的目录；宿主机安装模式（三个目录只读挂载、Hermes 主目录不挂载、keep-id 与丢弃 capabilities、平台变量优先于 `AGENT_ENV_FILE`、容器内启动脚本用真实 `sh` 解析格式化和紧凑两种 `facts.json`、命令参数不经 shell 解析、环境缺失时给出修复提示、启动时检查安装是否完整）；邮箱注册、登录、刷新和退出；重复注册不能篡改密码；登录锁定；Agent 创建、列表、流式对话、历史记录和扣费；暂停时先取消重启策略再停止、Podman 拒绝修改策略时仍停止、恢复时改回 always；镜像名必须带仓库地址；模型配置（创建时传入容器、Token 不出现在任何接口响应和数据库明文中、修改时替换容器、不填 Token 时保留原值、其他用户无权访问、地址校验、Podman 不可用时配置仍保存、已终止的 Agent 拒绝修改）；加密密文与 Agent 和密钥绑定；容器启动脚本（用真实 `sh` 运行：写入与恢复 Hermes 配置、模型名中的 shell 语法不会被执行）；容器替换先建新再删旧、建新失败时不动旧容器；创建失败退款；数量上限和余额不足时整笔回滚；跨用户访问；QQ 登录与伪造 state；微信扫码与微信内登录按 unionid 进入同一账户、unionid 首次出现时保留原账户、授权码被拒；绑定与解绑 QQ、已被其他账户使用时拒绝绑定、泄露的绑定链接不能用于登录、不能解绑唯一登录方式、QQ 账户绑定邮箱后用邮箱登录；HTTPS 配置校验、80 端口的 ACME 应答与重定向；多主机（新 Agent 放到负载最低的主机、平局按配置顺序、全满时 503 且不扣费、终止后释放名额、跳过排空和不可达的主机、一台主机不可达只影响它上面的 Agent、主机配置文件校验，以及经 SSH 隧道访问远程 Podman：用一个真正转发 Unix socket 的替身 `ssh` 验证参数、复用连接、隧道断开后重连、主机指纹验证失败时立即报错）；Podman 输出流的拆分和退出码读取。
+测试用 `pgserver` 在临时目录启动 PostgreSQL，并加载 `sql/01_schema.sql`。它的预编译包只支持 Python 3.11 和 3.12。测试覆盖：加入 Slave（经隧道检查无 root Podman、数据根目录和 Hermes 安装，按内存计算 `max_agents`，首次写入时先加入本机 `local`，名称或地址重复、`data_root` 不是绝对路径、URL 格式错误时不连网就拒绝且不改文件）；暂停与恢复（保留容器、数据和对话记录，暂停期间拒绝命令和修改配置，Podman 不可用时回滚，开机后再次停止被拉起的已暂停容器）；删除（名称不符或缺少确认时拒绝，删除容器、数据目录和对话记录，保留账单，Podman 不可用时回滚，重启后完成中断的删除）；已暂停的 Agent 占用数量上限、不占主机容量、主机满时不能恢复；数据目录按用户和 Agent 划分、ID 必须是 UUID；辅助容器脚本用真实 `sh` 创建和删除单个 Agent 的目录；宿主机安装模式（三个目录只读挂载、Hermes 主目录不挂载、keep-id 与丢弃 capabilities、平台变量优先于 `AGENT_ENV_FILE`、容器内启动脚本用真实 `sh` 解析格式化和紧凑两种 `facts.json`、命令参数不经 shell 解析、环境缺失时给出修复提示、启动时检查安装是否完整）；邮箱注册、登录、刷新和退出；重复注册不能篡改密码；登录锁定；Agent 创建、列表、流式对话、历史记录和扣费；暂停时先取消重启策略再停止、Podman 拒绝修改策略时仍停止、恢复时改回 always；镜像名必须带仓库地址；模型配置（创建时传入容器、Token 不出现在任何接口响应和数据库明文中、修改时替换容器、不填 Token 时保留原值、其他用户无权访问、地址校验、Podman 不可用时配置仍保存、已终止的 Agent 拒绝修改）；加密密文与 Agent 和密钥绑定；容器启动脚本（用真实 `sh` 运行：写入与恢复 Hermes 配置、模型名中的 shell 语法不会被执行）；容器替换先建新再删旧、建新失败时不动旧容器；创建失败退款；数量上限和余额不足时整笔回滚；跨用户访问；QQ 登录与伪造 state；微信扫码与微信内登录按 unionid 进入同一账户、unionid 首次出现时保留原账户、授权码被拒；绑定与解绑 QQ、已被其他账户使用时拒绝绑定、泄露的绑定链接不能用于登录、不能解绑唯一登录方式、QQ 账户绑定邮箱后用邮箱登录；HTTPS 配置校验、80 端口的 ACME 应答与重定向；多主机（新 Agent 放到负载最低的主机、平局按配置顺序、全满时 503 且不扣费、终止后释放名额、跳过排空和不可达的主机、一台主机不可达只影响它上面的 Agent、主机配置文件校验，以及经 SSH 隧道访问远程 Podman：用一个真正转发 Unix socket 的替身 `ssh` 验证参数、复用连接、隧道断开后重连、主机指纹验证失败时立即报错）；Podman 输出流的拆分和退出码读取。
 
 内置 HTTPS 的 ACME 流程另外用 Let's Encrypt 的测试 CA [Pebble](https://github.com/letsencrypt/pebble) 在本机完整运行过：申请证书、HTTP-01 验证、以 TLS 1.3 提供服务、80 端口重定向、续期后不重启即换上新证书、Ctrl+C 后两个端口都正常关闭。这项验证需要下载 Pebble，不在 pytest 测试中。
 
@@ -410,6 +446,7 @@ python3 -m venv .venv-test && .venv-test/bin/pip install -r requirements-dev.txt
 - **Agent 数据目录：** 目录布局、辅助容器的参数和脚本已测试（脚本用 `sh` 在本机运行），尚未在 Ubuntu 的 Podman 中实际运行辅助容器。暂停、恢复和两次确认删除已在浏览器中用替身容器运行时验证。
 - **init.sh：** 已通过 shellcheck；数据库步骤的 SQL 和 `.env` 写入已在本机验证；其余步骤尚未在 Ubuntu 上实际运行。
 - **宿主机安装模式：** 启动脚本已在本机对真实的 Hermes 安装运行（不经容器）：能启动 Hermes、Agent 主目录约 40 KB、不写入共享安装；尚未在 Ubuntu 的 Podman 容器中实际运行。
+- **Slave 的 SSH 限制：** 已用真实的 OpenSSH 服务端验证：带 `restrict,port-forwarding,command="/bin/false"` 的钥匙可以转发 Unix socket，但不能执行 shell 命令。`init.sh --role slave` 和 `--add-slave` 尚未在 Ubuntu 上实际运行。
 - **多主机：** 调度和 SSH 隧道已测试（隧道测试使用替身 `ssh`；`hosts.py` 已用真实的 OpenSSH 客户端确认连接失败时的报错），尚未连接过真实的远程 Podman 主机。
 - **模型配置在官方镜像中的实际效果：** 启动脚本已在本机 `sh` 上验证过调用的命令和参数，但 `hermes config set model.provider custom` 等命令尚未在官方镜像中实际运行，也未确认 Hermes 网关会用它们请求你的模型服务。部署后，建议创建一个配置了模型的 Agent，确认它能正常回答。
 - **Hermes 命令：** `hermes chat -Q --continue=<名称> --create-if-missing` 依据 Hermes 源码中的参数定义编写，未在官方镜像内实际执行。如果新会话需要先完成模型配置（`hermes setup`），第一条消息会返回相应提示。

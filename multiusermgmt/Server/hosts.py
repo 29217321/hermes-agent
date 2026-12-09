@@ -8,18 +8,132 @@ the host directory that holds its Hermes data (HERMES_HOME).
 
 ``python hosts.py --restart-agents`` restarts every running agent container, e.g. after ``hermes update``
 on the host when agents run the host's install (HERMES_INSTALL_DIR): each one then starts on the new code.
+
+``python hosts.py --add-host NAME ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock`` adds a slave host:
+it probes the host through its SSH tunnel exactly as the server will use it (rootless Podman, the agent
+image, the data root, the Hermes install), then writes AGENT_HOSTS_FILE. The first time, the file is created
+with this machine as host "local" (agents created before keep living there). Restart the service afterwards;
+``init.sh --add-slave`` does all of it.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
 
 import psycopg
 from psycopg.rows import dict_row
 
 from agent_runtime import PodmanRuntime, RuntimeUnavailable
-from config import load_settings
+from config import LOCAL_HOST, SERVER_DIR, ConfigError, HostConfig, Settings, load_hosts_file, load_settings, parse_env_file
 from placement import ACTIVE_STATUSES
+
+
+RESERVED_BYTES = 2 * 1024**3  # left to the OS (and, on the master, PostgreSQL and the server)
+DEFAULT_HOSTS_FILE = "hosts.json"
+
+
+def parse_size(text: str) -> int:
+    """Podman-style sizes: 512m, 2g, 1.5G, 1048576."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kmgt]?)b?\s*", text.lower())
+    if not match:
+        raise ValueError(f"not a size: {text!r}")
+    return int(float(match.group(1)) * 1024 ** " kmgt".index(match.group(2) or " "))
+
+
+def suggest_max_agents(mem_total: int, agent_memory_limit: str) -> int:
+    """How many agents fit when each may use its whole memory limit, keeping RESERVED_BYTES free."""
+    return max(1, (mem_total - RESERVED_BYTES) // parse_size(agent_memory_limit))
+
+
+def hosts_file_path(env_file: Path = SERVER_DIR / ".env") -> tuple[Path, bool]:
+    """(path, already configured): AGENT_HOSTS_FILE from the environment or .env, else Server/hosts.json."""
+    configured = os.environ.get("AGENT_HOSTS_FILE") or (parse_env_file(env_file).get("AGENT_HOSTS_FILE", "")
+                                                        if env_file.is_file() else "")
+    path = Path(configured or DEFAULT_HOSTS_FILE).expanduser()
+    return (path if path.is_absolute() else SERVER_DIR / path), bool(configured)
+
+
+def host_entry(host: HostConfig) -> dict:
+    entry = {"name": host.name, "podman_url": host.podman_url, "max_agents": host.max_agents}
+    for key in ("identity", "data_root"):
+        if getattr(host, key):
+            entry[key] = getattr(host, key)
+    if host.draining:
+        entry["draining"] = True
+    return entry
+
+
+def updated_hosts(document: dict | None, local: dict | None, new: dict) -> dict:
+    """The hosts file with ``new`` appended; a new file starts with ``local`` (this machine)."""
+    hosts = list((document or {}).get("hosts", [])) or ([local] if local else [])
+    if any(entry.get("name") == new["name"] for entry in hosts):
+        raise ConfigError(f"host {new['name']!r} is already in the hosts file")
+    if any(entry.get("podman_url") == new["podman_url"] for entry in hosts):
+        raise ConfigError(f"{new['podman_url']} is already in the hosts file")
+    return {"hosts": [*hosts, new]}
+
+
+def write_hosts_file(path: Path, document: dict, *, dry_run: bool = False) -> None:
+    """Validated like the server reads it, then replaced atomically (``dry_run``: validate only)."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".hosts-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+        load_hosts_file(Path(tmp))
+        if not dry_run:
+            os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def probe_host(settings: Settings, host: HostConfig) -> dict:
+    runtime = PodmanRuntime(dataclasses.replace(settings, agent_hosts=(host,)))
+    try:
+        return runtime.probe(host.name)
+    finally:
+        runtime.close()
+
+
+def add_host(settings: Settings, name: str, url: str, *, max_agents: int | None, data_root: str | None,
+             identity: str | None, local_max_agents: int | None) -> int:
+    path, configured = hosts_file_path()
+    document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    local = None
+    if document is None:
+        local_host = HostConfig(LOCAL_HOST, settings.podman_url)
+        print(f"checking this machine (host '{LOCAL_HOST}', {settings.podman_url}) ...")
+        facts = probe_host(settings, local_host)
+        local_max = local_max_agents or suggest_max_agents(facts["mem_total"], settings.agent_memory_limit)
+        local = {"name": LOCAL_HOST, "podman_url": settings.podman_url, "max_agents": local_max}
+        print(f"  ok: Podman {facts['podman']}, {facts['cpus']} CPUs, {facts['mem_total'] / 1024**3:.1f} GiB"
+              f" -> max_agents {local_max}")
+    identity = str(Path(identity).expanduser()) if identity else None
+    new = HostConfig(name, url, max_agents=max_agents or 1, identity=identity, data_root=data_root)
+    # Name, URL form, data root, key file and clashes are checked before touching the network.
+    write_hosts_file(path, updated_hosts(document, local, host_entry(new)), dry_run=True)
+    print(f"checking host '{name}' through {url} ...")
+    facts = probe_host(settings, new)
+    new = dataclasses.replace(new, max_agents=max_agents or suggest_max_agents(facts["mem_total"],
+                                                                                settings.agent_memory_limit))
+    print(f"  ok: Podman {facts['podman']} (rootless, cgroups: {facts['cgroup_manager']}), {facts['cpus']} CPUs, "
+          f"{facts['mem_total'] / 1024**3:.1f} GiB -> max_agents {new.max_agents}")
+    print(f"  image {facts['image']} present; data root {facts['data_root']} writable")
+    if facts["hermes"]:
+        print(f"  Hermes on '{name}': {facts['hermes']}")
+    write_hosts_file(path, updated_hosts(document, local, host_entry(new)))
+    print(f"wrote {path} ({len(json.loads(path.read_text())['hosts'])} hosts)")
+    if not configured:
+        print(f"set AGENT_HOSTS_FILE={path.name} in Server/.env, then restart the service")
+    else:
+        print("restart the service to use it: systemctl --user restart hermes-mum")
+    return 0
 
 
 def restart_agents(settings, runtime) -> int:
@@ -63,8 +177,22 @@ def main() -> None:
     parser.add_argument("--list-agents", action="store_true",
                         help="show each web user's agents with their container, host and data directory")
     parser.add_argument("--user", metavar="EMAIL", help="with --list-agents: only this user's agents")
+    parser.add_argument("--add-host", nargs=2, metavar=("NAME", "SSH_URL"),
+                        help="probe a slave host and add it to AGENT_HOSTS_FILE")
+    parser.add_argument("--max-agents", type=int, help="with --add-host (default: from the host's memory)")
+    parser.add_argument("--data-root", help="with --add-host: the data root's absolute path on that host")
+    parser.add_argument("--identity", help="with --add-host: SSH private key (default: ~/.ssh defaults)")
+    parser.add_argument("--local-max-agents", type=int,
+                        help="with --add-host, when the hosts file is created: limit for this machine")
     options = parser.parse_args()
     settings = load_settings()
+    if options.add_host:
+        try:
+            raise SystemExit(add_host(settings, *options.add_host, max_agents=options.max_agents,
+                                      data_root=options.data_root, identity=options.identity,
+                                      local_max_agents=options.local_max_agents))
+        except (ConfigError, RuntimeUnavailable, ValueError) as exc:
+            raise SystemExit(f"not added: {exc}") from None
     if options.list_agents:
         raise SystemExit(list_agents(settings, options.user))
     if options.restart_agents:
