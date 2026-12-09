@@ -86,7 +86,8 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
   width: min(440px, 100%); display: grid; gap: 1.1rem; padding: 2rem;
   background: var(--card); border-radius: 20px; box-shadow: var(--shadow);
 }
-.auth-brand { display: flex; gap: .9rem; align-items: center; }
+.auth-brand { display: flex; flex-direction: column; gap: .5rem; align-items: center; text-align: center; }
+.auth-logo { width: min(280px, 85%); height: auto; }
 .auth-brand h1 { margin: 0; font-size: 1.35rem; }
 .auth-brand p { margin: .1rem 0 0; color: var(--muted); font-size: .9rem; }
 .auth-title { margin: 0; font-size: 1.2rem; }

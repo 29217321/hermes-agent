@@ -1,6 +1,6 @@
 // App-shell cache for offline start and PWA install. API calls always go to the network:
 // they carry per-user data and credentials and must never be served from a cache.
-const CACHE = 'hermes-mum-shell-v2';
+const CACHE = 'hermes-mum-shell-v3';
 const SHELL = [
   '/',
   '/index.html',
@@ -18,11 +18,13 @@ const SHELL = [
   '/js/views/create-agent.js',
   '/js/views/model-config.js',
   '/js/views/shell.js',
-  '/icons/icon.svg',
+  '/icons/favicon.ico',
+  '/icons/favicon-32.png',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
   '/icons/icon-maskable-512.png',
   '/icons/apple-touch-icon.png',
+  '/icons/icon_full.png',
 ];
 
 self.addEventListener('install', (event) => {
