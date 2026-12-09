@@ -71,7 +71,7 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
             await pool.close()
             await asyncio.to_thread(app.state.runtime.close)
 
-    app = FastAPI(title="Hermes Multi-User Management", version="1.0.0", lifespan=lifespan,
+    app = FastAPI(title="Tang Gou Agent Platform", version="1.0.0", lifespan=lifespan,
                   docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url=None)
     app.state.settings = settings
     app.state.runtime = runtime or PodmanRuntime(settings)

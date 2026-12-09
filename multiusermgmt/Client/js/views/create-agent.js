@@ -18,7 +18,7 @@ export function renderCreateAgent(pane) {
   const name = h('input', { type: 'text', name: 'agent-name', maxlength: 64, required: true,
     placeholder: '例如：代码助手', autocomplete: 'off' });
   const submit = h('button', { class: 'btn btn-primary', type: 'submit' }, '创建并启动');
-  const steps = [step('提交创建请求并扣费'), step('拉取镜像、创建 Podman 容器和数据卷'), step('启动 Hermes Agent')];
+  const steps = [step('提交创建请求并扣费'), step('拉取镜像、创建 Podman 容器和数据卷'), step('启动智能体')];
   const progress = h('ol', { class: 'steps', 'aria-label': '创建进度' }, steps);
   progress.hidden = true;
 
@@ -27,7 +27,7 @@ export function renderCreateAgent(pane) {
   const model = modelFields(null, { required: false });
   const modelSection = h('details', { class: 'model-section' },
     h('summary', {}, '配置后端大模型（可选）'),
-    h('p', { class: 'field-hint' }, '填写后，容器启动时会把这组配置交给 Hermes Agent。不填则使用镜像的默认配置，创建后也可以在 Agent 页面右上角修改。'),
+    h('p', { class: 'field-hint' }, '填写后，容器启动时会把这组配置交给智能体。不填则使用镜像的默认配置，创建后也可以在 Agent 页面右上角修改。'),
     model.element);
   const form = h('form', { class: 'create-form' },
     h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Agent 名称'), name), modelSection, submit);
@@ -78,7 +78,7 @@ export function renderCreateAgent(pane) {
   pane.replaceChildren(h('section', { class: 'panel' },
     h('header', { class: 'panel-head' }, h('h1', {}, '创建新 Agent')),
     h('p', { class: 'lead' },
-      '系统会为你创建一个独立的 Podman 容器，在其中常驻运行 Hermes Agent，并为它分配持久化数据卷。',
+      '系统会为你创建一个独立的 Podman 容器，在其中常驻运行智能体，并为它分配持久化数据卷。',
       '创建会从账户余额中扣费，失败会自动退款。'),
     form, status, progress));
   name.focus();

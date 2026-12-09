@@ -1,4 +1,6 @@
-# Hermes 多用户 Agent 平台（multiusermgmt）
+# Tang Gou（唐狗）智能体平台（multiusermgmt）
+
+基于 Hermes Agent 的多用户智能体平台。
 
 用户用邮箱注册，或用微信、QQ 登录。每个用户可以创建自己的 Hermes Agent：系统为每个 Agent 启动一个常驻的 Podman 容器，用户在浏览器里的命令行窗口与它对话，并查看账户余额和账单。
 

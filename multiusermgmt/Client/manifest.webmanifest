@@ -1,7 +1,7 @@
 {
-  "name": "Hermes Agent 多用户平台",
-  "short_name": "Hermes Agents",
-  "description": "创建并管理运行在 Podman 容器中的 Hermes Agent",
+  "name": "Tang Gou（唐狗）智能体平台",
+  "short_name": "唐狗智能体",
+  "description": "创建并管理你自己的智能体，每个智能体运行在独立的容器中",
   "id": "/",
   "start_url": "/#/app/agents",
   "scope": "/",

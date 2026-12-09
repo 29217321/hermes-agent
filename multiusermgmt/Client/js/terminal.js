@@ -122,7 +122,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   api(`/api/agents/${agent.id}/messages`).then((messages) => {
     if (!messages.length) {
       append(h('div', { class: 'term-entry term-muted' },
-        `已连接到 ${agent.container_name} 中的 Hermes Agent。输入问题或指令开始对话。`));
+        `已连接到 ${agent.container_name} 中的智能体。输入问题或指令开始对话。`));
       return;
     }
     for (const message of messages) {

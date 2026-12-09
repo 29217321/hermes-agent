@@ -31,7 +31,7 @@ function field(label, input, hint) {
 function brand() {
   return h('header', { class: 'auth-brand' },
     h('img', { src: '/icons/icon.svg', alt: '', width: 48, height: 48 }),
-    h('div', {}, h('h1', {}, 'Hermes Agent 平台'), h('p', {}, '每个账户拥有独立、常驻的 Hermes Agent 容器')));
+    h('div', {}, h('h1', {}, 'Tang Gou（唐狗）智能体平台'), h('p', {}, '每个账户拥有独立、常驻的智能体')));
 }
 
 function tabs(active) {
