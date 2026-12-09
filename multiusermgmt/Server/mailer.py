@@ -24,7 +24,7 @@ class Mailer:
             logger.warning("SMTP_HOST is not set; verification code for %s is %s (development mode)", email, code)
             return
         message = EmailMessage()
-        message["Subject"] = "Hermes Agent 平台注册验证码"
+        message["Subject"] = "Tang Gou（唐狗）智能体平台注册验证码"
         message["From"] = s.smtp_from or s.smtp_user
         message["To"] = email
         message.set_content(
