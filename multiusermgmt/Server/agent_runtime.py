@@ -524,7 +524,12 @@ class PodmanRuntime:
                      "hermes": None}
             if not facts["rootless"]:
                 raise RuntimeUnavailable(f"Podman on host {host} is not rootless")
-            client.images.pull(image, policy="missing")
+            try:
+                client.images.pull(image, policy="missing")
+            except (PodmanError, requests.RequestException) as exc:
+                hint = ("it was built locally on the master; build it there too: ./init.sh --role slave "
+                        "--build-base-image" if image.startswith("localhost/") else "check that the host can pull it")
+                raise RuntimeUnavailable(f"image {image} is not available on host {host}; {hint} ({exc})") from None
             try:
                 self._run_helper(client, image, root, 'test -d "$HELPER_ROOT" && test -w "$HELPER_ROOT"', {})
             except RuntimeUnavailable as exc:

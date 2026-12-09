@@ -13,6 +13,8 @@
 #   ./init.sh --mode image          # agents run the Hermes Agent image instead of your Hermes install
 #   ./init.sh --no-service          # do not install / start the hermes-mum systemd user service
 #   ./init.sh --yes                 # no questions: keep or generate the database settings
+#   ./init.sh --build-base-image    # host-install mode: build the agents' base image on this machine from
+#                                   # its own apt mirror (debootstrap + podman import), no registry needed
 #   ./init.sh --role slave --master-key 'ssh-ed25519 AAAA... hermes-mum@master'   [--data-root DIR]
 #                                   # slave: rootless Podman + data root + the master's key; prints step 3
 #   ./init.sh --add-slave NAME ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock [--data-root DIR]
@@ -41,6 +43,9 @@ DB_NAME_DEFAULT="multiusermgmt"
 DB_ROLE_DEFAULT="hermes_mum"
 DATA_ROOT_DEFAULT="$HOME/multiusermgmt_data"
 BASE_IMAGE_DEFAULT="docker.io/library/ubuntu:24.04"
+LOCAL_BASE_IMAGE="localhost/hermes-agent-base:24.04"   # built here by --build-base-image (no registry needed)
+# Everyday tools for the agent's terminal; Hermes itself comes from the mounted host install.
+BASE_IMAGE_PACKAGES="ca-certificates,curl,git,less,procps,ripgrep,tzdata,unzip,xz-utils"
 HERMES_IMAGE_DEFAULT="docker.io/nousresearch/hermes-agent:latest"
 
 APT_PACKAGES=(
@@ -48,7 +53,7 @@ APT_PACKAGES=(
   podman uidmap slirp4netns passt catatonit       # rootless Podman, its user namespaces, networking, --init
   python3 curl ca-certificates
 )
-MASTER_PACKAGES=(postgresql postgresql-contrib python3-venv python3-pip git openssh-client)
+MASTER_PACKAGES=(postgresql python3-venv python3-pip git openssh-client)
 SLAVE_PACKAGES=(openssh-server)                   # the master reaches this host's Podman socket over SSH
 SLAVE_KEY_DEFAULT="$HOME/.ssh/hermes_nodes"       # the master's key for its slaves
 
@@ -63,8 +68,9 @@ DATA_ROOT_ARG=""
 ADD_SLAVE_NAME=""
 ADD_SLAVE_URL=""
 MAX_AGENTS_ARG=""
+BUILD_BASE=0
 
-usage() { sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,24p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -79,6 +85,7 @@ while [ $# -gt 0 ]; do
     --data-root) DATA_ROOT_ARG="${2:-}"; shift ;;
     --add-slave) ADD_SLAVE_NAME="${2:-}"; ADD_SLAVE_URL="${3:-}"; shift 2 ;;
     --max-agents) MAX_AGENTS_ARG="${2:-}"; shift ;;
+    --build-base-image) BUILD_BASE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -429,15 +436,67 @@ if [ "$MODE" = host ]; then
   else
     bad "no Hermes install at $HERMES_DIR (use --hermes-dir DIR, or --mode image)"
   fi
-  IMAGE="$(env_get AGENT_BASE_IMAGE)"; IMAGE="${IMAGE:-$BASE_IMAGE_DEFAULT}"
+  IMAGE="$(env_get AGENT_BASE_IMAGE)"
+  if [ "$BUILD_BASE" = 1 ]; then IMAGE="$LOCAL_BASE_IMAGE"; fi
+  IMAGE="${IMAGE:-$BASE_IMAGE_DEFAULT}"
 else
   ok "image mode: agents run the Hermes Agent image"
   IMAGE="$(env_get HERMES_AGENT_IMAGE)"; IMAGE="${IMAGE:-$HERMES_IMAGE_DEFAULT}"
+  [ "$BUILD_BASE" = 0 ] || warn "--build-base-image is for host-install mode; image mode runs the Hermes Agent image"
 fi
+
+# The base image for host-install mode, built from this machine's apt sources: a minimal Ubuntu of the
+# same release and architecture (debootstrap), imported into the rootless Podman store.
+build_base_image() {
+  need_sudo || return 1
+  command -v debootstrap >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq debootstrap || return 1
+  local suite mirror rootfs rc=0
+  suite="$VERSION_CODENAME"   # from /etc/os-release, read in section 1
+  mirror="$(awk '/^URIs:/ {print $2; exit}' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true)"
+  [ -n "$mirror" ] || mirror="$(awk '$1 == "deb" && $3 == "'"$suite"'" {print $2; exit}' /etc/apt/sources.list 2>/dev/null || true)"
+  if [ -z "$mirror" ]; then
+    case "$(dpkg --print-architecture)" in amd64|i386) mirror=http://archive.ubuntu.com/ubuntu ;; *) mirror=http://ports.ubuntu.com/ubuntu-ports ;; esac
+  fi
+  info "debootstrap $suite ($(dpkg --print-architecture)) from $mirror; this takes a few minutes"
+  rootfs="$(mktemp -d /var/tmp/hermes-agent-base.XXXXXX)"
+  # shellcheck disable=SC2024  # the log is meant to be written as this user
+  if sudo debootstrap --variant=minbase --components=main,universe --include="$BASE_IMAGE_PACKAGES" \
+       "$suite" "$rootfs" "$mirror" >"$rootfs.log" 2>&1; then
+    printf 'deb %s %s main universe\n' "$mirror" "$suite" | sudo tee "$rootfs/etc/apt/sources.list" >/dev/null
+    sudo rm -rf "$rootfs"/var/lib/apt/lists/* "$rootfs"/var/cache/apt/archives/*.deb "$rootfs"/etc/hostname
+    # Root-owned files become the container's root (= this user) in the rootless store.
+    sudo tar -C "$rootfs" --numeric-owner -c . \
+      | podman import --change 'CMD ["/bin/bash"]' --change 'ENV LANG=C.UTF-8' \
+          --message "multiusermgmt agent base: $suite from $mirror" - "$LOCAL_BASE_IMAGE" >/dev/null || rc=1
+  else
+    info "debootstrap failed; last lines of $rootfs.log:"; tail -n 5 "$rootfs.log" | while read -r line; do info "  $line"; done
+    rc=1
+  fi
+  # debootstrap mounts /proc and /sys inside while it works: unmount anything left before deleting.
+  findmnt -rn -o TARGET | grep "^$rootfs/" | sort -r | while read -r mnt; do sudo umount -l "$mnt"; done
+  sudo rm -rf "$rootfs"; [ "$rc" = 0 ] && rm -f "$rootfs.log"
+  return "$rc"
+}
+
 if podman image exists "$IMAGE" 2>/dev/null; then
   ok "image present: $IMAGE"
+elif [ "$IMAGE" = "$LOCAL_BASE_IMAGE" ]; then
+  fix "build $IMAGE on this machine (debootstrap + podman import)" build_base_image && ok "built $IMAGE" || true
+elif ! fix "podman pull $IMAGE" podman pull -q "$IMAGE"; then
+  if [ "$MODE" = host ]; then
+    info "cannot pull from the registry? This machine can build the base image itself: ./init.sh --build-base-image"
+    if [ "$INTERACTIVE" = 1 ] && [[ "$(ask "Build $LOCAL_BASE_IMAGE here now? (y/n)" y)" =~ ^[Yy] ]]; then
+      if fix "build $LOCAL_BASE_IMAGE on this machine (debootstrap + podman import)" build_base_image; then
+        IMAGE="$LOCAL_BASE_IMAGE"; PROBLEMS=$((PROBLEMS - 1))   # the failed pull no longer matters
+        ok "built $IMAGE"
+      fi
+    fi
+  else
+    info "or build it from the Hermes source: podman build -t localhost/hermes-agent:latest $HERMES_DIR"
+    info "and set HERMES_AGENT_IMAGE=localhost/hermes-agent:latest (its Dockerfile still pulls a Debian base image)"
+  fi
 else
-  fix "podman pull $IMAGE" podman pull -q "$IMAGE" && ok "pulled $IMAGE" || true
+  ok "pulled $IMAGE"
 fi
 if podman image exists "$IMAGE" 2>/dev/null; then
   if [ "$MODE" = host ]; then
@@ -529,6 +588,8 @@ if [ "$ROLE" = slave ]; then
   finish "slave ready" \
     "This host: $ADDR, $(nproc) CPUs, $MEM_GIB GiB. Its host key fingerprints (the master will ask):" \
     "  $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub')" \
+    "Agent image here: $IMAGE (the master's AGENT_BASE_IMAGE must be present here too: use the same" \
+    "  --build-base-image choice on master and slaves)." \
     "Now run on the master (in multiusermgmt/):" \
     "  ./init.sh --add-slave ${NAME:-node} ssh://$ME@$ADDR$PORT_PART$XDG_RUNTIME_DIR/podman/podman.sock --data-root $DATA_ROOT"
 fi
@@ -599,7 +660,10 @@ write_env() {
   if [ "$(env_get PUBLIC_BASE_URL)" = "http://localhost:8080" ] && [ -n "$ip" ]; then
     env_set PUBLIC_BASE_URL "http://$ip:$(env_get PORT | grep . || echo 8080)"
   fi
-  if [ "$MODE" = host ]; then env_default HERMES_INSTALL_DIR "$HERMES_DIR"; fi
+  if [ "$MODE" = host ]; then
+    env_default HERMES_INSTALL_DIR "$HERMES_DIR"
+    if [ "$IMAGE" != "$BASE_IMAGE_DEFAULT" ] && [ "$(env_get AGENT_BASE_IMAGE)" != "$IMAGE" ]; then env_set AGENT_BASE_IMAGE "$IMAGE"; fi
+  fi
   env_default AGENT_DATA_ROOT "$DATA_ROOT_DEFAULT"
 }
 if [ "$CHECK_ONLY" = 1 ]; then
