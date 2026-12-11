@@ -28,7 +28,7 @@ FastAPI + uvicorn (Server/server.py)，内置 HTTPS 与 Let's Encrypt 自动证�
 | `Server/sso.py` | 微信（网站扫码和公众号网页授权）与 QQ 互联的 OAuth 2.0 授权码流程，用于登录和账号绑定 |
 | `Server/agents_routes.py` | 创建 Agent、列出当前用户的容器、对话历史、流式执行命令 |
 | `Server/agent_runtime.py` | Podman 操作：拉取镜像、创建 Agent 的数据目录和容器、暂停、恢复、删除、按标签查询、流式 `exec`；到远程主机的 SSH 隧道 |
-| `Server/host_install.py` | 宿主机安装模式：把服务用户已安装的 Hermes 只读挂载进容器运行（基础镜像由 `init.sh --build-base-image` 在本机构建） |
+| `Server/host_install.py` | 宿主机安装模式：把服务用户已安装的 Hermes 只读挂载进容器运行（基础镜像由 `init.sh` 在本机构建） |
 | `Server/placement.py`、`hosts.py` | 多主机：为新 Agent 选择主机、定时检查各主机是否可达；`python hosts.py` 查看各主机状态 |
 | `Server/account_routes.py`、`billing.py` | 账户信息、登录方式的绑定与解绑、余额、账单流水（余额变动与账单记录在同一事务中写入） |
 | `Server/model_config.py`、`secretbox.py` | 每个 Agent 的后端大模型配置：读写数据库，访问 Token 用 AES-256-GCM 加密保存 |
@@ -59,17 +59,17 @@ cd ~/hermes-mum/multiusermgmt
 |---|---|
 | 系统 | Ubuntu 24.04 及以上、systemd 为 1 号进程且版本 ≥ 249、cgroup v2 |
 | 软件包 | 缺少时用 apt 安装：podman、uidmap、slirp4netns、passt、catatonit、dbus-user-session、python3、curl，Master 另装 postgresql、python3-venv、python3-pip、git、openssh-client（Slave 另装 openssh-server）；并检查 Python ≥ 3.11、Podman ≥ 4.4、PostgreSQL ≥ 13。本服务只用到 PostgreSQL 核心功能（`gen_random_uuid`、advisory lock），不需要 `postgresql-contrib` |
-| Agent 基础镜像 | 宿主机安装模式默认从 docker.io 拉取 `ubuntu:24.04`。拉取失败时询问是否在本机构建；加 `--build-base-image` 则直接在本机构建 `localhost/hermes-agent-base:24.04`（见第 3a 节），并写入 `AGENT_BASE_IMAGE` |
+| Agent 基础镜像 | 在本机构建 `localhost/hermes-agent-base:24.04`（见第 3a 节），不从任何镜像仓库拉取，并写入 `AGENT_BASE_IMAGE` |
 | 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（新增委派后需重新登录，再运行一次脚本） |
-| Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；拉取镜像，并用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器 |
-| Hermes | 发现 `~/.hermes/hermes-agent` 时默认使用宿主机安装模式，并检查其依赖环境（`installs/<key>/facts.json`）；`--mode image` 改用镜像模式，`--hermes-dir` 指定其他安装位置 |
+| Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器 |
+| Hermes | 使用宿主机安装模式：默认使用 `~/.hermes/hermes-agent`（`--hermes-dir` 指定其他位置），并检查其依赖环境（`installs/<key>/facts.json`）。`init.sh` 不再配置镜像模式 |
 | 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
 | Agent 数据目录 | 创建 `AGENT_DATA_ROOT`（默认 `~/multiusermgmt_data`，权限 700） |
 | 端口与防火墙 | 服务端口（默认 8080；开启 HTTPS 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；ufw 已启用时放行这些端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行放行 |
-| 数据库（最后一步） | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 10 张表；创建或更新角色和库，把 `DATABASE_URL` 写入 `.env`，执行 `sql/01`–`06`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；`--yes` 不提问 |
+| 数据库（最后一步） | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 10 张表；创建或更新角色和库，把 `DATABASE_URL` 写入 `.env`，执行 `sql/01`–`06`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；标准输入不是终端时（如 `./init.sh </dev/null`）不提问，保留可用的数据库或使用默认值并随机生成密码 |
 | 后端 | `Server/.venv` 与依赖；生成 `Server/.env`（权限 600）：数据库地址、`JWT_SECRET`、`MODEL_CONFIG_KEY`、本机 IP 的 `PUBLIC_BASE_URL`、`HERMES_INSTALL_DIR`。**已有的值不会被覆盖**；然后按服务的方式加载一次配置以确认有效 |
 | HTTPS 端口 | 仅当 `TLS_MODE` 不是 `off` 时，允许普通用户绑定 80/443 |
-| 服务 | 写入并启动用户级 systemd 单元 `hermes-mum.service`，检查 `/api/health`（`--no-service` 跳过） |
+| 服务 | 写入并启动用户级 systemd 单元 `hermes-mum.service`，检查 `/api/health` |
 | Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；`--role slave` 与 `--add-slave` 见第 7 节 |
 
 每一项输出 ✓（正常）、!（提醒）或 ✗（问题），最后汇总；有问题时退出码为 1，且不会启动服务。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
@@ -105,8 +105,7 @@ sudo -iu hermesmgmt
 export XDG_RUNTIME_DIR=/run/user/$(id -u)       # 通过 sudo 切换的用户没有这个变量，systemctl --user 需要它
 systemctl --user enable --now podman.socket     # 后端通过这个 socket 管理容器
 systemctl --user enable podman-restart.service  # 主机重启后，自动拉起 restart=always 的容器
-podman pull docker.io/nousresearch/hermes-agent:latest
-podman run --rm docker.io/library/alpine:latest echo ok   # 确认无 root 容器能正常运行
+podman run --rm localhost/hermes-agent-base:24.04 echo ok   # 基础镜像由 init.sh 在本机构建（见第 3a 节）；确认无 root 容器能正常运行
 ```
 
 **检查 CPU 限制能否生效：** 每个 Agent 容器都设置了 CPU、内存和进程数上限。无 root 容器要使用这些限制，systemd 必须把对应的 cgroup 控制器委派给该用户。运行：
@@ -125,7 +124,7 @@ sudo systemctl daemon-reload
 
 如果 `podman run` 报错与 user namespace 有关，检查 `sysctl kernel.apparmor_restrict_unprivileged_userns`。Ubuntu 24.04 默认限制非特权用户命名空间，`podman` 软件包自带的 AppArmor 配置文件会放行 Podman；只有在该配置文件缺失或被修改时，才会出现这个错误。
 
-**镜像名必须带仓库地址**，例如 `docker.io/...` 或 `localhost/...`。Ubuntu 的 Podman 默认不配置短名称的搜索仓库，后端启动时会检查 `HERMES_AGENT_IMAGE`。也可以从本机源码构建镜像：`podman build -t localhost/hermes-agent:latest ~/.hermes/hermes-agent`，然后设置 `HERMES_AGENT_IMAGE=localhost/hermes-agent:latest`。
+**镜像名必须带仓库地址**，例如 `docker.io/...` 或 `localhost/...`。Ubuntu 的 Podman 默认不配置短名称的搜索仓库，后端启动时会检查 `HERMES_AGENT_IMAGE` 和 `AGENT_BASE_IMAGE`。
 
 **Agent 需要模型凭据才能回答，有两种方式：**
 
@@ -146,12 +145,12 @@ sudo systemctl daemon-reload
 - **重启策略：** 容器创建时设为 `restart=always`，进程退出后由 `conmon` 重新拉起。主机重启后，由 `podman-restart.service` 启动这些容器，因此必须启用它。已暂停的 Agent 例外，见“暂停与删除”。
 - **自检：** `loginctl show-user $USER -p Linger`（应为 `yes`）；`podman info --format '{{.Host.CgroupManager}}'`（应为 `systemd`，否则检查 `dbus-user-session` 是否安装，并重新登录）；`systemctl --user list-units 'libpod-*'` 可以看到每个容器的 scope。
 
-**Hermes 从哪里来（两种模式）：**
+**Hermes 从哪里来（两种模式）：** 后端支持两种模式，`init.sh` 只配置宿主机安装模式（写入 `HERMES_INSTALL_DIR`，镜像在本机构建）；镜像模式仅在手动删除 `HERMES_INSTALL_DIR` 时使用。
 
-| | 镜像模式（默认） | 宿主机安装模式（`HERMES_INSTALL_DIR`） |
+| | 镜像模式（未设置 `HERMES_INSTALL_DIR` 时） | 宿主机安装模式（`init.sh` 的配置） |
 |---|---|---|
 | 容器内的 Hermes | 镜像 `HERMES_AGENT_IMAGE` 自带 | 服务用户已安装的 Hermes，只读挂载进容器 |
-| 镜像 | `docker.io/nousresearch/hermes-agent` | 基础镜像 `AGENT_BASE_IMAGE`：默认 `docker.io/library/ubuntu:24.04`，或在本机构建的 `localhost/hermes-agent-base:24.04` |
+| 镜像 | `docker.io/nousresearch/hermes-agent` | 在本机构建的基础镜像 `localhost/hermes-agent-base:24.04`（`AGENT_BASE_IMAGE`） |
 | 容器内运行身份 | 镜像的 `hermes` 用户（容器内 uid 10000，宿主机上为 subuid 中的一个） | `--userns=keep-id`：与服务用户相同的 uid，数据卷中的文件在宿主机上也属于服务用户 |
 | 升级 | 拉取新镜像后重建容器 | 在宿主机上 `hermes update`，然后 `python hosts.py --restart-agents` |
 
@@ -168,24 +167,18 @@ sudo systemctl daemon-reload
 
 ```ini
 HERMES_INSTALL_DIR=/home/zhengc/.hermes/hermes-agent
-# 可选：基础镜像，默认 docker.io/library/ubuntu:24.04
-# AGENT_BASE_IMAGE=localhost/hermes-agent-base:24.04
+AGENT_BASE_IMAGE=localhost/hermes-agent-base:24.04
 ```
 
-**基础镜像从哪里来：** 宿主机安装模式下，Hermes 的代码、Python 和依赖都来自只读挂载的宿主机安装，基础镜像只需提供 glibc、`/bin/sh`、`awk` 和 Agent 终端里常用的工具。有两种方式：
-
-| 方式 | 命令 | 是否需要访问镜像仓库 |
-|---|---|---|
-| 拉取官方镜像（默认） | `init.sh` 自动执行 `podman pull docker.io/library/ubuntu:24.04` | 需要访问 docker.io |
-| **在本机构建** | `./init.sh --build-base-image` | **不需要**：只用本机 apt 已配置的软件源（例如国内镜像站） |
-
-`--build-base-image` 的过程：
+**基础镜像从哪里来：** 宿主机安装模式下，Hermes 的代码、Python 和依赖都来自只读挂载的宿主机安装，基础镜像只需提供 glibc、`/bin/sh`、`awk` 和 Agent 终端里常用的工具。`init.sh` 在每台主机上自行构建它，**不需要访问任何镜像仓库**，只用本机 apt 已配置的软件源（例如国内镜像站）。镜像不存在时，`init.sh` 自动构建：
 1. 用 `debootstrap`（缺少时自动安装）从 `/etc/apt/sources.list.d/ubuntu.sources` 中的软件源，下载与本机相同版本（noble）和架构的最小 Ubuntu 系统到 `/var/tmp` 下的临时目录。同时安装 `ca-certificates`、`curl`、`git`、`less`、`procps`、`ripgrep`、`tzdata`、`unzip`、`xz-utils`。
 2. 清理 apt 缓存，把容器内的软件源设为同一镜像站。
 3. 用 `sudo tar | podman import` 导入为当前用户（无 root）的镜像 `localhost/hermes-agent-base:24.04`。
 4. 删除临时目录，并在 `.env` 中设置 `AGENT_BASE_IMAGE=localhost/hermes-agent-base:24.04`。
 
-`debootstrap` 需要 root，所以这一步会使用 sudo；整个过程需要几分钟，镜像约 200 MB。**多台主机时，每台 Slave 也要有同名镜像**：在 Slave 上运行 `./init.sh --role slave --build-base-image ...`。`--add-slave` 会检查这一点，缺少时提示该命令。
+`debootstrap` 需要 root，所以这一步会使用 sudo；整个过程需要几分钟，镜像约 200 MB。**多台主机时，每台 Slave 也要有同名镜像**：`./init.sh --role slave ...` 会在 Slave 上同样构建它；`--add-slave` 会检查这一点。
+
+**重新构建：** 镜像已存在时 `init.sh` 不会重建。要更新镜像里的软件包，或更换软件源、`BASE_IMAGE_PACKAGES` 后，运行 `./init.sh --build-base-image`（Slave 上为 `./init.sh --role slave --build-base-image`，每台主机各自运行）。构建失败时保留原镜像。已有 Agent 的容器继续使用旧镜像，直到容器被重建（例如修改模型配置）；`hosts.py --restart-agents` 只重启容器，不会换镜像。
 
 **模式只在创建容器时生效，请在创建 Agent 之前选定：** 两种模式下数据卷中文件的属主不同（镜像模式为容器内 uid 10000，宿主机安装模式为服务用户），已在一种模式下创建的 Agent 不要切换到另一种模式（修改模型配置会按当前模式重建容器）。
 
@@ -331,7 +324,6 @@ sudo sysctl --system
    git clone -b multiusermgmt https://github.com/29217321/hermes-agent.git ~/hermes-mum
    cd ~/hermes-mum/multiusermgmt
    ./init.sh --role slave --master-key 'ssh-ed25519 AAAA… hermes-mum@master'
-   # Master 用 --build-base-image 构建了本地基础镜像时，Slave 也加上 --build-base-image
    ```
 
    脚本完成以下工作：

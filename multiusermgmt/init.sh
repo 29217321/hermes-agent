@@ -10,19 +10,19 @@
 #
 #   ./init.sh                       # master: install / configure what is missing, then check everything
 #   ./init.sh --check               # check only; change nothing (exit 1 if anything needs fixing)
-#   ./init.sh --mode image          # agents run the Hermes Agent image instead of your Hermes install
-#   ./init.sh --no-service          # do not install / start the hermes-mum systemd user service
-#   ./init.sh --yes                 # no questions: keep or generate the database settings
-#   ./init.sh --build-base-image    # host-install mode: build the agents' base image on this machine from
-#                                   # its own apt mirror (debootstrap + podman import), no registry needed
+#   ./init.sh --hermes-dir DIR      # your Hermes install, if not ~/.hermes/hermes-agent
+#   ./init.sh --build-base-image    # rebuild the agents' base image even if present (master or slave)
 #   ./init.sh --role slave --master-key 'ssh-ed25519 AAAA... hermes-mum@master'   [--data-root DIR]
 #                                   # slave: rootless Podman + data root + the master's key; prints step 3
 #   ./init.sh --add-slave NAME ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock [--data-root DIR]
 #                                   # master: trust and probe the slave, add it to hosts.json, restart
 #
-# The master's last step creates the PostgreSQL database: it asks for the database name (default
-# multiusermgmt), the database user and its password. Safe to run again: every step checks first and only
-# changes what is missing. Existing values in Server/.env are never overwritten (except DATABASE_URL).
+# Agents run your Hermes install (mounted read-only) on a base image built on this machine from its own
+# apt mirror (debootstrap + podman import): nothing is pulled from a registry. The master's last step
+# creates the PostgreSQL database: it asks for the database name (default multiusermgmt), the database
+# user and its password (no questions when stdin is not a terminal). Safe to run again: every step checks
+# first and only changes what is missing. Existing values in Server/.env are never overwritten (except
+# DATABASE_URL and AGENT_BASE_IMAGE).
 set -Eeuo pipefail
 
 # ---------------------------------------------------------------------------------------------------
@@ -42,11 +42,9 @@ SUBID_COUNT=65536
 DB_NAME_DEFAULT="multiusermgmt"
 DB_ROLE_DEFAULT="hermes_mum"
 DATA_ROOT_DEFAULT="$HOME/multiusermgmt_data"
-BASE_IMAGE_DEFAULT="docker.io/library/ubuntu:24.04"
-LOCAL_BASE_IMAGE="localhost/hermes-agent-base:24.04"   # built here by --build-base-image (no registry needed)
+BASE_IMAGE="localhost/hermes-agent-base:24.04"   # the agents' image, built on every host (no registry needed)
 # Everyday tools for the agent's terminal; Hermes itself comes from the mounted host install.
 BASE_IMAGE_PACKAGES="ca-certificates,curl,git,less,procps,ripgrep,tzdata,unzip,xz-utils"
-HERMES_IMAGE_DEFAULT="docker.io/nousresearch/hermes-agent:latest"
 
 APT_PACKAGES=(
   systemd dbus-user-session                       # user systemd instance + user D-Bus (systemctl --user)
@@ -58,9 +56,6 @@ SLAVE_PACKAGES=(openssh-server)                   # the master reaches this host
 SLAVE_KEY_DEFAULT="$HOME/.ssh/hermes_nodes"       # the master's key for its slaves
 
 CHECK_ONLY=0
-INSTALL_SERVICE=1
-ASSUME_YES=0
-MODE=""                  # host | image; default: host when a Hermes install is found
 HERMES_DIR=""
 ROLE=master
 MASTER_KEY=""
@@ -68,16 +63,13 @@ DATA_ROOT_ARG=""
 ADD_SLAVE_NAME=""
 ADD_SLAVE_URL=""
 MAX_AGENTS_ARG=""
-BUILD_BASE=0
+REBUILD_BASE=0
 
-usage() { sed -n '3,24p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) CHECK_ONLY=1 ;;
-    --no-service) INSTALL_SERVICE=0 ;;
-    --yes|-y) ASSUME_YES=1 ;;
-    --mode) MODE="${2:-}"; shift ;;
     --hermes-dir) HERMES_DIR="${2:-}"; shift ;;
     --role) ROLE="${2:-}"; shift ;;
     --master-key) MASTER_KEY="${2:-}"; shift ;;
@@ -85,20 +77,20 @@ while [ $# -gt 0 ]; do
     --data-root) DATA_ROOT_ARG="${2:-}"; shift ;;
     --add-slave) ADD_SLAVE_NAME="${2:-}"; ADD_SLAVE_URL="${3:-}"; shift 2 ;;
     --max-agents) MAX_AGENTS_ARG="${2:-}"; shift ;;
-    --build-base-image) BUILD_BASE=1 ;;
+    --build-base-image) REBUILD_BASE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
 done
-case "$MODE" in ""|host|image) ;; *) echo "--mode must be host or image" >&2; exit 2 ;; esac
 case "$ROLE" in master|slave) ;; worker) ROLE=slave ;; *) echo "--role must be master or slave" >&2; exit 2 ;; esac
+if [ "$REBUILD_BASE" = 1 ] && [ "$CHECK_ONLY" = 1 ]; then echo "--build-base-image changes the image; it has no --check mode" >&2; exit 2; fi
 if [ -n "$ADD_SLAVE_NAME" ] && { [ -z "$ADD_SLAVE_URL" ] || [ "$ROLE" != master ]; }; then
   echo "--add-slave NAME SSH_URL runs on the master" >&2; exit 2
 fi
 if [ "$ROLE" = slave ]; then APT_PACKAGES+=("${SLAVE_PACKAGES[@]}"); else APT_PACKAGES+=("${MASTER_PACKAGES[@]}"); fi
 INTERACTIVE=0
-if [ "$ASSUME_YES" = 0 ] && [ "$CHECK_ONLY" = 0 ] && [ -t 0 ] && { : </dev/tty; } 2>/dev/null; then INTERACTIVE=1; fi
+if [ "$CHECK_ONLY" = 0 ] && [ -t 0 ] && { : </dev/tty; } 2>/dev/null; then INTERACTIVE=1; fi
 
 # ---------------------------------------------------------------------------------------------------
 # Output helpers
@@ -252,7 +244,7 @@ print(u.username, u.hostname, u.port or 22)' "$ADD_SLAVE_URL") || die "the URL m
     if [ "$INTERACTIVE" = 1 ]; then
       [[ "$(ask "Do they match the slave's own fingerprints? (y/n)" n)" =~ ^[Yy] ]] || die "not trusted; nothing changed"
     else
-      warn "--yes: trusting the host key without a fingerprint check"
+      warn "not interactive: trusting the host key without a fingerprint check"
     fi
     mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
     printf '%s\n' "$keys" >> "$HOME/.ssh/known_hosts"; chmod 600 "$HOME/.ssh/known_hosts"
@@ -418,35 +410,22 @@ fi
 section "Hermes for the agent containers"
 EXISTING_INSTALL="$(env_get HERMES_INSTALL_DIR)"
 HERMES_DIR="${HERMES_DIR:-${EXISTING_INSTALL:-$HOME/.hermes/hermes-agent}}"
-if [ -z "$MODE" ]; then
-  if [ -n "$EXISTING_INSTALL" ]; then MODE=host
-  # An already configured deployment without HERMES_INSTALL_DIR stays in image mode: its agents' volumes
-  # belong to the image's user, and switching would break them.
-  elif [ -n "$(env_get JWT_SECRET)" ]; then MODE=image
-  elif [ -f "$HERMES_DIR/hermes_bootstrap.py" ]; then MODE=host
-  else MODE=image; fi
+if [ -z "$EXISTING_INSTALL" ] && [ -n "$(env_get JWT_SECRET)" ]; then
+  # Agents created by the server's image mode own their volumes as the image's user (uid 10000).
+  warn "Server/.env has no HERMES_INSTALL_DIR: agents created before now ran the Hermes Agent image; delete them and create them again"
 fi
-if [ "$MODE" = host ]; then
-  if [ -f "$HERMES_DIR/hermes_bootstrap.py" ]; then
-    ok "Hermes install: $HERMES_DIR (mounted read-only into every agent container)"
-    # pm.environments.install_key: the first 16 hex digits of sha256(resolved checkout path).
-    key="$(python3 -c 'import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:16])' "$HERMES_DIR")"
-    facts="$(dirname "$HERMES_DIR")/installs/$key/facts.json"
-    if [ -f "$facts" ]; then ok "dependency environment recorded in $facts"; else bad "missing $facts: run 'hermes --version' once (or 'hermes pm repair') as $ME"; fi
-  else
-    bad "no Hermes install at $HERMES_DIR (use --hermes-dir DIR, or --mode image)"
-  fi
-  IMAGE="$(env_get AGENT_BASE_IMAGE)"
-  if [ "$BUILD_BASE" = 1 ]; then IMAGE="$LOCAL_BASE_IMAGE"; fi
-  IMAGE="${IMAGE:-$BASE_IMAGE_DEFAULT}"
+if [ -f "$HERMES_DIR/hermes_bootstrap.py" ]; then
+  ok "Hermes install: $HERMES_DIR (mounted read-only into every agent container)"
+  # pm.environments.install_key: the first 16 hex digits of sha256(resolved checkout path).
+  key="$(python3 -c 'import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:16])' "$HERMES_DIR")"
+  facts="$(dirname "$HERMES_DIR")/installs/$key/facts.json"
+  if [ -f "$facts" ]; then ok "dependency environment recorded in $facts"; else bad "missing $facts: run 'hermes --version' once (or 'hermes pm repair') as $ME"; fi
 else
-  ok "image mode: agents run the Hermes Agent image"
-  IMAGE="$(env_get HERMES_AGENT_IMAGE)"; IMAGE="${IMAGE:-$HERMES_IMAGE_DEFAULT}"
-  [ "$BUILD_BASE" = 0 ] || warn "--build-base-image is for host-install mode; image mode runs the Hermes Agent image"
+  bad "no Hermes install at $HERMES_DIR: install Hermes as $ME, or name it with --hermes-dir DIR"
 fi
 
-# The base image for host-install mode, built from this machine's apt sources: a minimal Ubuntu of the
-# same release and architecture (debootstrap), imported into the rootless Podman store.
+# The agents' base image, built from this machine's apt sources: a minimal Ubuntu of the same release
+# and architecture (debootstrap), imported into the rootless Podman store.
 build_base_image() {
   need_sudo || return 1
   command -v debootstrap >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq debootstrap || return 1
@@ -467,7 +446,7 @@ build_base_image() {
     # Root-owned files become the container's root (= this user) in the rootless store.
     sudo tar -C "$rootfs" --numeric-owner -c . \
       | podman import --change 'CMD ["/bin/bash"]' --change 'ENV LANG=C.UTF-8' \
-          --message "multiusermgmt agent base: $suite from $mirror" - "$LOCAL_BASE_IMAGE" >/dev/null || rc=1
+          --message "multiusermgmt agent base: $suite from $mirror" - "$BASE_IMAGE" >/dev/null || rc=1
   else
     info "debootstrap failed; last lines of $rootfs.log:"; tail -n 5 "$rootfs.log" | while read -r line; do info "  $line"; done
     rc=1
@@ -478,35 +457,19 @@ build_base_image() {
   return "$rc"
 }
 
-if podman image exists "$IMAGE" 2>/dev/null; then
-  ok "image present: $IMAGE"
-elif [ "$IMAGE" = "$LOCAL_BASE_IMAGE" ]; then
-  fix "build $IMAGE on this machine (debootstrap + podman import)" build_base_image && ok "built $IMAGE" || true
-elif ! fix "podman pull $IMAGE" podman pull -q "$IMAGE"; then
-  if [ "$MODE" = host ]; then
-    info "cannot pull from the registry? This machine can build the base image itself: ./init.sh --build-base-image"
-    if [ "$INTERACTIVE" = 1 ] && [[ "$(ask "Build $LOCAL_BASE_IMAGE here now? (y/n)" y)" =~ ^[Yy] ]]; then
-      if fix "build $LOCAL_BASE_IMAGE on this machine (debootstrap + podman import)" build_base_image; then
-        IMAGE="$LOCAL_BASE_IMAGE"; PROBLEMS=$((PROBLEMS - 1))   # the failed pull no longer matters
-        ok "built $IMAGE"
-      fi
-    fi
-  else
-    info "or build it from the Hermes source: podman build -t localhost/hermes-agent:latest $HERMES_DIR"
-    info "and set HERMES_AGENT_IMAGE=localhost/hermes-agent:latest (its Dockerfile still pulls a Debian base image)"
-  fi
+if podman image exists "$BASE_IMAGE" 2>/dev/null && [ "$REBUILD_BASE" = 0 ]; then
+  ok "image present: $BASE_IMAGE (rebuild with --build-base-image)"
 else
-  ok "pulled $IMAGE"
-fi
-if podman image exists "$IMAGE" 2>/dev/null; then
-  if [ "$MODE" = host ]; then
-    got="$(podman run --rm --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges --init \
-             --memory=64m --cpus=0.5 --pids-limit=64 "$IMAGE" id -u 2>&1 || true)"
-    if [ "$got" = "$MY_UID" ]; then ok "test container ran as uid $MY_UID with keep-id and resource limits"; else bad "test container failed: $got"; fi
-  else
-    got="$(podman run --rm --memory=64m --cpus=0.5 --pids-limit=64 --entrypoint=true "$IMAGE" 2>&1 && echo ok || true)"
-    if [ "$got" = ok ]; then ok "test container ran with resource limits"; else bad "test container failed: $got"; fi
+  # A failed rebuild keeps the old image: podman import only retags on success.
+  fix "build $BASE_IMAGE on this machine (debootstrap + podman import)" build_base_image && ok "built $BASE_IMAGE" || true
+  if [ "$REBUILD_BASE" = 1 ]; then
+    info "running agents keep the old image until their container is recreated (e.g. a model configuration change)"
   fi
+fi
+if podman image exists "$BASE_IMAGE" 2>/dev/null; then
+  got="$(podman run --rm --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges --init \
+           --memory=64m --cpus=0.5 --pids-limit=64 "$BASE_IMAGE" id -u 2>&1 || true)"
+  if [ "$got" = "$MY_UID" ]; then ok "test container ran as uid $MY_UID with keep-id and resource limits"; else bad "test container failed: $got"; fi
 fi
 
 # ---------------------------------------------------------------------------------------------------
@@ -588,8 +551,7 @@ if [ "$ROLE" = slave ]; then
   finish "slave ready" \
     "This host: $ADDR, $(nproc) CPUs, $MEM_GIB GiB. Its host key fingerprints (the master will ask):" \
     "  $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub')" \
-    "Agent image here: $IMAGE (the master's AGENT_BASE_IMAGE must be present here too: use the same" \
-    "  --build-base-image choice on master and slaves)." \
+    "Agent image here: $BASE_IMAGE (built on this host, like on the master)." \
     "Now run on the master (in multiusermgmt/):" \
     "  ./init.sh --add-slave ${NAME:-node} ssh://$ME@$ADDR$PORT_PART$XDG_RUNTIME_DIR/podman/podman.sock --data-root $DATA_ROOT"
 fi
@@ -660,10 +622,8 @@ write_env() {
   if [ "$(env_get PUBLIC_BASE_URL)" = "http://localhost:8080" ] && [ -n "$ip" ]; then
     env_set PUBLIC_BASE_URL "http://$ip:$(env_get PORT | grep . || echo 8080)"
   fi
-  if [ "$MODE" = host ]; then
-    env_default HERMES_INSTALL_DIR "$HERMES_DIR"
-    if [ "$IMAGE" != "$BASE_IMAGE_DEFAULT" ] && [ "$(env_get AGENT_BASE_IMAGE)" != "$IMAGE" ]; then env_set AGENT_BASE_IMAGE "$IMAGE"; fi
-  fi
+  env_default HERMES_INSTALL_DIR "$HERMES_DIR"
+  [ "$(env_get AGENT_BASE_IMAGE)" = "$BASE_IMAGE" ] || env_set AGENT_BASE_IMAGE "$BASE_IMAGE"
   env_default AGENT_DATA_ROOT "$DATA_ROOT_DEFAULT"
 }
 if [ "$CHECK_ONLY" = 1 ]; then
@@ -673,7 +633,8 @@ else
 fi
 if [ -f "$ENV_FILE" ]; then
   if [ "$(stat -c %a "$ENV_FILE")" = 600 ]; then ok "Server/.env is private (600)"; else warn "Server/.env should be chmod 600: it holds the database password and keys"; fi
-  if [ "$MODE" = host ] && [ -z "$(env_get HERMES_INSTALL_DIR)" ]; then warn "Server/.env has no HERMES_INSTALL_DIR: agents would use the image"; fi
+  if [ -z "$(env_get HERMES_INSTALL_DIR)" ]; then warn "Server/.env has no HERMES_INSTALL_DIR: agents would run the Hermes Agent image"; fi
+  if [ "$(env_get AGENT_BASE_IMAGE)" != "$BASE_IMAGE" ]; then warn "Server/.env: AGENT_BASE_IMAGE should be $BASE_IMAGE"; fi
   info "Back up MODEL_CONFIG_KEY from Server/.env: without it, saved model tokens cannot be decrypted."
 fi
 
@@ -851,7 +812,7 @@ fi
 # ---------------------------------------------------------------------------------------------------
 # 12. The service itself (systemd user unit)
 # ---------------------------------------------------------------------------------------------------
-if [ "$INSTALL_SERVICE" = 1 ] && [ "$USER_MANAGER" = 1 ]; then
+if [ "$USER_MANAGER" = 1 ]; then
   section "Service ($UNIT_NAME)"
   UNIT_FILE="$HOME/.config/systemd/user/$UNIT_NAME"
   UNIT="[Unit]
@@ -911,8 +872,7 @@ else
   info "single host: agents run on this machine only"
 fi
 if [ -f "$SLAVE_KEY_DEFAULT.pub" ]; then
-  info "To add a slave host (another Ubuntu 24.04 machine with the same user and, in host-install mode,"
-  info "the same Hermes install path):"
+  info "To add a slave host (another Ubuntu 24.04 machine with the same user and the same Hermes install path):"
   info "  1. on the slave, in multiusermgmt/:  ./init.sh --role slave --master-key '$(cat "$SLAVE_KEY_DEFAULT.pub")'"
   info "  2. here: run the ./init.sh --add-slave ... command the slave prints"
 fi

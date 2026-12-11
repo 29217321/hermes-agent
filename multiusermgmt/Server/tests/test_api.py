@@ -1256,7 +1256,7 @@ def test_probe_checks_podman_the_data_root_and_the_hermes_install_on_the_target_
                 raise ImageNotFound("localhost/hermes-agent-base:24.04: image not known")
 
     local_image = dataclasses.replace(settings, agent_base_image="localhost/hermes-agent-base:24.04")
-    with pytest.raises(RuntimeUnavailable, match="--build-base-image"):
+    with pytest.raises(RuntimeUnavailable, match="build it there: ./init.sh --role slave"):
         PodmanRuntime(local_image, client_factory=lambda host: NoImage()).probe("node-2")
     with pytest.raises(RuntimeUnavailable, match="not rootless"):
         PodmanRuntime(settings, client_factory=lambda host: _probe_client([], rootless=False)()).probe("node-2")
