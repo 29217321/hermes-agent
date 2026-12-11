@@ -175,6 +175,9 @@ if [ -n "$MAX_AGENTS_ARG" ] && [ "$COMMAND" != add-slave ]; then usage_error "--
 
 CHECK_ONLY=0
 if [ "$COMMAND" = check ]; then CHECK_ONLY=1; fi
+# The command that repairs what --check reports for this role.
+SETUP_CMD="./init.sh"
+if [ "$ROLE" = slave ]; then SETUP_CMD="./init.sh --role slave"; fi
 if [ "$ROLE" = slave ]; then APT_PACKAGES+=("${SLAVE_PACKAGES[@]}"); else APT_PACKAGES+=("${MASTER_PACKAGES[@]}"); fi
 INTERACTIVE=0
 if [ "$CHECK_ONLY" = 0 ] && [ -t 0 ] && { : </dev/tty; } 2>/dev/null; then INTERACTIVE=1; fi
@@ -194,11 +197,35 @@ info()    { printf '    %s\n' "$1"; }
 die()     { printf '\n%s✗ %s%s\n' "$R" "$1" "$N" >&2; exit 1; }
 trap 'die "init.sh stopped at line $LINENO: $BASH_COMMAND"' ERR
 
-# Runs a changing step, or reports it as needed under --check.
+# "→ to fix: ..." under a failed check: what to do and who does it.
+todo() { info "→ to fix: $1"; }
+
+# Who repairs a step --check found missing: $1 = 1 when the step needs root, $2 = the command.
+fix_hint() {
+  local cmd="${2:-$SETUP_CMD}"
+  if [ "$1" = 0 ]; then
+    todo "run $cmd as $ME (no sudo needed)"
+  elif [ "$SUDO_STATE" = no ]; then
+    todo "needs root and $ME has no sudo rights: an administrator must do it (running $cmd lists the exact commands)"
+  else
+    todo "run $cmd as $ME; this step uses sudo (you may be asked for your password)"
+  fi
+}
+
+# fix [--root] [--cmd COMMAND] WHAT FUNCTION [ARGS...]: runs a changing step, or under --check reports it
+# as needed, with the command that does it (default: the setup command) and whether it needs root.
 CURRENT_STEP=""
 fix() {
+  local root=0 cmd=""
+  while :; do
+    case "$1" in
+      --root) root=1; shift ;;
+      --cmd) cmd="$2"; shift 2 ;;
+      *) break ;;
+    esac
+  done
   local what="$1"; shift
-  if [ "$CHECK_ONLY" = 1 ]; then bad "needs: $what"; return 1; fi
+  if [ "$CHECK_ONLY" = 1 ]; then bad "needs: $what"; fix_hint "$root" "$cmd"; return 1; fi
   info "→ $what"
   CURRENT_STEP="$what"
   if "$@"; then return 0; fi
@@ -289,7 +316,7 @@ finish() {
     exit 0
   fi
   printf '  %s✗ %d problem(s)%s, %d warning(s).' "$R" "$PROBLEMS" "$N" "$WARNINGS"
-  [ "$CHECK_ONLY" = 1 ] && printf ' Run the setup command without --check to fix what it can.'
+  [ "$CHECK_ONLY" = 1 ] && printf ' Run %s as %s to fix what it can (see each "→ to fix" line).' "$SETUP_CMD" "$ME"
   printf '\n'
   exit 1
 }
@@ -327,13 +354,20 @@ step_os() {
   fi
   [ "$(ps -p 1 -o comm=)" = systemd ] || die "systemd is not PID 1 (a container or WSL without systemd?); the service needs a systemd host"
   SYSTEMD_VERSION="$(systemctl --version | awk 'NR==1{print $2}')"
-  if [ "${SYSTEMD_VERSION:-0}" -ge "$MIN_SYSTEMD" ]; then ok "systemd $SYSTEMD_VERSION"; else bad "systemd $SYSTEMD_VERSION is older than $MIN_SYSTEMD"; fi
-  if [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]; then ok "cgroup v2 (unified hierarchy)"; else bad "cgroup v1 in use; rootless resource limits need cgroup v2 (Ubuntu 24.04's default)"; fi
+  if [ "${SYSTEMD_VERSION:-0}" -ge "$MIN_SYSTEMD" ]; then ok "systemd $SYSTEMD_VERSION"; else
+    bad "systemd $SYSTEMD_VERSION is older than $MIN_SYSTEMD"; todo "an administrator upgrades this host to Ubuntu 24.04 or newer (init.sh cannot)"; fi
+  if [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]; then ok "cgroup v2 (unified hierarchy)"; else
+    bad "cgroup v1 in use; rootless resource limits need cgroup v2 (Ubuntu 24.04's default)"
+    todo "an administrator removes systemd.unified_cgroup_hierarchy=0 from the kernel command line (GRUB) and reboots (init.sh cannot)"
+  fi
 }
 
 check_podman_version() {
   PODMAN_VERSION="$(podman version --format '{{.Client.Version}}' 2>/dev/null || echo 0)"
-  if version_ge "$PODMAN_VERSION" "$MIN_PODMAN"; then ok "Podman $PODMAN_VERSION"; else bad "Podman $PODMAN_VERSION; need $MIN_PODMAN or newer"; fi
+  if version_ge "$PODMAN_VERSION" "$MIN_PODMAN"; then ok "Podman $PODMAN_VERSION"; else
+    bad "Podman $PODMAN_VERSION; need $MIN_PODMAN or newer"
+    todo "missing: the apt step of $SETUP_CMD installs it (uses sudo); too old: an administrator upgrades to Ubuntu 24.04 or newer"
+  fi
 }
 
 step_packages() {
@@ -350,15 +384,20 @@ step_packages() {
       sudo apt-get update -qq
       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
     }
-    fix "apt install ${missing[*]}" install_packages && ok "installed ${missing[*]}" || true
+    fix --root "apt install ${missing[*]}" install_packages && ok "installed ${missing[*]}" || true
   fi
   PY_VERSION="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo 0)"
-  if version_ge "$PY_VERSION" "$MIN_PYTHON"; then ok "Python $PY_VERSION"; else bad "Python $PY_VERSION; need $MIN_PYTHON or newer"; fi
+  if version_ge "$PY_VERSION" "$MIN_PYTHON"; then ok "Python $PY_VERSION"; else
+    bad "Python $PY_VERSION; need $MIN_PYTHON or newer"
+    todo "missing: the apt step of $SETUP_CMD installs it (uses sudo); too old: an administrator upgrades to Ubuntu 24.04 or newer"
+  fi
   check_podman_version
   if [ "$ROLE" = master ]; then
-    if python3 -c 'import ensurepip, venv' 2>/dev/null; then ok "python3-venv / ensurepip available"; else bad "python3-venv missing (venv cannot create pip)"; fi
+    if python3 -c 'import ensurepip, venv' 2>/dev/null; then ok "python3-venv / ensurepip available"; else
+      bad "python3-venv missing (venv cannot create pip)"; todo "the apt step of $SETUP_CMD installs python3-venv (uses sudo)"; fi
     PG_VERSION="$(psql --version 2>/dev/null | awk '{print $3}' | cut -d. -f1 || echo 0)"
-    if [ "${PG_VERSION:-0}" -ge "$MIN_POSTGRES" ] 2>/dev/null; then ok "PostgreSQL client $PG_VERSION"; else bad "PostgreSQL ${PG_VERSION:-missing}; need $MIN_POSTGRES or newer"; fi
+    if [ "${PG_VERSION:-0}" -ge "$MIN_POSTGRES" ] 2>/dev/null; then ok "PostgreSQL client $PG_VERSION"; else
+      bad "PostgreSQL ${PG_VERSION:-missing}; need $MIN_POSTGRES or newer"; todo "the apt step of $SETUP_CMD installs postgresql (uses sudo)"; fi
   fi
 }
 
@@ -376,14 +415,14 @@ step_rootless() {
       sudo usermod --add-subuids "$start-$((start + SUBID_COUNT - 1))" --add-subgids "$start-$((start + SUBID_COUNT - 1))" "$ME"
       podman system migrate >/dev/null 2>&1 || true
     }
-    fix "add $SUBID_COUNT subordinate uids/gids for $ME" add_subids && ok "subordinate ids added" || true
+    fix --root "add $SUBID_COUNT subordinate uids/gids for $ME" add_subids && ok "subordinate ids added" || true
   fi
 
   if [ "$(loginctl show-user "$ME" -p Linger --value 2>/dev/null)" = yes ]; then
     ok "linger enabled: your systemd user manager, the service and the containers survive logout and start at boot"
   else
     enable_linger() { need_sudo || return 1; sudo loginctl enable-linger "$ME"; }
-    fix "loginctl enable-linger $ME" enable_linger && ok "linger enabled" || true
+    fix --root "loginctl enable-linger $ME" enable_linger && ok "linger enabled" || true
   fi
 
   for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.5; done
@@ -391,7 +430,8 @@ step_rootless() {
     ok "systemd user manager reachable ($XDG_RUNTIME_DIR)"
     USER_MANAGER=1
   else
-    bad "cannot reach your systemd user manager at $XDG_RUNTIME_DIR/bus. Log in over SSH as $ME directly (not via su), or re-run after linger takes effect."
+    bad "cannot reach your systemd user manager at $XDG_RUNTIME_DIR/bus"
+    todo "log in over SSH as $ME directly (not via su or sudo -iu); right after enabling linger, log out and in again"
     USER_MANAGER=0
   fi
 
@@ -406,7 +446,7 @@ step_rootless() {
       printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf >/dev/null
       sudo systemctl daemon-reload
     }
-    if fix "delegate cpu/memory/pids cgroup controllers to user managers" delegate; then
+    if fix --root "delegate cpu/memory/pids cgroup controllers to user managers" delegate; then
       warn "delegation applies when your user manager restarts: log out of every session (or reboot), then re-run ./init.sh. Until then agent CPU/memory limits cannot be applied."
     fi
   fi
@@ -414,12 +454,16 @@ step_rootless() {
 
 step_podman() {
   section "Rootless Podman and its API socket"
-  if [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)" = true ]; then ok "podman runs rootless"; else bad "podman info failed or is not rootless: run 'podman info' to see why"; fi
+  if [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)" = true ]; then ok "podman runs rootless"; else
+    bad "podman info failed or is not rootless"
+    todo "run 'podman info' as $ME to see why; missing packages or subuid/subgid are set up by $SETUP_CMD"
+  fi
   CGM="$(podman info --format '{{.Host.CgroupManager}}' 2>/dev/null || true)"
   if [ "$CGM" = systemd ]; then
     ok "cgroup manager: systemd (each container gets its own scope under your user manager)"
   else
-    bad "cgroup manager is '${CGM:-unknown}', not systemd: install dbus-user-session and log in again; with cgroupfs, containers are not tracked by your user manager"
+    bad "cgroup manager is '${CGM:-unknown}', not systemd: with cgroupfs, containers are not tracked by your user manager"
+    todo "$SETUP_CMD installs dbus-user-session (uses sudo); then $ME logs out and in again over SSH"
   fi
 
   SOCKET="$XDG_RUNTIME_DIR/podman/podman.sock"
@@ -439,6 +483,7 @@ step_podman() {
     ok "Podman API answers on unix://$SOCKET"
   else
     bad "Podman API does not answer on unix://$SOCKET"
+    todo "$SETUP_CMD enables podman.socket (as $ME, no sudo); if it still fails, $ME runs: systemctl --user status podman.socket"
   fi
 }
 
@@ -450,7 +495,11 @@ check_hermes_install() {
   # pm.environments.install_key: the first 16 hex digits of sha256(resolved checkout path).
   key="$(python3 -c 'import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:16])' "$dir")"
   facts="$(dirname "$dir")/installs/$key/facts.json"
-  if [ ! -f "$facts" ]; then bad "missing $facts: run 'hermes --version' once (or 'hermes pm repair') as $ME"; return 1; fi
+  if [ ! -f "$facts" ]; then
+    bad "missing $facts (the install's dependency environment)"
+    todo "$ME runs 'hermes --version' once (or 'hermes pm repair') on this host"
+    return 1
+  fi
   ok "dependency environment recorded in $facts"
 }
 
@@ -492,7 +541,10 @@ test_base_image() {
   local got
   got="$(podman run --rm --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges --init \
            --memory=64m --cpus=0.5 --pids-limit=64 "$BASE_IMAGE" id -u 2>&1 || true)"
-  if [ "$got" = "$MY_UID" ]; then ok "test container ran as uid $MY_UID with keep-id and resource limits"; else bad "test container failed: $got"; fi
+  if [ "$got" = "$MY_UID" ]; then ok "test container ran as uid $MY_UID with keep-id and resource limits"; else
+    bad "test container failed: $got"
+    todo "fix the Podman problems above first; after cgroup delegation, $ME logs out of every session (or reboots) and runs this again"
+  fi
 }
 
 # Builds the base image only when it is missing (the setup commands).
@@ -501,7 +553,8 @@ step_base_image() {
   if podman image exists "$BASE_IMAGE" 2>/dev/null; then
     ok "image present: $BASE_IMAGE (rebuild with ./init.sh --build-base-image)"
   else
-    fix "build $BASE_IMAGE on this machine (debootstrap + podman import)" build_base_image && ok "built $BASE_IMAGE" || true
+    fix --root --cmd "$SETUP_CMD (or only this step: ./init.sh --build-base-image)" \
+      "build $BASE_IMAGE on this machine (debootstrap + podman import)" build_base_image && ok "built $BASE_IMAGE" || true
   fi
   test_base_image
 }
@@ -534,7 +587,7 @@ step_hermes() {
     # Agents created by the server's image mode own their volumes as the image's user (uid 10000).
     warn "Server/.env has no HERMES_INSTALL_DIR: agents created before now ran the Hermes Agent image; delete them and create them again"
   fi
-  check_hermes_install "$HERMES_DIR" || info "install Hermes as $ME, or point to your install: ./init.sh --set-hermes-dir DIR"
+  check_hermes_install "$HERMES_DIR" || todo "$ME installs Hermes at $HERMES_DIR, or points to the install: ./init.sh --set-hermes-dir DIR"
 }
 
 step_postgres_server() {
@@ -546,7 +599,7 @@ step_postgres_server() {
     ok "postgresql service active"
   else
     start_pg() { need_sudo || return 1; sudo systemctl enable --now postgresql; }
-    fix "sudo systemctl enable --now postgresql" start_pg && ok "postgresql started" || true
+    fix --root "sudo systemctl enable --now postgresql" start_pg && ok "postgresql started" || true
   fi
   if [ "$PG_ADMIN" = 1 ]; then
     SERVER_PG="$(psql_su -c 'SHOW server_version_num' 2>/dev/null || true)"
@@ -554,6 +607,7 @@ step_postgres_server() {
       ok "PostgreSQL server $((SERVER_PG / 10000))"
     else
       bad "cannot query the PostgreSQL server as the postgres superuser (or it is older than $MIN_POSTGRES)"
+      todo "an administrator checks: sudo systemctl status postgresql; sudo -u postgres psql -c 'SHOW server_version'"
     fi
     LISTEN="$(psql_su -c 'SHOW listen_addresses' 2>/dev/null || true)"
     if [ "$LISTEN" = localhost ] || [ "$LISTEN" = 127.0.0.1 ]; then
@@ -584,6 +638,7 @@ step_venv() {
     ok "service modules import"
   else
     bad "service modules do not import in $VENV"
+    todo "run $SETUP_CMD as $ME (no sudo needed): it installs Server/requirements.txt into Server/.venv"
   fi
 }
 
@@ -603,14 +658,17 @@ step_env() {
     env_default AGENT_DATA_ROOT "$DATA_ROOT_DEFAULT"
   }
   if [ "$CHECK_ONLY" = 1 ]; then
-    [ -f "$ENV_FILE" ] || bad "needs: Server/.env (run ./init.sh)"
+    if [ ! -f "$ENV_FILE" ]; then bad "needs: Server/.env (keys, data root, Hermes install, base image)"; fix_hint 0; fi
   else
     write_env
   fi
   if [ -f "$ENV_FILE" ]; then
-    if [ "$(stat -c %a "$ENV_FILE")" = 600 ]; then ok "Server/.env is private (600)"; else warn "Server/.env should be chmod 600: it holds the database password and keys"; fi
-    if [ -z "$(env_get HERMES_INSTALL_DIR)" ]; then warn "Server/.env has no HERMES_INSTALL_DIR: agents would run the Hermes Agent image"; fi
-    if [ "$(env_get AGENT_BASE_IMAGE)" != "$BASE_IMAGE" ]; then warn "Server/.env: AGENT_BASE_IMAGE should be $BASE_IMAGE"; fi
+    if [ "$(stat -c %a "$ENV_FILE")" = 600 ]; then ok "Server/.env is private (600)"; else
+      warn "Server/.env should be chmod 600: it holds the database password and keys"; todo "$ME runs: chmod 600 Server/.env (or $SETUP_CMD)"; fi
+    if [ -z "$(env_get HERMES_INSTALL_DIR)" ]; then
+      warn "Server/.env has no HERMES_INSTALL_DIR: agents would run the Hermes Agent image"; todo "run ./init.sh --set-hermes-dir DIR (or $SETUP_CMD for ~/.hermes/hermes-agent) as $ME"; fi
+    if [ "$(env_get AGENT_BASE_IMAGE)" != "$BASE_IMAGE" ]; then
+      warn "Server/.env: AGENT_BASE_IMAGE should be $BASE_IMAGE"; todo "run $SETUP_CMD as $ME (no sudo needed): it sets it"; fi
     info "Back up MODEL_CONFIG_KEY from Server/.env: without it, saved model tokens cannot be decrypted."
   fi
 }
@@ -638,7 +696,7 @@ step_ports() {
       echo "net.ipv4.ip_unprivileged_port_start=$LOWEST" | sudo tee /etc/sysctl.d/50-hermes-mum-ports.conf >/dev/null
       sudo sysctl -q --system
     }
-    fix "allow non-root services to bind port $LOWEST (sysctl net.ipv4.ip_unprivileged_port_start=$LOWEST)" allow_ports \
+    fix --root "allow non-root services to bind port $LOWEST (sysctl net.ipv4.ip_unprivileged_port_start=$LOWEST)" allow_ports \
       && ok "ports from $LOWEST up may be bound by $ME" || true
   fi
 
@@ -646,7 +704,10 @@ step_ports() {
     holder="$(ss -ltnpH "sport = :$port" 2>/dev/null | head -n1 || true)"
     if [ -z "$holder" ]; then ok "port $port is free"
     elif grep -q 'server.py\|python' <<<"$holder" && systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null; then ok "port $port is used by $UNIT_NAME"
-    else bad "port $port is already in use: ${holder##* }  (change PORT / HTTP_PORT in Server/.env)"; fi
+    else
+      bad "port $port is already in use: ${holder##* }"
+      todo "stop that program (its owner or an administrator), or $ME sets another PORT / HTTP_PORT in Server/.env"
+    fi
   done
 
   if ! command -v ufw >/dev/null; then
@@ -657,6 +718,7 @@ step_ports() {
     if need_sudo; then UFW_STATUS="$(sudo ufw status 2>/dev/null || true)"; fi
     if [ -z "$UFW_STATUS" ]; then
       warn "could not read the ufw status (needs sudo)"
+      todo "an administrator checks that 'sudo ufw status' allows ${PORTS[*]}/tcp"
     elif grep -q 'Status: inactive' <<<"$UFW_STATUS"; then
       ok "ufw is inactive: the host firewall does not block ${PORTS[*]}/tcp"
     else
@@ -665,12 +727,12 @@ step_ports() {
           ok "ufw allows $port/tcp"
         else
           open_port() { need_sudo || return 1; sudo ufw allow "$1/tcp" comment 'hermes-mum' >/dev/null; }
-          fix "sudo ufw allow $port/tcp" open_port "$port" && ok "ufw now allows $port/tcp" || true
+          fix --root "sudo ufw allow $port/tcp" open_port "$port" && ok "ufw now allows $port/tcp" || true
         fi
       done
     fi
   fi
-  info "Cloud or corporate firewalls (security groups) are outside this host: open ${PORTS[*]}/tcp there too."
+  info "Cloud or corporate firewalls (security groups) are outside this host: their administrator opens ${PORTS[*]}/tcp there too."
 }
 
 # Database: name, user, password → role, database, tables.
@@ -686,7 +748,8 @@ step_database() {
     ok "Server/.env connects: database '$(url_part db)' as user '$(url_part user)'"
     if [ "$CHECK_ONLY" = 1 ] || [[ "$(ask "Keep this database? (y/n)" y)" =~ ^[Yy] ]]; then KEEP_DB=1; fi
   elif [ "$CHECK_ONLY" = 1 ]; then
-    bad "needs: database settings (DATABASE_URL in Server/.env does not connect); run ./init.sh"
+    bad "needs: database settings (DATABASE_URL in Server/.env does not connect)"
+    todo "run ./init.sh as $ME: it asks for the database name, user and password and creates them (uses sudo for 'sudo -u postgres psql'; without sudo rights an administrator creates them)"
   fi
 
   valid_ident() { [[ "$1" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]; }
@@ -755,7 +818,8 @@ SQL
     present="$(psql "$DB_URL" -qtAc "SELECT string_agg(table_name, ' ') FROM information_schema.tables WHERE table_schema = 'public'")"
     missing_tables=()
     for t in "${TABLES[@]}"; do [[ " $present " == *" $t "* ]] || missing_tables+=("$t"); done
-    if [ "${#missing_tables[@]}" -eq 0 ]; then ok "all ${#TABLES[@]} tables present: ${TABLES[*]}"; else bad "missing tables: ${missing_tables[*]}"; fi
+    if [ "${#missing_tables[@]}" -eq 0 ]; then ok "all ${#TABLES[@]} tables present: ${TABLES[*]}"; else
+      bad "missing tables: ${missing_tables[*]}"; todo "run ./init.sh as $ME (no sudo needed): it applies sql/01..06"; fi
   fi
 
   # Everything is configured: load the settings the way the server does.
@@ -764,6 +828,7 @@ SQL
       ok "settings load: $out"
     else
       bad "settings do not load: ${out##*$'\n'}"
+      todo "$ME corrects that setting in Server/.env (see Server/.env.example), then runs ./init.sh --check"
     fi
   fi
 }
@@ -792,10 +857,16 @@ WantedBy=default.target"
     write_unit() { mkdir -p "$(dirname "$UNIT_FILE")"; printf '%s\n' "$UNIT" > "$UNIT_FILE"; systemctl --user daemon-reload; }
     fix "write $UNIT_FILE" write_unit && ok "unit file written" || true
   fi
-  if [ "$PROBLEMS" -gt 0 ]; then
-    warn "not starting $UNIT_NAME: fix the problems above first"
+  if [ "$CHECK_ONLY" = 1 ]; then
+    if systemctl --user is-active --quiet "$UNIT_NAME"; then ok "$UNIT_NAME running"; else
+      bad "$UNIT_NAME is not running"
+      todo "run ./init.sh as $ME (no sudo needed): it starts the service once every other check passes"
+    fi
+  elif [ "$PROBLEMS" -gt 0 ]; then
+    warn "not starting or restarting $UNIT_NAME: the problems above come first"
+    todo "fix them (see each '→ to fix' line), then run ./init.sh again: it starts the service"
   elif systemctl --user is-active --quiet "$UNIT_NAME"; then
-    [ "$CHECK_ONLY" = 1 ] || { systemctl --user restart "$UNIT_NAME"; info "restarted $UNIT_NAME to pick up changes"; }
+    systemctl --user restart "$UNIT_NAME"; info "restarted $UNIT_NAME to pick up changes"
     ok "$UNIT_NAME running"
   else
     fix "systemctl --user enable --now $UNIT_NAME" systemctl --user enable --now "$UNIT_NAME" && ok "$UNIT_NAME started" || true
@@ -806,7 +877,10 @@ WantedBy=default.target"
       if grep -q '"ok"' <<<"$(curl -fsk --max-time 3 "$SCHEME://127.0.0.1:$PORT/api/health" 2>/dev/null || true)"; then healthy=1; break; fi
       sleep 1
     done
-    if [ "$healthy" = 1 ]; then ok "health check: $SCHEME://127.0.0.1:$PORT/api/health"; else bad "service is not answering on port $PORT: journalctl --user -u $UNIT_NAME -n 50"; fi
+    if [ "$healthy" = 1 ]; then ok "health check: $SCHEME://127.0.0.1:$PORT/api/health"; else
+      bad "service is not answering on port $PORT"
+      todo "$ME reads why: journalctl --user -u $UNIT_NAME -n 50"
+    fi
   fi
 }
 
@@ -818,13 +892,14 @@ step_slave_key() {
     make_key() { mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; ssh-keygen -q -t ed25519 -N '' -C "hermes-mum@$(hostname -s)" -f "$SLAVE_KEY_DEFAULT"; }
     fix "ssh-keygen -t ed25519 -f $SLAVE_KEY_DEFAULT" make_key && ok "created $SLAVE_KEY_DEFAULT" || true
   else
-    info "no SSH key for slave hosts yet (created by ./init.sh)"
+    info "no SSH key for slave hosts yet (./init.sh creates it when you want to add slaves; nothing is wrong)"
   fi
   HOSTS_FILE="$(env_get AGENT_HOSTS_FILE)"
   if [ -z "$HOSTS_FILE" ]; then
     info "single host: agents run on this machine only"
   elif [ ! -x "$VENV/bin/python" ]; then
-    bad "cannot check the hosts in Server/$HOSTS_FILE without Server/.venv (run ./init.sh)"
+    bad "cannot check the hosts in Server/$HOSTS_FILE without Server/.venv"
+    todo "run ./init.sh as $ME (no sudo needed): it creates Server/.venv"
   else
     info "checking every host through its Podman API (and SSH tunnel), as --add-slave did:"
     if probe_out="$(cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py --probe-hosts 2>&1)"; then
@@ -837,7 +912,7 @@ step_slave_key() {
           *) bad "$line" ;;
         esac
       done <<<"$probe_out"
-      info "fix it on that host (Hermes: the same version at $(env_get HERMES_INSTALL_DIR)), then run ./init.sh --check"
+      todo "on the failing host, as $ME: ./init.sh --check --role slave shows what is missing there; Hermes must be the master's version at $(env_get HERMES_INSTALL_DIR). Then run ./init.sh --check here"
     fi
   fi
   if [ -f "$SLAVE_KEY_DEFAULT.pub" ]; then
@@ -856,11 +931,15 @@ step_sshd() {
     ok "sshd is running"
   else
     start_ssh() { need_sudo || return 1; sudo systemctl enable --now ssh; }
-    fix "sudo systemctl enable --now ssh" start_ssh && ok "sshd started" || true
+    fix --root "sudo systemctl enable --now ssh" start_ssh && ok "sshd started" || true
   fi
   SSH_PORT=22
   CURRENT_STEP="sudo sshd -T (read the effective sshd settings)"
-  need_sudo || return 0
+  if ! need_sudo; then
+    warn "could not read the sshd and ufw settings (needs sudo)"
+    todo "an administrator checks that sshd allows AllowStreamLocalForwarding for $ME and that the SSH port is open"
+    return 0
+  fi
   sshd_settings="$(sudo sshd -T -C "user=$ME,host=master,addr=127.0.0.1" 2>/dev/null || true)"
   SSH_PORT="$(awk '$1 == "port" {print $2; exit}' <<<"$sshd_settings")"; SSH_PORT="${SSH_PORT:-22}"
   streamlocal="$(awk '$1 == "allowstreamlocalforwarding" {print $2}' <<<"$sshd_settings")"
@@ -874,14 +953,14 @@ step_sshd() {
         | sudo tee /etc/ssh/sshd_config.d/50-hermes-mum.conf >/dev/null
       sudo sshd -t && sudo systemctl reload ssh
     }
-    fix "allow Unix socket forwarding for $ME (/etc/ssh/sshd_config.d/50-hermes-mum.conf)" allow_streamlocal \
+    fix --root "allow Unix socket forwarding for $ME (/etc/ssh/sshd_config.d/50-hermes-mum.conf)" allow_streamlocal \
       && ok "sshd now allows it" || true
   fi
   if command -v ufw >/dev/null && grep -q 'Status: active' <<<"$(sudo ufw status 2>/dev/null || true)"; then
     if grep -qE "^($SSH_PORT(/tcp)?|OpenSSH)[[:space:]]+ALLOW" <<<"$(sudo ufw status)"; then ok "ufw allows SSH ($SSH_PORT/tcp)"
     else
       open_ssh() { need_sudo || return 1; sudo ufw allow "$SSH_PORT/tcp" comment 'hermes-mum master' >/dev/null; }
-      fix "sudo ufw allow $SSH_PORT/tcp" open_ssh && ok "ufw now allows $SSH_PORT/tcp" || true
+      fix --root "sudo ufw allow $SSH_PORT/tcp" open_ssh && ok "ufw now allows $SSH_PORT/tcp" || true
     fi
   else
     ok "no active ufw firewall in the way"
@@ -893,7 +972,10 @@ step_master_key() {
   AUTH_KEYS="$HOME/.ssh/authorized_keys"
   if [ -z "$MASTER_KEY" ]; then
     if grep -q 'hermes-mum' "$AUTH_KEYS" 2>/dev/null; then ok "a hermes-mum master key is in $AUTH_KEYS"
-    else bad "no master key: run again with --master-key '<the line ./init.sh printed on the master>'"; fi
+    else
+      bad "no master key in $AUTH_KEYS"
+      todo "$ME runs on this slave: ./init.sh --role slave --master-key '<the line ./init.sh printed on the master>'"
+    fi
     return 0
   fi
   read -r key_type key_blob _ <<<"$MASTER_KEY"

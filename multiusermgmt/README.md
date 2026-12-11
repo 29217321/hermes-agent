@@ -83,7 +83,7 @@ cd ~/hermes-mum/multiusermgmt
 | 服务 | 写入并启动用户级 systemd 单元 `hermes-mum.service`，检查 `/api/health` |
 | Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；已有 Slave 时，用与 `--add-slave` 相同的方式重新检查每台主机（`hosts.py --probe-hosts`：无 root Podman、基础镜像、数据目录、Hermes 能否启动，以及版本是否与 Master 相同）；`--role slave` 与 `--add-slave` 见第 7 节 |
 
-每一项输出 ✓（正常）、!（提醒）或 ✗（问题），最后汇总；有问题时退出码为 1，且不会启动服务。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
+每一项输出 ✓（正常）、!（提醒）或 ✗（问题），最后汇总；有问题时退出码为 1，且不会启动服务。每个 ✗ 下面都有一行 `→ to fix:`，说明由谁（当前用户或管理员）运行哪条命令来修复、是否需要 sudo。例如 `--check` 报告缺少 `hermes-mum.service`、Agent 数据目录或基础镜像时，提示运行 `./init.sh`（基础镜像也可以只运行 `./init.sh --build-base-image`）；`init.sh` 无法修复的（如系统版本、端口被占用），则说明需要手动做什么。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
 
 ### 1. 安装系统软件包
 
