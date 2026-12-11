@@ -9,6 +9,10 @@ the host directory that holds its Hermes data (HERMES_HOME).
 ``python hosts.py --restart-agents`` restarts every running agent container, e.g. after ``hermes update``
 on the host when agents run the host's install (HERMES_INSTALL_DIR): each one then starts on the new code.
 
+``python hosts.py --probe-hosts`` checks every host again the way ``--add-host`` did (``init.sh --check``
+runs it): rootless Podman, the agent image, the data root and the Hermes install, whose version on each
+slave must match the one on host "local".
+
 ``python hosts.py --add-host NAME ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock`` adds a slave host:
 it probes the host through its SSH tunnel exactly as the server will use it (rootless Podman, the agent
 image, the data root, the Hermes install), then writes AGENT_HOSTS_FILE. The first time, the file is created
@@ -136,6 +140,31 @@ def add_host(settings: Settings, name: str, url: str, *, max_agents: int | None,
     return 0
 
 
+def probe_hosts(settings: Settings) -> int:
+    """Probes every host again as --add-host did; each slave's Hermes must match the one on host "local"."""
+    results: dict[str, dict | str] = {}
+    for host in settings.hosts():
+        try:
+            results[host.name] = probe_host(settings, host)
+        except RuntimeUnavailable as exc:
+            results[host.name] = str(exc)
+    reference = results.get(LOCAL_HOST)
+    expected = reference.get("hermes") if isinstance(reference, dict) else None
+    failed = 0
+    for name, facts in results.items():
+        if isinstance(facts, str):
+            problem = facts
+        elif name != LOCAL_HOST and expected and facts.get("hermes") != expected:
+            problem = f"{facts.get('hermes') or 'no Hermes version'} differs from host '{LOCAL_HOST}' ({expected})"
+        else:
+            problem = ""
+        failed += bool(problem)
+        detail = problem or f"Podman {facts['podman']}, image present, data root writable" + (
+            f", {facts['hermes']}" if facts.get("hermes") else "")
+        print(f"{'FAILED' if problem else 'ok'} {name}: {detail}")
+    return 1 if failed else 0
+
+
 def restart_agents(settings, runtime) -> int:
     with psycopg.connect(settings.database_url, row_factory=dict_row) as conn:
         agents = conn.execute("SELECT host, container_name FROM agents WHERE status = 'running' "
@@ -174,6 +203,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--restart-agents", action="store_true",
                         help="restart every running agent container (after `hermes update` on the host)")
+    parser.add_argument("--probe-hosts", action="store_true",
+                        help="check every host again as --add-host does, including its Hermes version")
     parser.add_argument("--list-agents", action="store_true",
                         help="show each web user's agents with their container, host and data directory")
     parser.add_argument("--user", metavar="EMAIL", help="with --list-agents: only this user's agents")
@@ -195,6 +226,8 @@ def main() -> None:
             raise SystemExit(f"not added: {exc}") from None
     if options.list_agents:
         raise SystemExit(list_agents(settings, options.user))
+    if options.probe_hosts:
+        raise SystemExit(probe_hosts(settings))
     if options.restart_agents:
         runtime = PodmanRuntime(settings)
         try:

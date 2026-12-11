@@ -53,7 +53,18 @@ cd ~/hermes-mum/multiusermgmt
 ./init.sh             # 安装和配置缺少的部分，然后再检查一遍
 ```
 
-脚本拒绝以 root 身份运行；只在系统级步骤中使用 sudo（会提示输入密码），其余步骤都以当前用户执行。它依次检查和准备：
+`init.sh` 每次运行只执行一个命令，每个命令只做自己范围内的事。`./init.sh --help` 列出每个命令在哪台主机上运行、做什么、修改哪些配置和文件：
+
+| 命令 | 在哪台主机运行 | 作用 | 修改什么 |
+|---|---|---|---|
+| `./init.sh` | Master | 安装和配置 Master 缺少的部分，检查全部项目，启动（或重启）Web 服务 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像（缺少时构建）、PostgreSQL 角色/库/表、`Server/.venv`、`Server/.env`、Agent 数据目录、端口 sysctl 与 ufw、`hermes-mum.service`、`~/.ssh/hermes_nodes` |
+| `./init.sh --role slave --master-key '…' [--data-root DIR]` | 每台 Slave | 准备无 root Podman、基础镜像、数据目录和 Master 的 SSH 访问，打印要在 Master 上执行的 `--add-slave` 命令 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像、数据目录、`/etc/ssh/sshd_config.d/50-hermes-mum.conf`、ufw 的 SSH 规则、`~/.ssh/authorized_keys` |
+| `./init.sh --add-slave NAME URL [--data-root DIR] [--max-agents N]` | Master | 核对 Slave 主机指纹，经 SSH 隧道检查 Slave，加入主机清单 | `~/.ssh/known_hosts`、`Server/hosts.json`、`.env` 的 `AGENT_HOSTS_FILE`，重启服务 |
+| `./init.sh --set-hermes-dir DIR` | Master | 检查 DIR 是完整的 Hermes 安装后，让 Agent 使用它（默认 `~/.hermes/hermes-agent`，装在别处时在 `./init.sh` 之前运行） | `.env` 的 `HERMES_INSTALL_DIR`（`.env` 不存在时先创建），服务运行中时重启 |
+| `./init.sh --build-base-image` | Master 或 Slave | 即使镜像已存在也重新构建，然后运行测试容器 | 当前用户的 Podman 镜像；缺少时安装 debootstrap |
+| `./init.sh --check [--role slave]` | Master（或 Slave） | 执行 `./init.sh`（或 Slave 准备命令）的全部检查，不做修改；有问题时退出码为 1。在 Master 上还会经 SSH 隧道重新检查每台 Slave，包括 Hermes 版本是否与 Master 相同；`--check --role slave` 不检查 Hermes（路径只有 Master 知道） | 无 |
+
+`./init.sh` 在 Master 上依次检查和准备：
 
 | 步骤 | 内容 |
 |---|---|
@@ -62,7 +73,7 @@ cd ~/hermes-mum/multiusermgmt
 | Agent 基础镜像 | 在本机构建 `localhost/hermes-agent-base:24.04`（见第 3a 节），不从任何镜像仓库拉取，并写入 `AGENT_BASE_IMAGE` |
 | 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（新增委派后需重新登录，再运行一次脚本） |
 | Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器 |
-| Hermes | 使用宿主机安装模式：默认使用 `~/.hermes/hermes-agent`（`--hermes-dir` 指定其他位置），并检查其依赖环境（`installs/<key>/facts.json`）。`init.sh` 不再配置镜像模式 |
+| Hermes | 使用宿主机安装模式：`Server/.env` 中的 `HERMES_INSTALL_DIR`，未设置时为 `~/.hermes/hermes-agent`（用 `./init.sh --set-hermes-dir DIR` 改为其他位置），并检查其依赖环境（`installs/<key>/facts.json`）。`init.sh` 不再配置镜像模式 |
 | 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
 | Agent 数据目录 | 创建 `AGENT_DATA_ROOT`（默认 `~/multiusermgmt_data`，权限 700） |
 | 端口与防火墙 | 服务端口（默认 8080；开启 HTTPS 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；ufw 已启用时放行这些端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行放行 |
@@ -70,7 +81,7 @@ cd ~/hermes-mum/multiusermgmt
 | 后端 | `Server/.venv` 与依赖；生成 `Server/.env`（权限 600）：数据库地址、`JWT_SECRET`、`MODEL_CONFIG_KEY`、本机 IP 的 `PUBLIC_BASE_URL`、`HERMES_INSTALL_DIR`。**已有的值不会被覆盖**；然后按服务的方式加载一次配置以确认有效 |
 | HTTPS 端口 | 仅当 `TLS_MODE` 不是 `off` 时，允许普通用户绑定 80/443 |
 | 服务 | 写入并启动用户级 systemd 单元 `hermes-mum.service`，检查 `/api/health` |
-| Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；`--role slave` 与 `--add-slave` 见第 7 节 |
+| Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；已有 Slave 时，用与 `--add-slave` 相同的方式重新检查每台主机（`hosts.py --probe-hosts`：无 root Podman、基础镜像、数据目录、Hermes 能否启动，以及版本是否与 Master 相同）；`--role slave` 与 `--add-slave` 见第 7 节 |
 
 每一项输出 ✓（正常）、!（提醒）或 ✗（问题），最后汇总；有问题时退出码为 1，且不会启动服务。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
 
@@ -178,7 +189,7 @@ AGENT_BASE_IMAGE=localhost/hermes-agent-base:24.04
 
 `debootstrap` 需要 root，所以这一步会使用 sudo；整个过程需要几分钟，镜像约 200 MB。**多台主机时，每台 Slave 也要有同名镜像**：`./init.sh --role slave ...` 会在 Slave 上同样构建它；`--add-slave` 会检查这一点。
 
-**重新构建：** 镜像已存在时 `init.sh` 不会重建。要更新镜像里的软件包，或更换软件源、`BASE_IMAGE_PACKAGES` 后，运行 `./init.sh --build-base-image`（Slave 上为 `./init.sh --role slave --build-base-image`，每台主机各自运行）。构建失败时保留原镜像。已有 Agent 的容器继续使用旧镜像，直到容器被重建（例如修改模型配置）；`hosts.py --restart-agents` 只重启容器，不会换镜像。
+**重新构建：** 镜像已存在时 `init.sh` 不会重建。要更新镜像里的软件包，或更换软件源、`BASE_IMAGE_PACKAGES` 后，运行 `./init.sh --build-base-image`（Master 和每台 Slave 都各自运行同一条命令）。构建失败时保留原镜像。已有 Agent 的容器继续使用旧镜像，直到容器被重建（例如修改模型配置）；`hosts.py --restart-agents` 只重启容器，不会换镜像。
 
 **模式只在创建容器时生效，请在创建 Agent 之前选定：** 两种模式下数据卷中文件的属主不同（镜像模式为容器内 uid 10000，宿主机安装模式为服务用户），已在一种模式下创建的 Agent 不要切换到另一种模式（修改模型配置会按当前模式重建容器）。
 
@@ -311,7 +322,7 @@ sudo sysctl --system
 
 **SSH 隧道是什么时候建立的：** 不是 `init.sh` 建立的。`init.sh` 只准备好两端：Slave 上的 `podman.socket`、Master 的公钥（只允许端口转发），以及 Master 的 `known_hosts` 和 `hosts.json`。隧道由**运行中的后端**按需建立：第一次访问某台 Slave 时（服务启动后第一次健康检查就会触发），`agent_runtime.SshTunnel` 启动 `ssh -N -L <本地 socket>:<Slave 的 podman.sock> 用户@Slave`。本地 socket 位于 `$TMPDIR/hermes-mum-<uid>/<主机名>.sock`（目录权限 700）。每台 Slave 一个长期运行的 `ssh` 进程，断开后在下一次访问时自动重连；服务停止时关闭。
 
-**主机信息记录在哪里：** 没有数据库表。主机清单在 `AGENT_HOSTS_FILE`（默认 `Server/hosts.json`）中，服务启动时读取；数据库只在 `agents.host` 中记录每个 Agent 所在主机的名字。健康状态只保存在内存中：`placement.watch_hosts` 随服务启动（`server.py` 的 lifespan），每 30 秒通过各主机的 API 调用 `/_ping`，结果写入 `placement.HostHealth`，选择主机时跳过不可达的主机。`python hosts.py` 可以随时查看各主机的连通性、Agent 数和上限。
+**主机信息记录在哪里：** 没有数据库表。主机清单在 `AGENT_HOSTS_FILE`（默认 `Server/hosts.json`）中，服务启动时读取；数据库只在 `agents.host` 中记录每个 Agent 所在主机的名字。健康状态只保存在内存中：`placement.watch_hosts` 随服务启动（`server.py` 的 lifespan），每 30 秒通过各主机的 API 调用 `/_ping`，结果写入 `placement.HostHealth`，选择主机时跳过不可达的主机。`python hosts.py` 可以随时查看各主机的连通性、Agent 数和上限；`python hosts.py --probe-hosts` 像加入主机时那样完整检查每台主机，Slave 的 Hermes 版本与 Master 不同时报错（在 Master 上 `hermes update` 后，记得在每台 Slave 上升级到同一版本）。
 
 **没有自动扩容：** 加入主机是运维操作，按下面三步进行；加入之后，新 Agent 自动分配到负载最低的可用主机。
 

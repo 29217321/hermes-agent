@@ -1318,3 +1318,33 @@ def test_add_host_creates_the_hosts_file_with_this_machine_first(tmp_path, monke
                        local_max_agents=None)
     assert probed == []  # invalid entries never reach the network
     assert json.loads(hosts_file.read_text()) == document
+
+
+def test_probe_hosts_fails_on_an_unreachable_slave_or_a_different_hermes_version(monkeypatch, capsys):
+    import hosts
+    from config import HostConfig
+
+    versions = {"local": "Hermes Agent v0.23.5", "node-2": "Hermes Agent v0.23.5", "node-3": "Hermes Agent v0.22.0"}
+
+    def fake_probe(settings, host):
+        if host.name == "node-4":
+            raise RuntimeUnavailable("cannot reach node-4")
+        return {"podman": "4.9.3", "hermes": versions[host.name]}
+
+    monkeypatch.setattr(hosts, "probe_host", fake_probe)
+    url = "ssh://zhengc@10.0.0.{}/run/user/1000/podman/podman.sock"
+    local = HostConfig("local", "unix:///run/user/1000/podman/podman.sock", max_agents=2)
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, podman_url=local.podman_url, agent_hosts=(
+        local, HostConfig("node-2", url.format(12), max_agents=2)))
+    assert hosts.probe_hosts(settings) == 0
+
+    settings = dataclasses.replace(settings, agent_hosts=(
+        *settings.agent_hosts, HostConfig("node-3", url.format(13), max_agents=2),
+        HostConfig("node-4", url.format(14), max_agents=2)))
+    capsys.readouterr()
+    assert hosts.probe_hosts(settings) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[:2] == ["ok local: Podman 4.9.3, image present, data root writable, Hermes Agent v0.23.5",
+                       "ok node-2: Podman 4.9.3, image present, data root writable, Hermes Agent v0.23.5"]
+    assert out[2] == "FAILED node-3: Hermes Agent v0.22.0 differs from host 'local' (Hermes Agent v0.23.5)"
+    assert out[3] == "FAILED node-4: cannot reach node-4"
