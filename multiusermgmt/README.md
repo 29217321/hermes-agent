@@ -57,12 +57,12 @@ cd ~/hermes-mum/multiusermgmt
 
 | 命令 | 在哪台主机运行 | 作用 | 修改什么 |
 |---|---|---|---|
-| `./init.sh` | Master | 安装和配置 Master 缺少的部分，检查全部项目，启动（或重启）Web 服务 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像（缺少时构建）、PostgreSQL 角色/库/表、`Server/.venv`、`Server/.env`、Agent 数据目录、端口 sysctl 与 ufw、`hermes-mum.service`、`~/.ssh/hermes_nodes` |
+| `./init.sh` | Master | 安装和配置 Master 缺少的部分并检查全部项目；全部通过后，最后一步写入 `Server/.env`，然后启动（或重启）Web 服务 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像（缺少时构建）、PostgreSQL 角色/库/表、`Server/.venv`、`Server/.env`、Agent 数据目录、端口 sysctl 与 ufw、`hermes-mum.service`、`~/.ssh/hermes_nodes` |
 | `./init.sh --role slave --master-key '…' [--data-root DIR]` | 每台 Slave | 准备无 root Podman、基础镜像、数据目录和 Master 的 SSH 访问，打印要在 Master 上执行的 `--add-slave` 命令 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像、数据目录、`/etc/ssh/sshd_config.d/50-hermes-mum.conf`、ufw 的 SSH 规则、`~/.ssh/authorized_keys` |
 | `./init.sh --add-slave NAME URL [--data-root DIR] [--max-agents N]` | Master | 核对 Slave 主机指纹，经 SSH 隧道检查 Slave，加入主机清单 | `~/.ssh/known_hosts`、`Server/hosts.json`、`.env` 的 `AGENT_HOSTS_FILE`，重启服务 |
 | `./init.sh --set-hermes-dir DIR` | Master | 检查 DIR 是完整的 Hermes 安装后，让 Agent 使用它（默认 `~/.hermes/hermes-agent`，装在别处时在 `./init.sh` 之前运行） | `.env` 的 `HERMES_INSTALL_DIR`（`.env` 不存在时先创建），服务运行中时重启 |
 | `./init.sh --build-base-image` | Master 或 Slave | 即使镜像已存在也重新构建，然后运行测试容器 | 当前用户的 Podman 镜像；缺少时安装 debootstrap |
-| `./init.sh --check [--role slave]` | Master（或 Slave） | 执行 `./init.sh`（或 Slave 准备命令）的全部检查，不做修改；有问题时退出码为 1。在 Master 上还会经 SSH 隧道重新检查每台 Slave，包括 Hermes 版本是否与 Master 相同；`--check --role slave` 不检查 Hermes（路径只有 Master 知道） | 无 |
+| `./init.sh --check [--role slave]` | Master（或 Slave） | 执行 `./init.sh`（或 Slave 准备命令）的全部检查，不做修改。`./init.sh` 能以当前用户自行完成的项目（`Server/.venv` 及依赖、`Server/.env`、数据目录、`podman.socket`、单元文件、启动服务；当前用户有 sudo 时还包括创建数据库）标为 ↻，不算问题，在汇总中列出；只有需要 sudo 的步骤、管理员或手动处理的问题才使退出码为 1。在 Master 上还会经 SSH 隧道重新检查每台 Slave，包括 Hermes 版本是否与 Master 相同；`--check --role slave` 不检查 Hermes（路径只有 Master 知道） | 无 |
 
 `./init.sh` 在 Master 上依次检查和准备：
 
@@ -77,13 +77,13 @@ cd ~/hermes-mum/multiusermgmt
 | 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
 | Agent 数据目录 | 创建 `AGENT_DATA_ROOT`（默认 `~/multiusermgmt_data`，权限 700） |
 | 端口与防火墙 | 服务端口（默认 8080；开启 HTTPS 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；ufw 已启用时放行这些端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行放行 |
-| 数据库（最后一步） | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 10 张表；创建或更新角色和库，把 `DATABASE_URL` 写入 `.env`，执行 `sql/01`–`06`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；标准输入不是终端时（如 `./init.sh </dev/null`）不提问，保留可用的数据库或使用默认值并随机生成密码 |
-| 后端 | `Server/.venv` 与依赖；生成 `Server/.env`（权限 600）：数据库地址、`JWT_SECRET`、`MODEL_CONFIG_KEY`、本机 IP 的 `PUBLIC_BASE_URL`、`HERMES_INSTALL_DIR`。**已有的值不会被覆盖**；然后按服务的方式加载一次配置以确认有效 |
+| 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 10 张表；创建或更新角色和库（`DATABASE_URL` 在最后写入 `.env`），执行 `sql/01`–`06`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；标准输入不是终端时（如 `./init.sh </dev/null`）不提问，保留可用的数据库或使用默认值并随机生成密码 |
+| 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
 | HTTPS 端口 | 仅当 `TLS_MODE` 不是 `off` 时，允许普通用户绑定 80/443 |
-| 服务 | 写入并启动用户级 systemd 单元 `hermes-mum.service`，检查 `/api/health` |
+| 服务 | 写入用户级 systemd 单元 `hermes-mum.service`；所有检查（依赖、Podman 与基础镜像、Hermes、数据库与表、端口、数据目录）都通过并写入 `.env` 后才启动（或重启），然后检查 `/api/health` |
 | Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；已有 Slave 时，用与 `--add-slave` 相同的方式重新检查每台主机（`hosts.py --probe-hosts`：无 root Podman、基础镜像、数据目录、Hermes 能否启动，以及版本是否与 Master 相同）；`--role slave` 与 `--add-slave` 见第 7 节 |
 
-每一项输出 ✓（正常）、!（提醒）或 ✗（问题），最后汇总；有问题时退出码为 1，且不会启动服务。每个 ✗ 下面都有一行 `→ to fix:`，说明由谁（当前用户或管理员）运行哪条命令来修复、是否需要 sudo。例如 `--check` 报告缺少 `hermes-mum.service`、Agent 数据目录或基础镜像时，提示运行 `./init.sh`（基础镜像也可以只运行 `./init.sh --build-base-image`）；`init.sh` 无法修复的（如系统版本、端口被占用），则说明需要手动做什么。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
+每一项输出 ✓（正常）、!（提醒）、✗（问题）或（仅 `--check`）↻（留给 `./init.sh` 自行完成），最后汇总；有 ✗ 时退出码为 1。`./init.sh` 有任何 ✗ 时既不写入 `Server/.env`，也不启动服务。每个 ✗ 下面都有一行 `→ to fix:`，说明由谁（当前用户或管理员）运行哪条命令来修复、是否需要 sudo。例如 `--check` 报告缺少基础镜像时，提示运行 `./init.sh`（需要 sudo；也可以只运行 `./init.sh --build-base-image`）；`init.sh` 无法修复的（如系统版本、端口被占用），则说明需要手动做什么。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
 
 ### 1. 安装系统软件包
 

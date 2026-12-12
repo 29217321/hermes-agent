@@ -25,19 +25,23 @@ Commands (one per run)
 
   ./init.sh
       Host:     master.
-      Does:     installs and configures everything the master is missing, checks it all, then starts
-                (or restarts) the web service. Asks for the database name, user and password the first
+      Does:     installs and configures everything the master is missing and checks it all: Python
+                dependencies, Podman and the base image, the Hermes install, the database and its
+                tables, the ports, the data root. Asks for the database name, user and password the first
                 time (no questions when stdin is not a terminal: defaults and a random password).
+                Only when every check passes does it write Server/.env, as its last step, and then start
+                (or restart) the web service; otherwise it lists what to fix and changes neither.
                 With slaves, checks every slave again through its SSH tunnel, as --add-slave did:
                 Podman, base image, data root, and the same Hermes version as on the master.
       Changes:  apt packages; /etc/subuid, /etc/subgid; loginctl linger;
                 /etc/systemd/system/user@.service.d/delegate.conf (cgroup delegation);
                 podman.socket and podman-restart.service (user units, enabled);
                 the base image (built only if missing); PostgreSQL role, database and tables;
-                Server/.venv; Server/.env (created from .env.example; only missing keys are added,
-                DATABASE_URL and AGENT_BASE_IMAGE are set); the agent data root ~/multiusermgmt_data;
+                Server/.venv; the agent data root ~/multiusermgmt_data;
                 /etc/sysctl.d/50-hermes-mum-ports.conf (only for ports < 1024); ufw rules for the web
-                ports; ~/.config/systemd/user/hermes-mum.service (enabled, started or restarted);
+                ports; ~/.config/systemd/user/hermes-mum.service; last, once every check passed:
+                Server/.env (created from .env.example; only missing keys are added, DATABASE_URL and
+                AGENT_BASE_IMAGE are set) and the service (enabled, started or restarted);
                 ~/.ssh/hermes_nodes (the master's SSH key for slaves).
 
   ./init.sh --role slave --master-key 'ssh-ed25519 AAAA... hermes-mum@master' [--data-root DIR]
@@ -79,8 +83,12 @@ Commands (one per run)
 
   ./init.sh --check [--role slave]
       Host:     master (or a slave, with --role slave).
-      Does:     runs the checks of ./init.sh (or of the slave command) and changes nothing. Exit code 1
-                when something needs fixing. On the master this includes every slave's Hermes install
+      Does:     runs the checks of ./init.sh (or of the slave command) and changes nothing. What that
+                command sets up by itself as this user (Server/.venv and its packages, Server/.env, the
+                data root, podman.socket, the unit file, starting the service, and the database when
+                this user has sudo) is marked ↻ and listed in the summary: it does not fail the check.
+                Exit code 1 only for what needs more: a step with sudo, an administrator or a manual
+                fix. On the master this includes every slave's Hermes install
                 (same version, same path); --check --role slave cannot check Hermes, as the path is
                 known only to the master.
       Changes:  nothing.
@@ -189,6 +197,7 @@ if [ -t 1 ]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; N=$'\e[0m';
 PROBLEMS=0
 WARNINGS=0
 ADMIN_STEPS=()           # what an administrator must run when this user cannot use sudo
+PENDING=()               # under --check: what the setup command sets up by itself, as this user
 section() { printf '\n%s== %s ==%s\n' "$B" "$1" "$N"; }
 ok()      { printf '  %s✓%s %s\n' "$G" "$N" "$1"; }
 warn()    { printf '  %s!%s %s\n' "$Y" "$N" "$1"; WARNINGS=$((WARNINGS + 1)); }
@@ -200,20 +209,23 @@ trap 'die "init.sh stopped at line $LINENO: $BASH_COMMAND"' ERR
 # "→ to fix: ..." under a failed check: what to do and who does it.
 todo() { info "→ to fix: $1"; }
 
-# Who repairs a step --check found missing: $1 = 1 when the step needs root, $2 = the command.
+# Under --check, a missing step the setup command does by itself as this user: not a problem, only
+# listed in the summary as what that command will do.
+pending() { printf '  %s↻%s left for %s: %s\n' "$Y" "$N" "$SETUP_CMD" "$1"; PENDING+=("$1"); }
+
+# Who repairs a root step --check found missing: $1 = the command.
 fix_hint() {
-  local cmd="${2:-$SETUP_CMD}"
-  if [ "$1" = 0 ]; then
-    todo "run $cmd as $ME (no sudo needed)"
-  elif [ "$SUDO_STATE" = no ]; then
+  local cmd="${1:-$SETUP_CMD}"
+  if [ "$SUDO_STATE" = no ]; then
     todo "needs root and $ME has no sudo rights: an administrator must do it (running $cmd lists the exact commands)"
   else
     todo "run $cmd as $ME; this step uses sudo (you may be asked for your password)"
   fi
 }
 
-# fix [--root] [--cmd COMMAND] WHAT FUNCTION [ARGS...]: runs a changing step, or under --check reports it
-# as needed, with the command that does it (default: the setup command) and whether it needs root.
+# fix [--root] [--cmd COMMAND] WHAT FUNCTION [ARGS...]: runs a changing step. Under --check, a step
+# without root is left for the setup command; a root step is a problem, with the command that does it
+# (default: the setup command) and who may run it.
 CURRENT_STEP=""
 fix() {
   local root=0 cmd=""
@@ -225,7 +237,10 @@ fix() {
     esac
   done
   local what="$1"; shift
-  if [ "$CHECK_ONLY" = 1 ]; then bad "needs: $what"; fix_hint "$root" "$cmd"; return 1; fi
+  if [ "$CHECK_ONLY" = 1 ]; then
+    if [ "$root" = 0 ]; then pending "$what"; else bad "needs: $what"; fix_hint "$cmd"; fi
+    return 1
+  fi
   info "→ $what"
   CURRENT_STEP="$what"
   if "$@"; then return 0; fi
@@ -259,7 +274,22 @@ need_sudo() {
   SUDO_READY=1
 }
 
-env_get() { [ -f "$ENV_FILE" ] && sed -n "s/^$1=//p" "$ENV_FILE" | tail -n1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true; }
+env_read() { [ -f "$2" ] && sed -n "s/^$1=//p" "$2" | tail -n1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true; }
+env_get() { env_read "$1" "$ENV_FILE"; }
+
+# The setup command collects the values Server/.env needs while it checks, and writes them only at the
+# end, once every check has passed (step_write_env).
+declare -A ENV_STAGED=()
+ENV_ORDER=()
+env_stage() { [ -n "${ENV_STAGED[$1]+x}" ] || ENV_ORDER+=("$1"); ENV_STAGED[$1]="$2"; }
+# What KEY will be: the collected value, else Server/.env, else .env.example (from which .env is made).
+env_value() {
+  if [ -n "${ENV_STAGED[$1]+x}" ]; then printf '%s' "${ENV_STAGED[$1]}"
+  elif [ -f "$ENV_FILE" ]; then env_get "$1"
+  else env_read "$1" "$SERVER_DIR/.env.example"; fi
+}
+# Collects KEY only when it is missing or empty; a value already in .env always wins.
+env_stage_default() { [ -n "$(env_value "$1")" ] || env_stage "$1" "$2"; }
 
 # Writes KEY=VALUE (replacing the line, or an example line commented out with "# KEY=").
 env_set() {
@@ -275,9 +305,6 @@ env_set() {
   cat "$tmp" > "$ENV_FILE"; rm -f "$tmp"
   info "set $key in Server/.env"
 }
-
-# Sets KEY only when it is missing or empty; a value already in .env always wins.
-env_default() { [ -n "$(env_get "$1")" ] || env_set "$1" "$2"; }
 
 ensure_env_file() {
   if [ ! -f "$ENV_FILE" ]; then cp "$SERVER_DIR/.env.example" "$ENV_FILE"; info "created Server/.env from .env.example"; fi
@@ -309,6 +336,12 @@ finish() {
     printf '  %sAn administrator must run these for %s, then run this command again:%s\n' "$Y" "$ME" "$N"
     for step in "${ADMIN_STEPS[@]}"; do info "- $step"; done
   fi
+  if [ "$PROBLEMS" -eq 0 ] && [ "${#PENDING[@]}" -gt 0 ]; then
+    printf '  %s✓ check passed%s (%d warning(s)): nothing needs an administrator or a manual fix.\n' "$G" "$N" "$WARNINGS"
+    info "Run $SETUP_CMD as $ME next; it sets up these ${#PENDING[@]} item(s) by itself:"
+    for item in "${PENDING[@]}"; do info "- $item"; done
+    exit 0
+  fi
   if [ "$PROBLEMS" -eq 0 ]; then
     printf '  %s✓ %s%s (%d warning(s)).\n' "$G" "$1" "$N" "$WARNINGS"
     shift
@@ -318,6 +351,7 @@ finish() {
   printf '  %s✗ %d problem(s)%s, %d warning(s).' "$R" "$PROBLEMS" "$N" "$WARNINGS"
   [ "$CHECK_ONLY" = 1 ] && printf ' Run %s as %s to fix what it can (see each "→ to fix" line).' "$SETUP_CMD" "$ME"
   printf '\n'
+  if [ "${#PENDING[@]}" -gt 0 ]; then info "$SETUP_CMD also sets up the ${#PENDING[@]} item(s) marked ↻ above."; fi
   exit 1
 }
 
@@ -467,11 +501,14 @@ step_podman() {
   fi
 
   SOCKET="$XDG_RUNTIME_DIR/podman/podman.sock"
+  SOCKET_PENDING=0
   if [ "$USER_MANAGER" = 1 ]; then
     if systemctl --user is-enabled podman.socket >/dev/null 2>&1 && systemctl --user is-active podman.socket >/dev/null 2>&1; then
       ok "podman.socket enabled and listening"
-    else
-      fix "systemctl --user enable --now podman.socket" systemctl --user enable --now podman.socket && ok "podman.socket enabled" || true
+    elif fix "systemctl --user enable --now podman.socket" systemctl --user enable --now podman.socket; then
+      ok "podman.socket enabled"
+    elif [ "$CHECK_ONLY" = 1 ]; then
+      SOCKET_PENDING=1
     fi
     if systemctl --user is-enabled podman-restart.service >/dev/null 2>&1; then
       ok "podman-restart.service enabled (starts restart=always containers at boot)"
@@ -481,6 +518,8 @@ step_podman() {
   fi
   if [ -S "$SOCKET" ] && [ "$(curl -s --max-time 10 --unix-socket "$SOCKET" http://d/_ping 2>/dev/null)" = OK ]; then
     ok "Podman API answers on unix://$SOCKET"
+  elif [ "$SOCKET_PENDING" = 1 ]; then
+    info "the Podman API answers on unix://$SOCKET once podman.socket is enabled"
   else
     bad "Podman API does not answer on unix://$SOCKET"
     todo "$SETUP_CMD enables podman.socket (as $ME, no sudo); if it still fails, $ME runs: systemctl --user status podman.socket"
@@ -620,68 +659,86 @@ step_postgres_server() {
 # From /: the postgres user cannot enter this user's home directory.
 psql_su() { (cd / && sudo -u postgres psql -v ON_ERROR_STOP=1 -qtA "$@"); }
 
+SERVICE_MODULES="fastapi, uvicorn, psycopg, psycopg_pool, podman, jwt, cryptography, acme"
+modules_import() { (cd "$SERVER_DIR" && "$VENV/bin/python" -c "import $SERVICE_MODULES") >/dev/null 2>&1; }
+import_error() { (cd "$SERVER_DIR" && "$VENV/bin/python" -c "import $SERVICE_MODULES") 2>&1 | tail -n1 || true; }
+# A venv made while python3-venv was missing has bin/python but no pip: it must be made again.
+venv_usable() {
+  [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null \
+    && "$VENV/bin/python" -m pip --version >/dev/null 2>&1
+}
+
 step_venv() {
   section "Python environment (Server/.venv)"
-  if [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+  VENV_READY=0
+  if venv_usable; then
     ok "virtualenv $VENV"
+  elif [ -e "$VENV" ]; then
+    fix "python3 -m venv --clear Server/.venv (it has no working Python ${MIN_PYTHON}+ with pip)" python3 -m venv --clear "$VENV" \
+      && ok "virtualenv created again" || true
   else
     fix "python3 -m venv Server/.venv" python3 -m venv "$VENV" && ok "virtualenv created" || true
   fi
-  [ -x "$VENV/bin/python" ] || return 0
-  if grep -q '^Would install' <<<"$("$VENV/bin/python" -m pip install --dry-run -r "$SERVER_DIR/requirements.txt" 2>/dev/null || true)"; then
-    install_reqs() { "$VENV/bin/python" -m pip install -q --upgrade pip && "$VENV/bin/python" -m pip install -q -r "$SERVER_DIR/requirements.txt"; }
-    fix "pip install -r Server/requirements.txt" install_reqs && ok "Python dependencies installed" || true
-  else
-    ok "Python dependencies satisfied"
+  if ! venv_usable; then return 0; fi
+  # Install when anything is missing: --dry-run finds outdated pins; the import finds what pip could not tell.
+  if modules_import && ! grep -q '^Would install' <<<"$("$VENV/bin/python" -m pip install --dry-run -r "$SERVER_DIR/requirements.txt" 2>/dev/null || true)"; then
+    ok "Python dependencies satisfied; service modules import"
+    VENV_READY=1
+    return 0
   fi
-  if (cd "$SERVER_DIR" && "$VENV/bin/python" -c 'import fastapi, uvicorn, psycopg, psycopg_pool, podman, jwt, cryptography, acme') 2>/dev/null; then
-    ok "service modules import"
-  else
-    bad "service modules do not import in $VENV"
-    todo "run $SETUP_CMD as $ME (no sudo needed): it installs Server/requirements.txt into Server/.venv"
+  install_reqs() { "$VENV/bin/python" -m pip install -q --upgrade pip && "$VENV/bin/python" -m pip install -q -r "$SERVER_DIR/requirements.txt"; }
+  if fix "pip install -r Server/requirements.txt" install_reqs; then
+    if modules_import; then
+      ok "Python dependencies installed; service modules import"
+      VENV_READY=1
+    else
+      bad "installed Server/requirements.txt, but the service modules do not import: $(import_error)"
+      todo "$ME compares Server/requirements.txt with the imports of Server/*.py, then runs ./init.sh again"
+    fi
+  elif [ "$CHECK_ONLY" = 0 ]; then
+    todo "pip's messages above say why (often no network, or a proxy: export HTTPS_PROXY=... or set PIP_INDEX_URL), then run ./init.sh again"
   fi
 }
 
-# Server/.env: everything but the database, which step_database sets.
+# The values Server/.env needs besides the database (step_database collects DATABASE_URL). The setup
+# command only collects them here; step_write_env writes them once every check has passed.
 step_env() {
   section "Configuration (Server/.env)"
-  write_env() {
-    ensure_env_file
-    env_default JWT_SECRET "$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
-    env_default MODEL_CONFIG_KEY "$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
+  ENV_PENDING=0
+  if [ "$CHECK_ONLY" = 0 ]; then
+    env_stage_default JWT_SECRET "$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+    env_stage_default MODEL_CONFIG_KEY "$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
     local ip; ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
-    if [ "$(env_get PUBLIC_BASE_URL)" = "http://localhost:8080" ] && [ -n "$ip" ]; then
-      env_set PUBLIC_BASE_URL "http://$ip:$(env_get PORT | grep . || echo 8080)"
+    if [ "$(env_value PUBLIC_BASE_URL)" = "http://localhost:8080" ] && [ -n "$ip" ]; then
+      env_stage PUBLIC_BASE_URL "http://$ip:$(env_value PORT | grep . || echo 8080)"
     fi
-    env_default HERMES_INSTALL_DIR "$HERMES_DIR"
-    [ "$(env_get AGENT_BASE_IMAGE)" = "$BASE_IMAGE" ] || env_set AGENT_BASE_IMAGE "$BASE_IMAGE"
-    env_default AGENT_DATA_ROOT "$DATA_ROOT_DEFAULT"
-  }
-  if [ "$CHECK_ONLY" = 1 ]; then
-    if [ ! -f "$ENV_FILE" ]; then bad "needs: Server/.env (keys, data root, Hermes install, base image)"; fix_hint 0; fi
+    env_stage_default HERMES_INSTALL_DIR "$HERMES_DIR"
+    [ "$(env_value AGENT_BASE_IMAGE)" = "$BASE_IMAGE" ] || env_stage AGENT_BASE_IMAGE "$BASE_IMAGE"
+    env_stage_default AGENT_DATA_ROOT "$DATA_ROOT_DEFAULT"
+    if [ ! -f "$ENV_FILE" ]; then ok "Server/.env is created from .env.example at the end, once every check passes"
+    elif [ "${#ENV_ORDER[@]}" -gt 0 ]; then ok "Server/.env gets ${ENV_ORDER[*]} at the end, once every check passes"
+    else ok "Server/.env has the keys, data root, Hermes install and base image"; fi
+  elif [ ! -f "$ENV_FILE" ]; then
+    pending "create Server/.env (keys, data root, Hermes install, base image)"; ENV_PENDING=1
   else
-    write_env
-  fi
-  if [ -f "$ENV_FILE" ]; then
-    if [ "$(stat -c %a "$ENV_FILE")" = 600 ]; then ok "Server/.env is private (600)"; else
-      warn "Server/.env should be chmod 600: it holds the database password and keys"; todo "$ME runs: chmod 600 Server/.env (or $SETUP_CMD)"; fi
-    if [ -z "$(env_get HERMES_INSTALL_DIR)" ]; then
-      warn "Server/.env has no HERMES_INSTALL_DIR: agents would run the Hermes Agent image"; todo "run ./init.sh --set-hermes-dir DIR (or $SETUP_CMD for ~/.hermes/hermes-agent) as $ME"; fi
-    if [ "$(env_get AGENT_BASE_IMAGE)" != "$BASE_IMAGE" ]; then
-      warn "Server/.env: AGENT_BASE_IMAGE should be $BASE_IMAGE"; todo "run $SETUP_CMD as $ME (no sudo needed): it sets it"; fi
-    info "Back up MODEL_CONFIG_KEY from Server/.env: without it, saved model tokens cannot be decrypted."
+    local missing=() key
+    for key in JWT_SECRET MODEL_CONFIG_KEY HERMES_INSTALL_DIR AGENT_DATA_ROOT; do [ -n "$(env_get "$key")" ] || missing+=("$key"); done
+    [ "$(env_get AGENT_BASE_IMAGE)" = "$BASE_IMAGE" ] || missing+=("AGENT_BASE_IMAGE=$BASE_IMAGE")
+    if [ "${#missing[@]}" -eq 0 ]; then ok "Server/.env has the keys, data root, Hermes install and base image"
+    else pending "add to Server/.env: ${missing[*]}"; ENV_PENDING=1; fi
+    if [ "$(stat -c %a "$ENV_FILE")" = 600 ]; then ok "Server/.env is private (600)"; else pending "chmod 600 Server/.env"; fi
   fi
 }
 
 step_ports() {
   section "Network ports and firewall"
-  TLS_MODE="$(env_get TLS_MODE)"; TLS_MODE="${TLS_MODE:-off}"
+  TLS_MODE="$(env_value TLS_MODE)"; TLS_MODE="${TLS_MODE:-off}"
   if [ "$TLS_MODE" = off ]; then
-    PORT="$(env_get PORT)"; PORT="${PORT:-8080}"; SCHEME=http
+    PORT="$(env_value PORT)"; PORT="${PORT:-8080}"; SCHEME=http
     PORTS=("$PORT")
   else
-    PORT="$(env_get PORT)"; PORT="${PORT:-443}"; SCHEME=https
-    HTTP_PORT="$(env_get HTTP_PORT)"; HTTP_PORT="${HTTP_PORT:-80}"
+    PORT="$(env_value PORT)"; PORT="${PORT:-443}"; SCHEME=https
+    HTTP_PORT="$(env_value HTTP_PORT)"; HTTP_PORT="${HTTP_PORT:-80}"
     PORTS=("$PORT"); [ "$HTTP_PORT" = 0 ] || PORTS+=("$HTTP_PORT")
   fi
   ok "the service listens on ${PORTS[*]} (TLS_MODE=$TLS_MODE)"
@@ -744,12 +801,16 @@ step_database() {
   db_works() { [ -n "$1" ] && [[ "$1" != *CHANGE_ME* ]] && psql "$1" -qtAc 'SELECT 1' >/dev/null 2>&1; }
 
   KEEP_DB=0
+  DB_PENDING=0
   if db_works "$DB_URL"; then
     ok "Server/.env connects: database '$(url_part db)' as user '$(url_part user)'"
     if [ "$CHECK_ONLY" = 1 ] || [[ "$(ask "Keep this database? (y/n)" y)" =~ ^[Yy] ]]; then KEEP_DB=1; fi
+  elif [ "$CHECK_ONLY" = 1 ] && [ "$SUDO_STATE" != no ]; then
+    pending "create the database: it asks for its name, user and password (uses sudo for 'sudo -u postgres psql')"
+    DB_PENDING=1
   elif [ "$CHECK_ONLY" = 1 ]; then
     bad "needs: database settings (DATABASE_URL in Server/.env does not connect)"
-    todo "run ./init.sh as $ME: it asks for the database name, user and password and creates them (uses sudo for 'sudo -u postgres psql'; without sudo rights an administrator creates them)"
+    todo "needs root and $ME has no sudo rights: an administrator creates the role and database (running ./init.sh lists the exact step)"
   fi
 
   valid_ident() { [[ "$1" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]; }
@@ -798,8 +859,8 @@ SQL
       ENCODED="$("$VENV/bin/python" -c 'import sys; from urllib.parse import quote; print(quote(sys.argv[1], safe=""))' "$DB_PASSWORD")"
       DB_URL="postgresql://$DB_ROLE:$ENCODED@127.0.0.1:5432/$DB_NAME"
       if db_works "$DB_URL"; then
-        env_set DATABASE_URL "$DB_URL"
-        ok "role '$DB_ROLE' and database '$DB_NAME' ready; DATABASE_URL written to Server/.env"
+        env_stage DATABASE_URL "$DB_URL"
+        ok "role '$DB_ROLE' and database '$DB_NAME' ready; DATABASE_URL goes into Server/.env at the end, once every check passes"
       else
         bad "created, but '$DB_ROLE' cannot log in over 127.0.0.1: check pg_hba.conf allows scram-sha-256 for host connections"
       fi
@@ -814,23 +875,57 @@ SQL
              OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 4 ]
     }
     if schema_current; then ok "schema up to date"
-    else fix "create / upgrade the tables (sql/01..06, each safe to re-run)" apply_schema && ok "schema applied" || true; fi
-    present="$(psql "$DB_URL" -qtAc "SELECT string_agg(table_name, ' ') FROM information_schema.tables WHERE table_schema = 'public'")"
-    missing_tables=()
-    for t in "${TABLES[@]}"; do [[ " $present " == *" $t "* ]] || missing_tables+=("$t"); done
-    if [ "${#missing_tables[@]}" -eq 0 ]; then ok "all ${#TABLES[@]} tables present: ${TABLES[*]}"; else
-      bad "missing tables: ${missing_tables[*]}"; todo "run ./init.sh as $ME (no sudo needed): it applies sql/01..06"; fi
-  fi
-
-  # Everything is configured: load the settings the way the server does.
-  if [ -f "$ENV_FILE" ] && [ -x "$VENV/bin/python" ]; then
-    if out="$(cd "$SERVER_DIR" && "$VENV/bin/python" -c 'from config import load_settings; s = load_settings(); print(s.public_base_url, "|", s.container_image(), "|", s.agent_data_root)' 2>&1)"; then
-      ok "settings load: $out"
-    else
-      bad "settings do not load: ${out##*$'\n'}"
-      todo "$ME corrects that setting in Server/.env (see Server/.env.example), then runs ./init.sh --check"
+    elif fix "create / upgrade the tables (sql/01..06, each safe to re-run)" apply_schema; then ok "schema applied"
+    elif [ "$CHECK_ONLY" = 1 ]; then DB_PENDING=1; fi
+    if [ "$DB_PENDING" = 0 ]; then
+      present="$(psql "$DB_URL" -qtAc "SELECT string_agg(table_name, ' ') FROM information_schema.tables WHERE table_schema = 'public'")"
+      missing_tables=()
+      for t in "${TABLES[@]}"; do [[ " $present " == *" $t "* ]] || missing_tables+=("$t"); done
+      if [ "${#missing_tables[@]}" -eq 0 ]; then ok "all ${#TABLES[@]} tables present: ${TABLES[*]}"; else
+        bad "missing tables: ${missing_tables[*]}"; todo "$ME reads why: psql \"\$DATABASE_URL\" -f Server/sql/01_schema.sql"; fi
     fi
   fi
+}
+
+# The last step before the service: load the settings the way the server does, with the values collected
+# above (real environment variables override Server/.env), then write them into Server/.env, but only
+# when every check passed. Under --check: only the settings check, once nothing is left for ./init.sh.
+step_write_env() {
+  section "Write Server/.env"
+  if [ "$CHECK_ONLY" = 1 ] && [ "$ENV_PENDING$DB_PENDING" != 00 ]; then
+    info "the settings are checked once ./init.sh has written Server/.env and created the database"
+    return 0
+  fi
+  if [ "$VENV_READY" != 1 ] || ! db_works "$(env_value DATABASE_URL)"; then
+    info "the settings are checked once Server/.venv and the database work (see above)"
+  elif out="$(
+      if [ ! -f "$ENV_FILE" ]; then
+        while read -r key; do
+          export "$key=$(env_read "$key" "$SERVER_DIR/.env.example")"
+        done < <(sed -n 's/^\([A-Z_][A-Z0-9_]*\)=.*/\1/p' "$SERVER_DIR/.env.example")
+      fi
+      for key in "${ENV_ORDER[@]}"; do export "$key=${ENV_STAGED[$key]}"; done
+      cd "$SERVER_DIR" && "$VENV/bin/python" -c 'from config import load_settings; s = load_settings(); print(s.public_base_url, "|", s.container_image(), "|", s.agent_data_root)' 2>&1
+    )"; then
+    ok "settings load: $out"
+  else
+    bad "settings do not load: ${out##*$'\n'}"
+    todo "$ME corrects that setting in Server/.env (see Server/.env.example), then runs ./init.sh again"
+  fi
+  [ "$CHECK_ONLY" = 0 ] || return 0
+  if [ "$PROBLEMS" -gt 0 ]; then
+    warn "Server/.env is not written: $PROBLEMS problem(s) above come first"
+    if [ "${#ENV_ORDER[@]}" -gt 0 ]; then
+      info "not saved yet: ${ENV_ORDER[*]} (made again on the next run; a database password is asked again or generated)"
+    fi
+    todo "fix each ✗ above (see its '→ to fix' line), then run ./init.sh again: it writes Server/.env and starts the service"
+    return 0
+  fi
+  ensure_env_file
+  local key
+  for key in "${ENV_ORDER[@]}"; do env_set "$key" "${ENV_STAGED[$key]}"; done
+  ok "Server/.env is complete and private (600)"
+  info "Back up MODEL_CONFIG_KEY from Server/.env: without it, saved model tokens cannot be decrypted."
 }
 
 step_service() {
@@ -858,13 +953,16 @@ WantedBy=default.target"
     fix "write $UNIT_FILE" write_unit && ok "unit file written" || true
   fi
   if [ "$CHECK_ONLY" = 1 ]; then
-    if systemctl --user is-active --quiet "$UNIT_NAME"; then ok "$UNIT_NAME running"; else
-      bad "$UNIT_NAME is not running"
-      todo "run ./init.sh as $ME (no sudo needed): it starts the service once every other check passes"
+    if systemctl --user is-active --quiet "$UNIT_NAME"; then ok "$UNIT_NAME running"
+    elif systemctl --user is-failed --quiet "$UNIT_NAME"; then
+      bad "$UNIT_NAME has failed"
+      todo "$ME reads why: journalctl --user -u $UNIT_NAME -n 50; then runs ./init.sh again"
+    else
+      pending "start $UNIT_NAME (after every check passes and Server/.env is written)"
     fi
   elif [ "$PROBLEMS" -gt 0 ]; then
-    warn "not starting or restarting $UNIT_NAME: the problems above come first"
-    todo "fix them (see each '→ to fix' line), then run ./init.sh again: it starts the service"
+    # Dependencies, base image, database, ports and data root all come first.
+    warn "not starting or restarting $UNIT_NAME: $PROBLEMS problem(s) above come first"
   elif systemctl --user is-active --quiet "$UNIT_NAME"; then
     systemctl --user restart "$UNIT_NAME"; info "restarted $UNIT_NAME to pick up changes"
     ok "$UNIT_NAME running"
@@ -897,9 +995,8 @@ step_slave_key() {
   HOSTS_FILE="$(env_get AGENT_HOSTS_FILE)"
   if [ -z "$HOSTS_FILE" ]; then
     info "single host: agents run on this machine only"
-  elif [ ! -x "$VENV/bin/python" ]; then
-    bad "cannot check the hosts in Server/$HOSTS_FILE without Server/.venv"
-    todo "run ./init.sh as $ME (no sudo needed): it creates Server/.venv"
+  elif [ "$VENV_READY" != 1 ]; then
+    info "the hosts in Server/$HOSTS_FILE are checked once Server/.venv is ready (see above)"
   else
     info "checking every host through its Podman API (and SSH tunnel), as --add-slave did:"
     if probe_out="$(cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py --probe-hosts 2>&1)"; then
@@ -1012,13 +1109,14 @@ cmd_setup_master() {
   step_postgres_server
   step_venv
   step_env
-  DATA_ROOT="$(env_get AGENT_DATA_ROOT)"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
+  DATA_ROOT="$(env_value AGENT_DATA_ROOT)"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
   step_data_root
   step_ports
   step_database
+  step_write_env
   step_service
   step_slave_key
-  finish "master ready. Open $(env_get PUBLIC_BASE_URL) in a browser" \
+  finish "master ready. Open $(env_value PUBLIC_BASE_URL) in a browser" \
     "Logs: journalctl --user -u $UNIT_NAME -f" \
     "Hosts: (cd Server && .venv/bin/python hosts.py)    Agents and data: hosts.py --list-agents"
 }
