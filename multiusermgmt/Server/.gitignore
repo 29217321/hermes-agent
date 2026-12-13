@@ -1,2 +1,21 @@
 # Built-in HTTPS state: ACME account key and certificate (see tls.py).
 tls/
+__pycache__/
+.env
+.github/
+Server/.env
+Server/.venv/
+multiusermgmt_data/
+hermes_nodes
+podman/podman.sock
+Server/hosts.json
+Server/__pycache__/
+Server/.mypy_cache/
+Server/.pytest_cache/
+Server/.coverage
+Server/.cache/
+Server/.direnv/
+Server/.env.local
+Server/.env.override
+Server/.env.production
+Server/.env.development
