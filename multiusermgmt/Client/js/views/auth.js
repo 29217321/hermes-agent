@@ -30,7 +30,7 @@ function field(label, input, hint) {
 
 function brand() {
   return h('header', { class: 'auth-brand' },
-    h('img', { class: 'auth-logo', src: '/icons/icon_full.png', alt: '唐狗 Tang Gou', width: 960, height: 451 }),
+    h('img', { class: 'auth-logo', src: 'icons/icon_full.png', alt: '唐狗 Tang Gou', width: 960, height: 451 }),
     h('div', {}, h('h1', {}, '智能体平台'), h('p', {}, '每个账户拥有独立、常驻的智能体')));
 }
 
@@ -43,9 +43,9 @@ function tabs(active) {
 }
 
 function ssoSection(status) {
-  const wechat = h('a', { class: 'btn btn-sso btn-wechat', href: '/api/auth/sso/wechat/start', 'aria-disabled': 'true' },
+  const wechat = h('a', { class: 'btn btn-sso btn-wechat', href: 'api/auth/sso/wechat/start', 'aria-disabled': 'true' },
     h('span', { class: 'sso-mark', 'aria-hidden': 'true' }, '微'), '微信登录');
-  const qq = h('a', { class: 'btn btn-sso btn-qq', href: '/api/auth/sso/qq/start', 'aria-disabled': 'true' },
+  const qq = h('a', { class: 'btn btn-sso btn-qq', href: 'api/auth/sso/qq/start', 'aria-disabled': 'true' },
     h('span', { class: 'sso-mark', 'aria-hidden': 'true' }, 'Q'), 'QQ 登录');
   const note = h('p', { class: 'sso-note' });
   note.hidden = true;

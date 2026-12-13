@@ -1,5 +1,5 @@
 // API client. The access token lives only in memory; the refresh token is an HttpOnly cookie
-// the browser sends to /api/auth, so a page reload or SSO return signs in again via refresh().
+// the browser sends to api/auth (relative: the app may live under a path prefix), so a page reload or SSO return signs in again via refresh().
 
 let accessToken = null;
 let currentUser = null;
@@ -47,7 +47,7 @@ async function toError(response) {
 }
 
 export function refreshSession() {
-  refreshing ??= fetch('/api/auth/refresh', { method: 'POST', credentials: 'same-origin', headers: FETCH_HEADER })
+  refreshing ??= fetch('api/auth/refresh', { method: 'POST', credentials: 'same-origin', headers: FETCH_HEADER })
     .then(async (response) => {
       if (!response.ok) {
         forget();
@@ -105,19 +105,19 @@ export async function streamApi(path, body, onEvent, signal) {
 }
 
 export const auth = {
-  providers: () => api('/api/auth/providers'),
+  providers: () => api('api/auth/providers'),
   register: (email, password, displayName) =>
-    api('/api/auth/register', { method: 'POST', body: { email, password, display_name: displayName || null } }),
-  resendCode: (email) => api('/api/auth/resend-code', { method: 'POST', body: { email } }),
+    api('api/auth/register', { method: 'POST', body: { email, password, display_name: displayName || null } }),
+  resendCode: (email) => api('api/auth/resend-code', { method: 'POST', body: { email } }),
   async verifyEmail(email, code, password) {
-    return accept(await api('/api/auth/verify-email', { method: 'POST', body: { email, code, password } }));
+    return accept(await api('api/auth/verify-email', { method: 'POST', body: { email, code, password } }));
   },
   async login(email, password) {
-    return accept(await api('/api/auth/login', { method: 'POST', body: { email, password } }));
+    return accept(await api('api/auth/login', { method: 'POST', body: { email, password } }));
   },
   async logout() {
     try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: FETCH_HEADER });
+      await fetch('api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: FETCH_HEADER });
     } finally {
       forget();
     }

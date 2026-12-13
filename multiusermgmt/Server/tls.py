@@ -3,8 +3,12 @@
 ``TLS_MODE=acme``  obtains and renews a Let's Encrypt (or any ACME CA) certificate by itself, answering
                    the HTTP-01 challenge on port 80. The certificate is reloaded without a restart.
 ``TLS_MODE=files`` serves a certificate you manage (e.g. certbot); it is reloaded when the files change.
+                   By default it is certbot's /etc/letsencrypt/live/<PUBLIC_BASE_URL host>/, the same files
+                   BackendService serves on 443; ../init.sh lets the service user read them, also after every
+                   renewal (a certbot deploy hook), and then sets HTTP_PORT=0 so port 80 stays free for
+                   ``certbot renew --standalone``.
 
-In both modes the server also listens on ``HTTP_PORT`` (80) and redirects plain HTTP to the HTTPS
+With ``HTTP_PORT`` (80 by default) the server also listens there and redirects plain HTTP to the HTTPS
 origin from ``PUBLIC_BASE_URL``; in ACME mode that listener also answers the CA's challenges.
 """
 
@@ -210,6 +214,26 @@ async def _start_secondary(server: uvicorn.Server) -> asyncio.Task:
     return task
 
 
+def files_reloader(context: ssl.SSLContext, certfile: Path, keyfile: Path) -> Callable[[], Awaitable[None]]:
+    """For TLS_MODE=files: a ``refresh`` that loads the pair into ``context`` once either file has changed."""
+    stamp = (certfile.stat().st_mtime_ns, keyfile.stat().st_mtime_ns)
+
+    async def refresh() -> None:
+        nonlocal stamp
+        current = (certfile.stat().st_mtime_ns, keyfile.stat().st_mtime_ns)
+        if current == stamp:
+            return
+        # A scratch load first: certbot swaps the certificate and the key one at a time (and the key is
+        # readable only once its deploy hook has run); a failed load_cert_chain on the live context would
+        # leave it with the new certificate and no key, failing every handshake until the next check.
+        tls_context(certfile, keyfile)
+        context.load_cert_chain(certfile, keyfile)
+        stamp = current
+        logger.info("Reloaded TLS certificate from %s", certfile)
+
+    return refresh
+
+
 async def _keep_fresh(refresh: Callable[[], Awaitable[None]], interval: float) -> None:
     while True:
         await asyncio.sleep(interval)
@@ -251,17 +275,8 @@ async def serve_https(app, settings: Settings, **uvicorn_options) -> None:
         else:
             certfile, keyfile = settings.tls_cert_file, settings.tls_key_file
             context = tls_context(certfile, keyfile)
-            stamp = (certfile.stat().st_mtime_ns, keyfile.stat().st_mtime_ns)
-
-            async def refresh() -> None:
-                nonlocal stamp
-                current = (certfile.stat().st_mtime_ns, keyfile.stat().st_mtime_ns)
-                if current != stamp:
-                    context.load_cert_chain(certfile, keyfile)
-                    stamp = current
-                    logger.info("Reloaded TLS certificate from %s", certfile)
-
-            refresher = asyncio.create_task(_keep_fresh(refresh, FILES_CHECK_INTERVAL_SECONDS))
+            refresher = asyncio.create_task(_keep_fresh(files_reloader(context, certfile, keyfile),
+                                                        FILES_CHECK_INTERVAL_SECONDS))
 
         config = uvicorn.Config(app, host=settings.host, port=settings.port, **uvicorn_options)
         config.load()

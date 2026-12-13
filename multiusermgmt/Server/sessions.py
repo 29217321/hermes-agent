@@ -41,9 +41,10 @@ def token_body(settings: Settings, access_token: str, user: dict) -> dict:
 
 def set_refresh_cookie(response: Response, settings: Settings, refresh_token: str) -> None:
     response.set_cookie(REFRESH_COOKIE, refresh_token, max_age=settings.refresh_token_ttl_days * 86400,
-                        path=REFRESH_COOKIE_PATH, httponly=True, secure=settings.cookie_secure, samesite="strict")
+                        path=settings.base_path + REFRESH_COOKIE_PATH, httponly=True, secure=settings.cookie_secure,
+                        samesite="strict")
 
 
 def clear_refresh_cookie(response: Response, settings: Settings) -> None:
-    response.delete_cookie(REFRESH_COOKIE, path=REFRESH_COOKIE_PATH, httponly=True,
+    response.delete_cookie(REFRESH_COOKIE, path=settings.base_path + REFRESH_COOKIE_PATH, httponly=True,
                            secure=settings.cookie_secure, samesite="strict")

@@ -29,7 +29,7 @@ export function modelFields(current = null, { required = true } = {}) {
 
 // Resolves with the server's ModelConfigOut after a save or clear, or null when closed without changes.
 export async function openModelConfigDialog(agent) {
-  const current = (await api(`/api/agents/${agent.id}/model-config`)).config;
+  const current = (await api(`api/agents/${agent.id}/model-config`)).config;
   const fields = modelFields(current);
   const status = statusLine();
   const save = h('button', { class: 'btn btn-primary', type: 'submit' }, '保存并重启 Agent');
@@ -82,7 +82,7 @@ export async function openModelConfigDialog(agent) {
       setStatus(status, '请填写 API 地址和模型名称。', 'error');
       return;
     }
-    apply(save, '正在保存并重启…', () => api(`/api/agents/${agent.id}/model-config`, { method: 'PUT', body: value }));
+    apply(save, '正在保存并重启…', () => api(`api/agents/${agent.id}/model-config`, { method: 'PUT', body: value }));
   });
 
   let confirmClear = false;
@@ -92,7 +92,7 @@ export async function openModelConfigDialog(agent) {
       clear.textContent = '确认清除？';
       return;
     }
-    apply(clear, '正在清除…', () => api(`/api/agents/${agent.id}/model-config`, { method: 'DELETE' }));
+    apply(clear, '正在清除…', () => api(`api/agents/${agent.id}/model-config`, { method: 'DELETE' }));
   });
 
   dialog.showModal();

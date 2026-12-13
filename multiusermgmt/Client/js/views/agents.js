@@ -28,7 +28,7 @@ export function renderAgentList(pane) {
 
   const load = async () => {
     try {
-      const result = await api('/api/agents');
+      const result = await api('api/agents');
       if (disposed) return;
       setStatus(status, result.runtime_available ? '' : '暂时无法连接 Podman，容器状态可能不是最新。',
         result.runtime_available ? 'info' : 'warning');
@@ -121,7 +121,7 @@ export function renderAgentConsole(pane, agentId) {
     if (!confirmed || disposed) return;
     await withBusy(pauseButton, '正在暂停…', async () => {
       try {
-        const agent = await api(`/api/agents/${agentId}/pause`, { method: 'POST' });
+        const agent = await api(`api/agents/${agentId}/pause`, { method: 'POST' });
         if (disposed) return;
         current = agent;
         showPaused(agent);
@@ -135,7 +135,7 @@ export function renderAgentConsole(pane, agentId) {
   resumeButton.addEventListener('click', async () => {
     await withBusy(resumeButton, '正在恢复…', async () => {
       try {
-        await api(`/api/agents/${agentId}/resume`, { method: 'POST' });
+        await api(`api/agents/${agentId}/resume`, { method: 'POST' });
         if (disposed) return;
         terminal?.dispose();
         terminal = null;
@@ -166,7 +166,7 @@ export function renderAgentConsole(pane, agentId) {
     if (typed === null || disposed) return;
     await withBusy(deleteButton, '正在删除…', async () => {
       try {
-        await api(`/api/agents/${agentId}`, { method: 'DELETE', body: { confirm_name: typed } });
+        await api(`api/agents/${agentId}`, { method: 'DELETE', body: { confirm_name: typed } });
         if (disposed) return;
         navigate('/app/agents');
       } catch (error) {
@@ -178,7 +178,7 @@ export function renderAgentConsole(pane, agentId) {
   const show = async () => {
     let agent;
     try {
-      agent = await api(`/api/agents/${agentId}`);
+      agent = await api(`api/agents/${agentId}`);
     } catch (error) {
       if (disposed) return;
       if (error.status === 404) {

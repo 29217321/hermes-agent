@@ -61,7 +61,7 @@ function bindEmailForm(status, onBound) {
     }
     withBusy(send, '正在发送…', async () => {
       try {
-        await api('/api/account/email', { method: 'POST', body: { email: email.value.trim(), password: password.value } });
+        await api('api/account/email', { method: 'POST', body: { email: email.value.trim(), password: password.value } });
         setStatus(status, '', 'info');
         step2.hidden = false;
         code.focus();
@@ -74,7 +74,7 @@ function bindEmailForm(status, onBound) {
     event.preventDefault();
     withBusy(verify, '正在验证…', async () => {
       try {
-        await api('/api/account/email/verify', { method: 'POST', body: { code: code.value.trim() } });
+        await api('api/account/email/verify', { method: 'POST', body: { code: code.value.trim() } });
         setStatus(status, '邮箱已绑定，现在也可以用邮箱和密码登录。', 'success');
         onBound();
       } catch (error) {
@@ -111,7 +111,7 @@ export function renderAccount(pane, params = new URLSearchParams()) {
     if (nextBeforeId) query.set('before_id', String(nextBeforeId));
     more.disabled = true;
     try {
-      const page = await api(`/api/account/billing?${query}`);
+      const page = await api(`api/account/billing?${query}`);
       if (disposed) return;
       rows.append(...page.items.map((record) => billingRow(record, currency)));
       if (!rows.children.length) {
@@ -135,7 +135,7 @@ export function renderAccount(pane, params = new URLSearchParams()) {
     });
     if (!ok) return;
     try {
-      await api(`/api/account/identities/${identity.id}`, { method: 'DELETE' });
+      await api(`api/account/identities/${identity.id}`, { method: 'DELETE' });
       setStatus(status, `已解绑${PROVIDER_LABELS[identity.provider]}。`, 'success');
       load();
     } catch (error) {
@@ -146,7 +146,7 @@ export function renderAccount(pane, params = new URLSearchParams()) {
   const link = async (provider, button) => {
     await withBusy(button, '正在跳转…', async () => {
       try {
-        const { authorize_url: url } = await api(`/api/account/identities/${provider}/link`, { method: 'POST' });
+        const { authorize_url: url } = await api(`api/account/identities/${provider}/link`, { method: 'POST' });
         location.assign(url);
       } catch (error) {
         setStatus(status, error.message, 'error');
@@ -184,7 +184,7 @@ export function renderAccount(pane, params = new URLSearchParams()) {
 
   const load = async () => {
     try {
-      const account = await api('/api/account');
+      const account = await api('api/account');
       if (disposed) return;
       currency = account.currency;
       const copy = h('button', { class: 'btn btn-link btn-small', type: 'button' }, '复制');

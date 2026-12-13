@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 from host_install import HostInstall, InstallError
 
 SERVER_DIR = Path(__file__).resolve().parent
+# certbot keeps <domain>/fullchain.pem and privkey.pem here; TLS_MODE=files defaults to them.
+LETSENCRYPT_LIVE = "/etc/letsencrypt/live"
 
 
 class ConfigError(RuntimeError):
@@ -74,8 +76,9 @@ class Settings:
     client_dir: Path = SERVER_DIR.parent / "Client"
     host: str = "0.0.0.0"
     port: int = 8080
-    # Built-in HTTPS (see tls.py): "off" (plain HTTP on PORT), "files" (TLS_CERT_FILE / TLS_KEY_FILE)
-    # or "acme" (automatic Let's Encrypt). With TLS, HTTP_PORT redirects to HTTPS (0 = no listener).
+    # Built-in HTTPS (see tls.py): "off" (plain HTTP on PORT), "files" (TLS_CERT_FILE / TLS_KEY_FILE, by default
+    # certbot's /etc/letsencrypt/live/<PUBLIC_BASE_URL host>/) or "acme" (automatic Let's Encrypt).
+    # With TLS, HTTP_PORT redirects to HTTPS (0 = no listener).
     tls_mode: str = "off"
     tls_cert_file: Path | None = None
     tls_key_file: Path | None = None
@@ -120,6 +123,12 @@ class Settings:
     agent_create_fee_cents: int = 200
     agent_message_fee_cents: int = 0
     currency: str = "CNY"
+
+    @property
+    def base_path(self) -> str:
+        """The path PUBLIC_BASE_URL puts the app under ("" at the site root, e.g. "/AgentService" behind
+        BackendService): cookie paths and redirects to the client start with it."""
+        return urlsplit(self.public_base_url).path.rstrip("/")
 
     def container_image(self) -> str:
         return self.agent_base_image if self.hermes_install else self.agent_image
@@ -276,12 +285,15 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         raise ConfigError("TLS_MODE needs PUBLIC_BASE_URL to start with https://")
     tls_cert_file = tls_key_file = None
     if tls_mode == "files":
-        tls_cert_file, tls_key_file = _path(text("TLS_CERT_FILE")), _path(text("TLS_KEY_FILE"))
-        if not text("TLS_CERT_FILE") or not text("TLS_KEY_FILE"):
-            raise ConfigError("TLS_MODE=files needs TLS_CERT_FILE (full chain) and TLS_KEY_FILE")
+        # Default: certbot's layout for the PUBLIC_BASE_URL host, the certificate BackendService serves too.
+        live = Path(LETSENCRYPT_LIVE) / (urlsplit(public_base_url).hostname or "")
+        tls_cert_file = _path(text("TLS_CERT_FILE", str(live / "fullchain.pem")))
+        tls_key_file = _path(text("TLS_KEY_FILE", str(live / "privkey.pem")))
         for path in (tls_cert_file, tls_key_file):
-            if not path.is_file():
-                raise ConfigError(f"TLS certificate file {path} does not exist")
+            # One message for both: a user who may not enter /etc/letsencrypt/live cannot tell them apart.
+            if not (os.path.isfile(path) and os.access(path, os.R_OK)):
+                raise ConfigError(f"TLS certificate file {path} does not exist or is not readable by this user "
+                                  "(../init.sh grants the service user read access)")
     http_port = _int(env, "HTTP_PORT", 80 if tls_on else 0)
     acme_domains = tuple(d.strip().lower() for d in text("ACME_DOMAINS").split(",") if d.strip()) \
         or ((urlsplit(public_base_url).hostname or "",) if tls_mode == "acme" else ())

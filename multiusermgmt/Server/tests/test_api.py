@@ -723,6 +723,92 @@ def test_tls_settings_default_to_443_with_a_port_80_listener_and_validate_their_
     with pytest.raises(ConfigError, match="does not exist"):
         load_settings({**TLS_ENV, "TLS_MODE": "files", "PUBLIC_BASE_URL": "https://a.example",
                        "TLS_CERT_FILE": str(tmp_path / "missing.pem"), "TLS_KEY_FILE": str(tmp_path / "k.pem")})
+    # Without TLS_CERT_FILE: certbot's files for the PUBLIC_BASE_URL host, as BackendService serves them.
+    with pytest.raises(ConfigError, match="/etc/letsencrypt/live/a.example/fullchain.pem"):
+        load_settings({**TLS_ENV, "TLS_MODE": "files", "PUBLIC_BASE_URL": "https://a.example/AgentService"})
+
+
+def self_signed(name):
+    import datetime as dt
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    now = dt.datetime.now(dt.UTC)
+    cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=90)).sign(key, hashes.SHA256()))
+    return (cert.public_bytes(serialization.Encoding.PEM),
+            key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                              serialization.NoEncryption()))
+
+
+def served_name(context):
+    """The common name a client sees in a handshake with ``context``."""
+    import ssl
+
+    client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client_ctx.check_hostname, client_ctx.verify_mode = False, ssl.CERT_NONE
+    c_in, c_out, s_in, s_out = ssl.MemoryBIO(), ssl.MemoryBIO(), ssl.MemoryBIO(), ssl.MemoryBIO()
+    client, server = client_ctx.wrap_bio(c_in, c_out), context.wrap_bio(s_in, s_out, server_side=True)
+    for _ in range(10):
+        for side in (client, server):
+            try:
+                side.do_handshake()
+            except ssl.SSLWantReadError:
+                pass
+        s_in.write(c_out.read())
+        c_in.write(s_out.read())
+    from cryptography import x509
+    return x509.load_der_x509_certificate(client.getpeercert(binary_form=True)).subject.rfc4514_string()
+
+
+def test_a_half_renewed_certificate_keeps_the_old_one_served_until_the_pair_matches(tmp_path):
+    import asyncio
+    import ssl
+
+    import tls
+
+    certfile, keyfile = tmp_path / "fullchain.pem", tmp_path / "privkey.pem"
+    old_cert, old_key = self_signed("old.example")
+    new_cert, new_key = self_signed("new.example")
+    certfile.write_bytes(old_cert)
+    keyfile.write_bytes(old_key)
+    context = tls.tls_context(certfile, keyfile)
+    refresh = tls.files_reloader(context, certfile, keyfile)
+
+    certfile.write_bytes(new_cert)  # certbot has swapped the certificate, not yet the key
+    os.utime(certfile, ns=(time.time_ns() + 10**9,) * 2)
+    with pytest.raises(ssl.SSLError):
+        asyncio.run(refresh())
+    assert served_name(context) == "CN=old.example"
+
+    keyfile.write_bytes(new_key)
+    os.utime(keyfile, ns=(time.time_ns() + 10**9,) * 2)
+    asyncio.run(refresh())
+    assert served_name(context) == "CN=new.example"
+
+
+def test_behind_a_path_prefix_cookies_and_redirects_carry_the_prefix(env):
+    # BackendService forwards https://<host>/AgentService/<path> to this service as /<path>.
+    settings = dataclasses.replace(env.settings, public_base_url="http://testserver/AgentService")
+    with TestClient(create_app(settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)) as c:
+        c.post("/api/auth/register", json={"email": "p@example.com", "password": "correct-horse-1"})
+        verified = c.post("/api/auth/verify-email", json={"email": "p@example.com", "password": "correct-horse-1",
+                                                          "code": env.mailer.codes["p@example.com"][-1]})
+        assert "Path=/AgentService/api/auth" in verified.headers["set-cookie"]
+
+        start = c.get("/api/auth/sso/qq/start", follow_redirects=False)
+        assert "Path=/AgentService/api/auth/sso" in start.headers["set-cookie"]
+        assert parse_qs(urlsplit(start.headers["location"]).query)["redirect_uri"] == [
+            "http://testserver/AgentService/api/auth/sso/qq/callback"]
+        forged = c.get("/api/auth/sso/qq/callback", params={"code": "good-code", "state": "0" * 48},
+                       follow_redirects=False)
+        assert forged.headers["location"] == "/AgentService/#/login?sso_error=state_invalid"
 
 
 def test_port_80_answers_acme_challenges_and_redirects_only_to_the_public_origin():

@@ -47,13 +47,13 @@ export function renderCreateAgent(pane) {
     steps.forEach((_, index) => mark(index, ''));
     mark(0, 'active');
     try {
-      let agent = await api('/api/agents', { method: 'POST', body: { name: name.value, model_config: modelConfig } });
+      let agent = await api('api/agents', { method: 'POST', body: { name: name.value, model_config: modelConfig } });
       mark(0, 'done');
       mark(1, 'active');
       const started = Date.now();
       while (!disposed && agent.status === 'creating' && Date.now() - started < POLL_LIMIT_MS) {
         await sleep(POLL_MS);
-        agent = await api(`/api/agents/${agent.id}`);
+        agent = await api(`api/agents/${agent.id}`);
       }
       if (disposed) return;
       if (agent.status === 'running') {

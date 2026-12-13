@@ -10,7 +10,7 @@ function refreshButtons() {
 
 export function setupPwa() {
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch((error) => console.warn('service worker', error));
+    navigator.serviceWorker.register('sw.js').catch((error) => console.warn('service worker', error));
   }
   window.addEventListener('beforeinstallprompt', (event) => {
     event.preventDefault();

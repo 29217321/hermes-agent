@@ -4,7 +4,9 @@
     uvicorn server:create_app --factory --port 8080   # same app under an external uvicorn command
 
 The API lives under /api; the PWA in ../Client is served from / on the same origin, so the
-refresh cookie, SSO redirects and the service worker all share one site. With ``TLS_MODE`` set,
+refresh cookie, SSO redirects and the service worker all share one site. The client uses relative URLs,
+so the whole app may also sit under a path prefix (PUBLIC_BASE_URL=https://<host>/AgentService behind
+BackendService, which strips the prefix before forwarding). With ``TLS_MODE`` set,
 ``python server.py`` terminates HTTPS itself (tls.py): no reverse proxy is needed.
 """
 

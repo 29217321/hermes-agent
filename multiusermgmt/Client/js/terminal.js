@@ -75,7 +75,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     controller = new AbortController();
     let finished = false;
     try {
-      await streamApi(`/api/agents/${agent.id}/messages`, { text }, (event) => {
+      await streamApi(`api/agents/${agent.id}/messages`, { text }, (event) => {
         if (event.type === 'output') block.write(event.stream, event.text);
         else if (event.type === 'done') { finished = true; block.finish(event.exit_code); }
         else if (event.type === 'error') { finished = true; block.fail(event.message); }
@@ -119,7 +119,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     }
   });
 
-  api(`/api/agents/${agent.id}/messages`).then((messages) => {
+  api(`api/agents/${agent.id}/messages`).then((messages) => {
     if (!messages.length) {
       append(h('div', { class: 'term-entry term-muted' },
         `已连接到 ${agent.container_name} 中的智能体。输入问题或指令开始对话。`));

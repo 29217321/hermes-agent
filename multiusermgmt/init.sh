@@ -29,8 +29,18 @@ Commands (one per run)
                 dependencies, Podman and the base image, the Hermes install, the database and its
                 tables, the ports, the data root. Asks for the database name, user and password the first
                 time (no questions when stdin is not a terminal: defaults and a random password).
+                Asks for the HTTPS certificate (default: the one BackendService serves,
+                /etc/letsencrypt/live/cloudtools.ltd/fullchain.pem and privkey.pem; 'off' = plain HTTP) and
+                the public URL (default: https://<its domain>/AgentService, which BackendService on 443
+                forwards to PORT 8080); checks the certificate, lets this user read it, keeps that working
+                across certbot renewals and makes sure renewals are scheduled.
+                Asks for the SMTP account that sends registration codes (server smtpdm.aliyun.com, port
+                465, user and sender root@cloudtools.ltd, its password) and signs in once to check it;
+                SMTP_STARTTLS, VERIFICATION_CODE_TTL_MINUTES and VERIFICATION_RESEND_SECONDS keep their
+                defaults (true, 15, 60).
                 Only when every check passes does it write Server/.env, as its last step, and then start
-                (or restart) the web service; otherwise it lists what to fix and changes neither.
+                (or restart) the web service and print the addresses and ports it listens on; otherwise it
+                lists what to fix and changes neither.
                 With slaves, checks every slave again through its SSH tunnel, as --add-slave did:
                 Podman, base image, data root, and the same Hermes version as on the master.
       Changes:  apt packages; /etc/subuid, /etc/subgid; loginctl linger;
@@ -39,9 +49,14 @@ Commands (one per run)
                 the base image (built only if missing); PostgreSQL role, database and tables;
                 Server/.venv; the agent data root ~/multiusermgmt_data;
                 /etc/sysctl.d/50-hermes-mum-ports.conf (only for ports < 1024); ufw rules for the web
-                ports; ~/.config/systemd/user/hermes-mum.service; last, once every check passed:
-                Server/.env (created from .env.example; only missing keys are added, DATABASE_URL and
-                AGENT_BASE_IMAGE are set) and the service (enabled, started or restarted);
+                ports; HTTPS: ACLs so this user may read the certificate and key (setfacl), the certbot
+                deploy hook /etc/letsencrypt/renewal-hooks/deploy/50-hermes-mum-tls.sh (renews that access
+                and restarts backend-service.service after each renewal) and, only when nothing renews the
+                certificate yet, /etc/cron.d/hermes-mum-certbot-renew;
+                ~/.config/systemd/user/hermes-mum.service; last, once every check passed:
+                Server/.env (created from .env.example; only missing keys are added, DATABASE_URL,
+                AGENT_BASE_IMAGE, the TLS_* / HTTP_PORT / PUBLIC_BASE_URL and SMTP_* answers are set) and the
+                service (enabled, started or restarted);
                 ~/.ssh/hermes_nodes (the master's SSH key for slaves).
 
   ./init.sh --role slave --master-key 'ssh-ed25519 AAAA... hermes-mum@master' [--data-root DIR]
@@ -124,9 +139,19 @@ APT_PACKAGES=(
   podman uidmap slirp4netns passt catatonit       # rootless Podman, its user namespaces, networking, --init
   python3 curl ca-certificates
 )
-MASTER_PACKAGES=(postgresql python3-venv python3-pip git openssh-client)
+MASTER_PACKAGES=(postgresql python3-venv python3-pip git openssh-client
+                 acl openssl)                     # setfacl and checks for the shared HTTPS certificate
 SLAVE_PACKAGES=(openssh-server)                   # the master reaches this host's Podman socket over SSH
 SLAVE_KEY_DEFAULT="$HOME/.ssh/hermes_nodes"       # the master's key for its slaves
+
+# HTTPS: one certificate, kept by certbot, serves the whole server. BackendService (FRONT_UNIT, a root system
+# service) serves it on 443 and forwards https://<host>/AgentService/... to this service's PORT, which serves the
+# same files (TLS_MODE=files). Port 80 stays free for `certbot renew --standalone`.
+TLS_CERT_DEFAULT="/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem"
+FRONT_UNIT="backend-service.service"
+FRONT_PREFIX="/AgentService"
+TLS_HOOK="/etc/letsencrypt/renewal-hooks/deploy/50-hermes-mum-tls.sh"
+CERTBOT_CRON="/etc/cron.d/hermes-mum-certbot-renew"
 
 # ---------------------------------------------------------------------------------------------------
 # Command line: one command, and only the options that belong to it
@@ -295,10 +320,11 @@ env_stage_default() { [ -n "$(env_value "$1")" ] || env_stage "$1" "$2"; }
 env_set() {
   local key="$1" value="$2" tmp
   tmp="$(mktemp)"
+  # The value goes through ENVIRON, not awk -v, which would expand backslash escapes (e.g. in a password).
   if grep -q "^$key=" "$ENV_FILE"; then
-    awk -v k="$key" -v v="$value" 'index($0, k "=") == 1 && !done {print k "=" v; done=1; next} {print}' "$ENV_FILE" > "$tmp"
+    V="$value" awk -v k="$key" 'index($0, k "=") == 1 && !done {print k "=" ENVIRON["V"]; done=1; next} {print}' "$ENV_FILE" > "$tmp"
   elif grep -q "^# *$key=" "$ENV_FILE"; then
-    awk -v k="$key" -v v="$value" '!done && $0 ~ "^# *" k "=" {print k "=" v; done=1; next} {print}' "$ENV_FILE" > "$tmp"
+    V="$value" awk -v k="$key" '!done && $0 ~ "^# *" k "=" {print k "=" ENVIRON["V"]; done=1; next} {print}' "$ENV_FILE" > "$tmp"
   else
     cat "$ENV_FILE" > "$tmp"; printf '%s=%s\n' "$key" "$value" >> "$tmp"
   fi
@@ -730,6 +756,284 @@ step_env() {
   fi
 }
 
+# Email for registration (verification codes): asks for the server, port, account, password and sender, and
+# signs in once to prove them. SMTP_STARTTLS, VERIFICATION_CODE_TTL_MINUTES and VERIFICATION_RESEND_SECONDS keep
+# their .env.example defaults. The password is never printed; it is stored only in Server/.env (mode 600).
+SMTP_HOST_DEFAULT="smtpdm.aliyun.com"
+SMTP_PORT_DEFAULT=465                              # implicit TLS (SMTP over SSL); 587 = STARTTLS
+SMTP_USER_DEFAULT="root@cloudtools.ltd"
+
+step_smtp() {
+  section "Email for registration (SMTP)"
+  local host port user password from starttls saved_password key out
+  host="$(env_value SMTP_HOST)"; port="$(env_value SMTP_PORT)"; user="$(env_value SMTP_USER)"
+  saved_password="$(env_value SMTP_PASSWORD)"; from="$(env_value SMTP_FROM)"
+  if [ "$CHECK_ONLY" = 0 ]; then
+    for key in SMTP_STARTTLS:true VERIFICATION_CODE_TTL_MINUTES:15 VERIFICATION_RESEND_SECONDS:60; do
+      env_stage_default "${key%%:*}" "${key#*:}"
+    done
+    if [ "$INTERACTIVE" = 0 ] && { [ -z "$host" ] || [ -z "$saved_password" ]; }; then
+      warn "SMTP is not configured and stdin is not a terminal: verification codes go to the server log only"
+      todo "$ME runs ./init.sh in a terminal and enters the SMTP account"
+      return 0
+    fi
+    host="$(ask "SMTP server ('off' = no email: codes go to the server log)" "${host:-$SMTP_HOST_DEFAULT}")"
+    if [ "$host" = off ]; then
+      [ -z "$(env_value SMTP_HOST)" ] || env_stage SMTP_HOST ""
+      warn "SMTP off: verification codes go to the server log only (development)"; return 0
+    fi
+    while :; do
+      port="$(ask "SMTP port (465 = SSL, 587 = STARTTLS)" "${port:-$SMTP_PORT_DEFAULT}")"
+      [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] && break
+      info "a port number, please"; port=""
+    done
+    user="$(ask "SMTP user" "${user:-$SMTP_USER_DEFAULT}")"
+    password=""
+    if [ "$INTERACTIVE" = 1 ]; then
+      read -r -s -p "    SMTP password for $user${saved_password:+ (Enter keeps the saved one)}: " password </dev/tty || true; echo
+    fi
+    password="${password:-$saved_password}"
+    from="$(ask "Sender address (From)" "${from:-$user}")"
+    if [ -z "$password" ]; then
+      bad "no SMTP password"; todo "$ME runs ./init.sh again and enters the password of $user"; return 0
+    fi
+    for key in SMTP_HOST:"$host" SMTP_PORT:"$port" SMTP_USER:"$user" SMTP_FROM:"$from"; do
+      [ "$(env_value "${key%%:*}")" = "${key#*:}" ] || env_stage "${key%%:*}" "${key#*:}"
+    done
+    [ "$password" = "$saved_password" ] || env_stage SMTP_PASSWORD "$password"
+  else
+    if [ -z "$host" ]; then
+      warn "SMTP is not configured: verification codes go to the server log only"
+      todo "$ME runs ./init.sh and enters the SMTP account"
+      return 0
+    fi
+    password="$saved_password"
+  fi
+  starttls="$(env_value SMTP_STARTTLS)"
+  # Signs in the way Server/mailer.py sends; the password travels in the environment, never on a command line.
+  if out="$(SMTP_HOST="$host" SMTP_PORT="$port" SMTP_USER="$user" SMTP_PASSWORD="$password" SMTP_STARTTLS="${starttls:-true}" \
+      python3 - 2>&1 <<'PY'
+import os, smtplib, ssl
+e = os.environ
+context = ssl.create_default_context()
+port = int(e["SMTP_PORT"])
+try:
+    if port == 465:
+        smtp = smtplib.SMTP_SSL(e["SMTP_HOST"], port, context=context, timeout=15)
+    else:
+        smtp = smtplib.SMTP(e["SMTP_HOST"], port, timeout=15)
+        if e["SMTP_STARTTLS"].lower() in {"1", "true", "yes", "on"}:
+            smtp.starttls(context=context)
+    with smtp:
+        if e["SMTP_USER"]:
+            smtp.login(e["SMTP_USER"], e["SMTP_PASSWORD"])
+except (OSError, smtplib.SMTPException) as exc:
+    raise SystemExit(f"{type(exc).__name__}: {exc}")
+PY
+  )"; then
+    ok "SMTP: signed in to $host:$port as $user; codes are sent from ${from:-$user}"
+  else
+    bad "SMTP sign-in to $host:$port as $user failed: ${out##*$'\n'}"
+    todo "$ME runs ./init.sh again with the right server, port, user and password (a cloud firewall may block outbound port $port)"
+  fi
+}
+
+# The certbot deploy hook (TLS_HOOK): certbot runs it as root after every renewal. @USER@, @CERT@, @KEY@ and
+# @FRONT@ are filled in by tls_hook_script.
+# shellcheck disable=SC2016  # the $-expressions are the hook's own, expanded when certbot runs it
+TLS_HOOK_TEMPLATE='#!/bin/sh
+# Installed by hermes-agent multiusermgmt/init.sh. One certificate serves the whole server: BackendService
+# (@FRONT@) and hermes-mum.service (user @USER@). certbot runs this after every renewal:
+# 1. @USER@ may read the certificate and key again: a renewal writes new files under archive/ (mode 600, no ACL).
+# 2. BackendService loads its certificate only when it starts: restart it. hermes-mum reloads by itself.
+set -eu
+grant() {  # $1: @USER@ may reach and read this file, through the symlink and at its target
+  for p in "$1" "$(readlink -f "$1")"; do
+    d=""
+    for part in $(dirname "$p" | tr / " "); do
+      d="$d/$part"
+      runuser -u @USER@ -- test -x "$d" || setfacl -m "u:@USER@:x" "$d"
+    done
+  done
+  f="$(readlink -f "$1")"
+  runuser -u @USER@ -- test -r "$f" || setfacl -m "u:@USER@:r" "$f"
+}
+grant "@CERT@"
+grant "@KEY@"
+if [ -n "${RENEWED_LINEAGE:-}" ]; then systemctl try-restart @FRONT@ || true; fi'
+
+tls_hook_script() {
+  local script="${TLS_HOOK_TEMPLATE//@USER@/$ME}"
+  script="${script//@CERT@/$1}"; script="${script//@KEY@/$2}"
+  printf '%s' "${script//@FRONT@/$FRONT_UNIT}"
+}
+
+renewal_scheduled() {
+  local unit
+  for unit in certbot.timer snap.certbot.renew.timer; do
+    if systemctl is-enabled --quiet "$unit" 2>/dev/null; then return 0; fi
+  done
+  if grep -qsE 'certbot.*renew' /etc/crontab /etc/cron.d/*; then return 0; fi
+  [ "$SUDO_READY" = 1 ] && sudo grep -qsE 'certbot.*renew' /var/spool/cron/crontabs/root
+}
+
+# HTTPS with the server's shared certificate: asks where it is (default: BackendService's), checks it, lets this
+# user read it, keeps that working across certbot renewals and makes sure renewals are scheduled. Collects
+# TLS_MODE=files, TLS_CERT_FILE, TLS_KEY_FILE, HTTP_PORT=0 and PUBLIC_BASE_URL for Server/.env.
+step_tls() {
+  section "HTTPS certificate (shared with BackendService)"
+  local mode cert key answer certbot_dir=0 front=0 names="" end hook lineage conf auth holder certbot_bin candidate port url domain
+  mode="$(env_value TLS_MODE)"; cert="$(env_value TLS_CERT_FILE)"; key="$(env_value TLS_KEY_FILE)"
+  if [ "$mode" = acme ]; then ok "TLS_MODE=acme: the service obtains and renews its own certificate (tls.py)"; return 0; fi
+  if [ "$CHECK_ONLY" = 1 ] && [ "$mode" != files ]; then
+    info "HTTPS is off (TLS_MODE=${mode:-off}); ./init.sh asks for the certificate (default $TLS_CERT_DEFAULT)"
+    return 0
+  fi
+  if systemctl cat "$FRONT_UNIT" >/dev/null 2>&1; then front=1; fi
+  if [ "$CHECK_ONLY" = 0 ]; then
+    [ -n "$cert" ] || cert="$TLS_CERT_DEFAULT"
+    answer="$(ask "HTTPS certificate, full chain (BackendService serves the same one; 'off' = plain HTTP)" "$cert")"
+    if [ "$answer" = off ]; then
+      [ "$mode" = off ] || env_stage TLS_MODE off
+      ok "HTTPS off: the service speaks plain HTTP"; return 0
+    fi
+    [ "$answer" = "$cert" ] || key=""
+    cert="$answer"
+    key="$(ask "Its private key" "${key:-$(dirname "$cert")/privkey.pem}")"
+  fi
+  [ -n "$key" ] || key="$(dirname "$cert")/privkey.pem"
+  case "$cert" in /etc/letsencrypt/live/*) certbot_dir=1 ;; esac
+
+  # /etc/letsencrypt/live and archive are root-only until this user has been granted access.
+  TLS_SUDO=()
+  if [ ! -r "$cert" ] || [ ! -r "$key" ]; then
+    CURRENT_STEP="read $cert and $key as root, to check them"
+    if need_sudo; then TLS_SUDO=(sudo); fi
+  fi
+  tls_root() { "${TLS_SUDO[@]}" "$@"; }
+  if ! tls_root test -f "$cert" || ! tls_root test -f "$key"; then
+    if [ "$CHECK_ONLY" = 0 ] && [ "$INTERACTIVE" = 0 ] && [ "$mode" != files ]; then
+      warn "no certificate at $cert: HTTPS stays off (run ./init.sh in a terminal to enter its path)"; return 0
+    fi
+    bad "certificate not found (or not readable to check it): $cert / $key"
+    todo "$ME runs ./init.sh again and enters the right paths (certbot keeps them in /etc/letsencrypt/live/<domain>/), or 'off'"
+    return 0
+  fi
+  end="$(tls_root openssl x509 -in "$cert" -noout -enddate 2>/dev/null | cut -d= -f2 || true)"
+  if [ -z "$end" ]; then
+    bad "$cert is not a PEM certificate"; todo "$ME runs ./init.sh again and enters the full chain (fullchain.pem)"; return 0
+  fi
+  names="$(tls_root openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null | grep -o 'DNS:[^,]*' | cut -d: -f2 | tr '\n' ' ' || true)"
+  names="${names% }"; domain="${names%% *}"
+  if ! tls_root openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
+    bad "the certificate for ${names:-?} expired on $end"
+    todo "an administrator renews it: sudo certbot renew (port 80 must be free for --standalone), then runs ./init.sh again"
+  elif ! tls_root openssl x509 -in "$cert" -noout -checkend $((14 * 86400)) >/dev/null 2>&1; then
+    warn "the certificate for ${names:-?} expires soon: $end"
+    todo "an administrator checks the renewal: sudo certbot renew --dry-run"
+  else
+    ok "certificate for ${names:-?}, valid until $end"
+  fi
+  if [ "$(tls_root openssl x509 -in "$cert" -noout -pubkey 2>/dev/null || true)" = \
+       "$(tls_root openssl pkey -in "$key" -pubout 2>/dev/null || echo none)" ]; then
+    ok "the private key matches the certificate"
+  else
+    bad "$key is not the private key of $cert"; todo "$ME runs ./init.sh again and enters the matching key"
+  fi
+
+  hook="$(tls_hook_script "$cert" "$key")"
+  if [ -r "$cert" ] && [ -r "$key" ] && { [ "$certbot_dir" = 0 ] || [ "$(cat "$TLS_HOOK" 2>/dev/null || true)" = "$hook" ]; }; then
+    ok "$ME may read the certificate and key$([ "$certbot_dir" = 0 ] || echo ", also after each renewal ($TLS_HOOK)")"
+  else
+    grant_tls() {
+      need_sudo || return 1
+      if [ "$certbot_dir" = 1 ]; then
+        sudo mkdir -p "$(dirname "$TLS_HOOK")"
+        printf '%s\n' "$hook" | sudo tee "$TLS_HOOK" >/dev/null
+        sudo chmod 755 "$TLS_HOOK"
+        sudo sh "$TLS_HOOK"
+      else
+        printf '%s\n' "$hook" | sudo sh -s
+      fi
+      [ -r "$cert" ] && [ -r "$key" ]
+    }
+    fix --root "let $ME read the certificate and key (setfacl)$([ "$certbot_dir" = 0 ] || echo "; certbot deploy hook $TLS_HOOK keeps that after each renewal and restarts $FRONT_UNIT")" grant_tls \
+      && ok "$ME may read the certificate and key" || true
+  fi
+  if [ "$certbot_dir" = 0 ]; then
+    warn "not a certbot certificate: whoever renews $cert must keep it readable by $ME (sudo setfacl -m u:$ME:r <file>)"
+  else
+    lineage="$(basename "$(dirname "$cert")")"
+    conf="$(tls_root cat "/etc/letsencrypt/renewal/$lineage.conf" 2>/dev/null || true)"
+    if [ -z "$conf" ]; then
+      warn "no /etc/letsencrypt/renewal/$lineage.conf: certbot does not renew this certificate"
+      todo "an administrator issues it with certbot (e.g. sudo certbot certonly --standalone -d $domain)"
+    else
+      auth="$(sed -n 's/^authenticator *= *//p' <<<"$conf" | head -n1)"
+      if renewal_scheduled; then
+        ok "certbot renewal is scheduled (systemd timer or cron)"
+      else
+        certbot_bin="$(command -v certbot || true)"
+        for candidate in /usr/local/bin/certbot /opt/certbot/bin/certbot /snap/bin/certbot; do
+          if [ -z "$certbot_bin" ] && [ -x "$candidate" ]; then certbot_bin="$candidate"; fi
+        done
+        if [ -z "$certbot_bin" ]; then
+          bad "certbot not found, and nothing renews $lineage"; todo "an administrator installs certbot, then runs ./init.sh again"
+        else
+          schedule_renewal() {
+            need_sudo || return 1
+            if renewal_scheduled; then info "already scheduled in root's crontab"; return 0; fi
+            printf '%s\n' "# Installed by hermes-agent multiusermgmt/init.sh. certbot renews only certificates due within" \
+              "# 30 days, then runs the hooks in /etc/letsencrypt/renewal-hooks/deploy/ (see $TLS_HOOK)." \
+              "SHELL=/bin/sh" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+              "17 3,15 * * * root $certbot_bin renew -q" | sudo tee "$CERTBOT_CRON" >/dev/null
+          }
+          fix --root "schedule '$certbot_bin renew' twice a day ($CERTBOT_CRON)" schedule_renewal \
+            && ok "certbot renewal scheduled ($CERTBOT_CRON)" || true
+        fi
+      fi
+      if [ "$auth" = standalone ]; then
+        holder="$(ss -ltnpH 'sport = :80' 2>/dev/null | head -n1 || true)"
+        if [ -z "$holder" ]; then ok "port 80 is free for certbot's standalone renewal"
+        else
+          warn "certbot renews $lineage with --standalone, which needs port 80, but it is in use: ${holder##* }"
+          todo "an administrator frees port 80 (this service keeps HTTP_PORT=0) or renews with --webroot / a DNS plugin"
+        fi
+      fi
+    fi
+  fi
+
+  port="$(env_value PORT)"
+  if [ "$CHECK_ONLY" = 0 ]; then
+    [ "$mode" = files ] || env_stage TLS_MODE files
+    [ "$(env_value TLS_CERT_FILE)" = "$cert" ] || env_stage TLS_CERT_FILE "$cert"
+    [ "$(env_value TLS_KEY_FILE)" = "$key" ] || env_stage TLS_KEY_FILE "$key"
+    [ "$(env_value HTTP_PORT)" = 0 ] || env_stage HTTP_PORT 0
+    if [ -z "$port" ] || { [ "$front" = 1 ] && [ "$port" = 443 ]; }; then port=8080; env_stage PORT 8080; fi
+    url="$(env_value PUBLIC_BASE_URL)"
+    if [[ "$url" != https://* ]]; then
+      if [ "$front" = 1 ]; then url="https://$domain$FRONT_PREFIX"; else url="https://$domain:$port"; fi
+    fi
+    while :; do
+      url="$(ask "Public URL users open (via BackendService: https://<domain>$FRONT_PREFIX)" "$url")"; url="${url%/}"
+      [[ "$url" == https://?* ]] && break
+      info "it must start with https://"; [ "$INTERACTIVE" = 1 ] || die "invalid PUBLIC_BASE_URL $url"
+    done
+    [ "$(env_value PUBLIC_BASE_URL)" = "$url" ] || env_stage PUBLIC_BASE_URL "$url"
+    ok "HTTPS on port $port with $cert; users open $url/ (written to Server/.env at the end)"
+  else
+    ok "HTTPS on port ${port:-443} with $cert; users open $(env_value PUBLIC_BASE_URL)/"
+  fi
+  if systemctl is-active --quiet "$FRONT_UNIT" 2>/dev/null; then
+    ok "BackendService ($FRONT_UNIT) serves 443 with the same certificate and forwards $FRONT_PREFIX/ to port ${port:-8080}"
+  elif [ "$front" = 1 ]; then
+    warn "$FRONT_UNIT is installed but not running: https://<domain>$FRONT_PREFIX/ does not reach this service"
+    todo "an administrator starts it: sudo systemctl start $FRONT_UNIT"
+  else
+    info "no $FRONT_UNIT on this host: users reach this service directly at PUBLIC_BASE_URL"
+  fi
+}
+
 step_ports() {
   section "Network ports and firewall"
   TLS_MODE="$(env_value TLS_MODE)"; TLS_MODE="${TLS_MODE:-off}"
@@ -979,6 +1283,39 @@ WantedBy=default.target"
       bad "service is not answering on port $PORT"
       todo "$ME reads why: journalctl --user -u $UNIT_NAME -n 50"
     fi
+    local public; public="$(env_value PUBLIC_BASE_URL)"
+    if [ "$healthy" = 1 ] && [[ "$public" == https://*"$FRONT_PREFIX" ]] && systemctl is-active --quiet "$FRONT_UNIT" 2>/dev/null; then
+      # Through BackendService on this host, whatever DNS says.
+      if grep -q '"ok"' <<<"$(curl -fsk --max-time 5 --connect-to ::127.0.0.1: "$public/api/health" 2>/dev/null || true)"; then
+        ok "through BackendService: $public/api/health"
+      else
+        warn "BackendService does not forward $FRONT_PREFIX/ to this service: $public/api/health does not answer"
+        todo "an administrator deploys BackendService's server.py with the $FRONT_PREFIX proxy (AGENT_SERVICE_UPSTREAM=$SCHEME://127.0.0.1:$PORT) and runs: sudo systemctl restart $FRONT_UNIT"
+      fi
+    fi
+  fi
+}
+
+# Where the web service listens, for the summary of a successful setup: LISTEN_LINES.
+listen_lines() {
+  local port addr host ip
+  LISTEN_LINES=("Listening (this host):")
+  for port in "${PORTS[@]}"; do
+    while read -r addr; do
+      if [ -n "$addr" ]; then LISTEN_LINES+=("  $addr  ($SCHEME, $UNIT_NAME)"); fi
+    done < <(ss -ltnH "sport = :$port" 2>/dev/null | awk '{print $4}' || true)
+  done
+  host="$(env_value HOST)"; host="${host:-0.0.0.0}"
+  if [ "$host" = 0.0.0.0 ] || [ "$host" = "::" ]; then
+    for ip in $(hostname -I 2>/dev/null || true); do
+      if [[ "$ip" != *:* ]]; then LISTEN_LINES+=("  direct: $SCHEME://$ip:$PORT/"); fi
+    done
+  else
+    LISTEN_LINES+=("  direct: $SCHEME://$host:$PORT/")
+  fi
+  LISTEN_LINES+=("Users open: $(env_value PUBLIC_BASE_URL)/")
+  if [[ "$(env_value PUBLIC_BASE_URL)" == *"$FRONT_PREFIX" ]]; then
+    LISTEN_LINES+=("  (BackendService, $FRONT_UNIT, serves 443 and forwards $FRONT_PREFIX/ to port $PORT)")
   fi
 }
 
@@ -1111,12 +1448,16 @@ cmd_setup_master() {
   step_env
   DATA_ROOT="$(env_value AGENT_DATA_ROOT)"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
   step_data_root
+  step_tls
+  step_smtp
   step_ports
   step_database
   step_write_env
   step_service
   step_slave_key
-  finish "master ready. Open $(env_value PUBLIC_BASE_URL) in a browser" \
+  listen_lines
+  finish "master ready. Open $(env_value PUBLIC_BASE_URL)/ in a browser" \
+    "${LISTEN_LINES[@]}" \
     "Logs: journalctl --user -u $UNIT_NAME -f" \
     "Hosts: (cd Server && .venv/bin/python hosts.py)    Agents and data: hosts.py --list-agents"
 }

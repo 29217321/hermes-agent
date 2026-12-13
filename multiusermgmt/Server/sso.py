@@ -189,9 +189,9 @@ def _callback_url(settings: Settings, provider: str) -> str:
     return f"{settings.public_base_url}/api/auth/sso/{provider}/callback"
 
 
-def _to_client(fragment: str) -> RedirectResponse:
-    response = RedirectResponse(f"/#{fragment}", status_code=302)
-    response.delete_cookie(STATE_COOKIE, path=STATE_COOKIE_PATH)
+def _to_client(settings: Settings, fragment: str) -> RedirectResponse:
+    response = RedirectResponse(f"{settings.base_path}/#{fragment}", status_code=302)
+    response.delete_cookie(STATE_COOKIE, path=settings.base_path + STATE_COOKIE_PATH)
     return response
 
 
@@ -208,7 +208,8 @@ async def begin_authorization(pool: AsyncConnectionPool, settings: Settings, pro
                VALUES (%s, %s, %s, %s, %s)""",
             (token_digest(state), provider, variant, link_user_id, datetime.now(UTC) + STATE_TTL))
     # Lax, not Strict: the provider's redirect back is a cross-site top-level navigation.
-    response.set_cookie(STATE_COOKIE, state, max_age=int(STATE_TTL.total_seconds()), path=STATE_COOKIE_PATH,
+    response.set_cookie(STATE_COOKIE, state, max_age=int(STATE_TTL.total_seconds()),
+                        path=settings.base_path + STATE_COOKIE_PATH,
                         httponly=True, secure=settings.cookie_secure, samesite="lax")
     return impl.authorize_url(variant, state, _callback_url(settings, provider))
 
@@ -269,7 +270,7 @@ async def _link_identity(conn: AsyncConnection, user_id: uuid.UUID, provider: st
 @router.get("/{provider}/start")
 async def start(provider: ProviderName, request: Request, settings: SettingsDep, pool: PoolDep) -> RedirectResponse:
     if not build_providers(settings)[provider].enabled():
-        return _to_client("/login?sso_error=sso_disabled")
+        return _to_client(settings, "/login?sso_error=sso_disabled")
     response = RedirectResponse("/", status_code=302)
     response.headers["location"] = await begin_authorization(
         pool, settings, provider, request.headers.get("user-agent", ""), response)
@@ -301,7 +302,7 @@ async def callback(
         if pending is None or pending["expires_at"] < datetime.now(UTC):
             raise SsoError("state_invalid")
     except SsoError as exc:
-        return _to_client(f"/login?sso_error={exc.code}")
+        return _to_client(settings, f"/login?sso_error={exc.code}")
     link_user_id = pending["link_user_id"]
     try:
         impl = build_providers(settings)[provider]
@@ -318,10 +319,10 @@ async def callback(
                 _, refresh_token = await issue_session(conn, settings, request, user["id"], provider)
     except SsoError as exc:
         page = "/app/account" if link_user_id is not None else "/login"
-        return _to_client(f"{page}?sso_error={exc.code}")
+        return _to_client(settings, f"{page}?sso_error={exc.code}")
     if link_user_id is not None:
         # The browser's existing session (refresh cookie) is kept; nothing new is issued.
-        return _to_client(f"/app/account?linked={provider}")
-    response = _to_client("/app/agents")
+        return _to_client(settings, f"/app/account?linked={provider}")
+    response = _to_client(settings, "/app/agents")
     set_refresh_cookie(response, settings, refresh_token)
     return response

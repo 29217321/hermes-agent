@@ -57,7 +57,7 @@ cd ~/hermes-mum/multiusermgmt
 
 | 命令 | 在哪台主机运行 | 作用 | 修改什么 |
 |---|---|---|---|
-| `./init.sh` | Master | 安装和配置 Master 缺少的部分并检查全部项目；全部通过后，最后一步写入 `Server/.env`，然后启动（或重启）Web 服务 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像（缺少时构建）、PostgreSQL 角色/库/表、`Server/.venv`、`Server/.env`、Agent 数据目录、端口 sysctl 与 ufw、`hermes-mum.service`、`~/.ssh/hermes_nodes` |
+| `./init.sh` | Master | 安装和配置 Master 缺少的部分并检查全部项目（包括询问 HTTPS 证书位置，见第 5 节）；全部通过后，最后一步写入 `Server/.env`，然后启动（或重启）Web 服务，并在结尾打印服务监听的地址和端口 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像（缺少时构建）、PostgreSQL 角色/库/表、`Server/.venv`、`Server/.env`、Agent 数据目录、端口 sysctl 与 ufw、证书的读取权限（ACL）与 certbot 续期 hook（`/etc/letsencrypt/renewal-hooks/deploy/50-hermes-mum-tls.sh`）、没有任何续期任务时的 `/etc/cron.d/hermes-mum-certbot-renew`、`hermes-mum.service`、`~/.ssh/hermes_nodes` |
 | `./init.sh --role slave --master-key '…' [--data-root DIR]` | 每台 Slave | 准备无 root Podman、基础镜像、数据目录和 Master 的 SSH 访问，打印要在 Master 上执行的 `--add-slave` 命令 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像、数据目录、`/etc/ssh/sshd_config.d/50-hermes-mum.conf`、ufw 的 SSH 规则、`~/.ssh/authorized_keys` |
 | `./init.sh --add-slave NAME URL [--data-root DIR] [--max-agents N]` | Master | 核对 Slave 主机指纹，经 SSH 隧道检查 Slave，加入主机清单 | `~/.ssh/known_hosts`、`Server/hosts.json`、`.env` 的 `AGENT_HOSTS_FILE`，重启服务 |
 | `./init.sh --set-hermes-dir DIR` | Master | 检查 DIR 是完整的 Hermes 安装后，让 Agent 使用它（默认 `~/.hermes/hermes-agent`，装在别处时在 `./init.sh` 之前运行） | `.env` 的 `HERMES_INSTALL_DIR`（`.env` 不存在时先创建），服务运行中时重启 |
@@ -69,18 +69,20 @@ cd ~/hermes-mum/multiusermgmt
 | 步骤 | 内容 |
 |---|---|
 | 系统 | Ubuntu 24.04 及以上、systemd 为 1 号进程且版本 ≥ 249、cgroup v2 |
-| 软件包 | 缺少时用 apt 安装：podman、uidmap、slirp4netns、passt、catatonit、dbus-user-session、python3、curl，Master 另装 postgresql、python3-venv、python3-pip、git、openssh-client（Slave 另装 openssh-server）；并检查 Python ≥ 3.11、Podman ≥ 4.4、PostgreSQL ≥ 13。本服务只用到 PostgreSQL 核心功能（`gen_random_uuid`、advisory lock），不需要 `postgresql-contrib` |
+| 软件包 | 缺少时用 apt 安装：podman、uidmap、slirp4netns、passt、catatonit、dbus-user-session、python3、curl，Master 另装 postgresql、python3-venv、python3-pip、git、openssh-client、acl、openssl（Slave 另装 openssh-server）；并检查 Python ≥ 3.11、Podman ≥ 4.4、PostgreSQL ≥ 13。本服务只用到 PostgreSQL 核心功能（`gen_random_uuid`、advisory lock），不需要 `postgresql-contrib` |
 | Agent 基础镜像 | 在本机构建 `localhost/hermes-agent-base:24.04`（见第 3a 节），不从任何镜像仓库拉取，并写入 `AGENT_BASE_IMAGE` |
 | 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（新增委派后需重新登录，再运行一次脚本） |
 | Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器 |
 | Hermes | 使用宿主机安装模式：`Server/.env` 中的 `HERMES_INSTALL_DIR`，未设置时为 `~/.hermes/hermes-agent`（用 `./init.sh --set-hermes-dir DIR` 改为其他位置），并检查其依赖环境（`installs/<key>/facts.json`）。`init.sh` 不再配置镜像模式 |
 | 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
 | Agent 数据目录 | 创建 `AGENT_DATA_ROOT`（默认 `~/multiusermgmt_data`，权限 700） |
-| 端口与防火墙 | 服务端口（默认 8080；开启 HTTPS 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；ufw 已启用时放行这些端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行放行 |
+| HTTPS 证书 | 询问证书（完整证书链）和私钥的位置，默认与 BackendService 相同：`/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem` 和 `privkey.pem`（输入 `off` 则不用 HTTPS）；检查有效期、私钥与证书是否匹配；用 ACL 让服务用户能读取证书，并安装 certbot 续期 hook 保证续期后仍可读取；检查 certbot 是否已定时续期（没有时添加 cron）、`--standalone` 续期所需的 80 端口是否空闲；询问用户访问的地址（默认 `https://<证书域名>/AgentService`）。写入 `TLS_MODE=files`、`TLS_CERT_FILE`、`TLS_KEY_FILE`、`HTTP_PORT=0`、`PUBLIC_BASE_URL`，详见第 5 节 |
+| 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
+| 端口与防火墙 | 服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；ufw 已启用时放行这些端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行放行 |
 | 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 10 张表；创建或更新角色和库（`DATABASE_URL` 在最后写入 `.env`），执行 `sql/01`–`06`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；标准输入不是终端时（如 `./init.sh </dev/null`）不提问，保留可用的数据库或使用默认值并随机生成密码 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
-| HTTPS 端口 | 仅当 `TLS_MODE` 不是 `off` 时，允许普通用户绑定 80/443 |
-| 服务 | 写入用户级 systemd 单元 `hermes-mum.service`；所有检查（依赖、Podman 与基础镜像、Hermes、数据库与表、端口、数据目录）都通过并写入 `.env` 后才启动（或重启），然后检查 `/api/health` |
+| HTTPS 端口 | 仅当服务端口低于 1024 时（如 `TLS_MODE=acme` 的 80/443），允许普通用户绑定 |
+| 服务 | 写入用户级 systemd 单元 `hermes-mum.service`；所有检查（依赖、Podman 与基础镜像、Hermes、HTTPS 证书、数据库与表、端口、数据目录）都通过并写入 `.env` 后才启动（或重启），然后检查 `/api/health`，以及经 BackendService 访问的 `https://<域名>/AgentService/api/health`；成功后在结尾列出服务监听的地址和端口 |
 | Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；已有 Slave 时，用与 `--add-slave` 相同的方式重新检查每台主机（`hosts.py --probe-hosts`：无 root Podman、基础镜像、数据目录、Hermes 能否启动，以及版本是否与 Master 相同）；`--role slave` 与 `--add-slave` 见第 7 节 |
 
 每一项输出 ✓（正常）、!（提醒）、✗（问题）或（仅 `--check`）↻（留给 `./init.sh` 自行完成），最后汇总；有 ✗ 时退出码为 1。`./init.sh` 有任何 ✗ 时既不写入 `Server/.env`，也不启动服务。每个 ✗ 下面都有一行 `→ to fix:`，说明由谁（当前用户或管理员）运行哪条命令来修复、是否需要 sudo。例如 `--check` 报告缺少基础镜像时，提示运行 `./init.sh`（需要 sudo；也可以只运行 `./init.sh --build-base-image`）；`init.sh` 无法修复的（如系统版本、端口被占用），则说明需要手动做什么。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
@@ -270,7 +272,7 @@ HOST=0.0.0.0
 ```
 
 - **`TLS_MODE=acme`（推荐）：** 首次启动时，服务自动向 Let's Encrypt 申请 `PUBLIC_BASE_URL` 域名的证书，用 80 端口完成 HTTP-01 验证。证书到期前 30 天自动续期，新证书立即生效，无需重启。证书和 ACME 账户密钥保存在 `Server/tls/`（权限 600，可用 `TLS_STATE_DIR` 修改），请备份并勿提交到代码仓库。使用此模式即表示接受 Let's Encrypt 的服务条款。首次部署可先设置 `ACME_DIRECTORY_URL=https://acme-staging-v02.api.letsencrypt.org/directory` 试运行，以免触发正式环境的频率限制；试运行证书不受浏览器信任，确认流程正常后删除这一行和 `Server/tls/certificate.pem`，再重启。
-- **`TLS_MODE=files`：** 使用自己管理的证书，设置 `TLS_CERT_FILE`（完整证书链）和 `TLS_KEY_FILE`。服务每小时检查一次文件，文件更新后自动加载。
+- **`TLS_MODE=files`：** 使用自己管理的证书，设置 `TLS_CERT_FILE`（完整证书链）和 `TLS_KEY_FILE`；不设置时为 certbot 的 `/etc/letsencrypt/live/<PUBLIC_BASE_URL 的域名>/fullchain.pem` 和 `privkey.pem`。服务每小时检查一次文件，文件更新后先在临时上下文中验证新证书和私钥是否成对，再换上；续期只完成一半（证书已换、私钥未换或尚不可读）时继续使用旧证书，不会中断服务。
 - **端口：** 开启 TLS 后，HTTPS 默认监听 443（`PORT`），同时在 80（`HTTP_PORT`）把所有 HTTP 请求 308 重定向到 `PUBLIC_BASE_URL`。在 `files` 模式下，设置 `HTTP_PORT=0` 可以关闭 80 端口。所有响应都带 `Strict-Transport-Security` 头。
 - **对话流式输出：** 没有代理缓冲，命令输出逐行到达浏览器，无需额外配置。
 
@@ -284,6 +286,23 @@ sudo sysctl --system
 这项设置对本机所有用户生效，包括无 root 的 Agent 容器；本服务创建的容器不发布任何端口，不受影响。防火墙需放行 80 和 443。
 
 **中国大陆服务器：** 云厂商通常要求域名完成 ICP 备案后才放行 80 和 443 端口，微信开放平台也要求回调域名已备案。
+
+#### 与 BackendService 共用一份证书（`/AgentService`）
+
+本机的网站后端 BackendService（`backend-service.service`，root 运行，监听 443）使用 certbot 维护的证书 `/etc/letsencrypt/live/cloudtools.ltd/`。本服务作为它的子服务：用户访问 `https://cloudtools.ltd/AgentService/`（首页“网站说明”右上角的“唐狗(TangGou)云端智能体服务”链接），BackendService 去掉 `/AgentService` 前缀后流式转发到本服务的 8080 端口（BackendService 的 `AGENT_SERVICE_UPSTREAM`，默认 `https://127.0.0.1:8080`）。`./init.sh` 询问证书位置（回车即用上述默认值）后写入：
+
+```ini
+PUBLIC_BASE_URL=https://cloudtools.ltd/AgentService   # 带路径：Cookie 路径和登录回跳都加上 /AgentService
+TLS_MODE=files
+TLS_CERT_FILE=/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem
+TLS_KEY_FILE=/etc/letsencrypt/live/cloudtools.ltd/privkey.pem
+HTTP_PORT=0     # 443 归 BackendService；80 留给 certbot --standalone 续期
+PORT=8080
+```
+
+- **读取权限：** `live/`、`archive/` 和私钥只有 root 可读。`init.sh`（sudo）用 ACL（`setfacl -m u:<服务用户>:…`）只给服务用户开放这两个文件及其所在目录，不改动属主和其他用户的权限。
+- **自动续期：** certbot 续期时在 `archive/` 写入新文件（权限 600，没有 ACL）。`init.sh` 安装的 deploy hook `/etc/letsencrypt/renewal-hooks/deploy/50-hermes-mum-tls.sh` 在每次续期后重新授权，并重启 `backend-service.service`（它只在启动时加载证书）；本服务一小时内自动换上新证书，无需重启。没有 `certbot.timer` 等续期任务时，`init.sh` 添加 `/etc/cron.d/hermes-mum-certbot-renew`（每天两次 `certbot renew -q`，未临近到期时什么也不做）。
+- **前端代码：** 页面、Service Worker 和 PWA 清单都使用相对路径，同一份代码既能部署在站点根路径，也能部署在 `/AgentService/` 下。
 
 **仍想用自己的反向代理：** 保持 `TLS_MODE=off`，设置 `HOST=127.0.0.1`，由代理转发到 `PORT`（默认 8080）。代理必须对 `/api/agents/` 关闭响应缓冲（nginx 为 `proxy_buffering off;`），并传递 `X-Forwarded-For` 和 `X-Forwarded-Proto`。
 
@@ -455,7 +474,7 @@ python3 -m venv .venv-test && .venv-test/bin/pip install -r requirements-dev.txt
 .venv-test/bin/python -m pytest -q tests
 ```
 
-测试用 `pgserver` 在临时目录启动 PostgreSQL，并加载 `sql/01_schema.sql`。它的预编译包只支持 Python 3.11 和 3.12。测试覆盖：加入 Slave（经隧道检查无 root Podman、数据根目录和 Hermes 安装，按内存计算 `max_agents`，首次写入时先加入本机 `local`，名称或地址重复、`data_root` 不是绝对路径、URL 格式错误时不连网就拒绝且不改文件）；暂停与恢复（保留容器、数据和对话记录，暂停期间拒绝命令和修改配置，Podman 不可用时回滚，开机后再次停止被拉起的已暂停容器）；删除（名称不符或缺少确认时拒绝，删除容器、数据目录和对话记录，保留账单，Podman 不可用时回滚，重启后完成中断的删除）；已暂停的 Agent 占用数量上限、不占主机容量、主机满时不能恢复；数据目录按用户和 Agent 划分、ID 必须是 UUID；辅助容器脚本用真实 `sh` 创建和删除单个 Agent 的目录；宿主机安装模式（三个目录只读挂载、Hermes 主目录不挂载、keep-id 与丢弃 capabilities、平台变量优先于 `AGENT_ENV_FILE`、容器内启动脚本用真实 `sh` 解析格式化和紧凑两种 `facts.json`、命令参数不经 shell 解析、环境缺失时给出修复提示、启动时检查安装是否完整）；邮箱注册、登录、刷新和退出；重复注册不能篡改密码；登录锁定；Agent 创建、列表、流式对话、历史记录和扣费；暂停时先取消重启策略再停止、Podman 拒绝修改策略时仍停止、恢复时改回 always；镜像名必须带仓库地址；模型配置（创建时传入容器、Token 不出现在任何接口响应和数据库明文中、修改时替换容器、不填 Token 时保留原值、其他用户无权访问、地址校验、Podman 不可用时配置仍保存、已终止的 Agent 拒绝修改）；加密密文与 Agent 和密钥绑定；容器启动脚本（用真实 `sh` 运行：写入与恢复 Hermes 配置、模型名中的 shell 语法不会被执行）；容器替换先建新再删旧、建新失败时不动旧容器；创建失败退款；数量上限和余额不足时整笔回滚；跨用户访问；QQ 登录与伪造 state；微信扫码与微信内登录按 unionid 进入同一账户、unionid 首次出现时保留原账户、授权码被拒；绑定与解绑 QQ、已被其他账户使用时拒绝绑定、泄露的绑定链接不能用于登录、不能解绑唯一登录方式、QQ 账户绑定邮箱后用邮箱登录；HTTPS 配置校验、80 端口的 ACME 应答与重定向；多主机（新 Agent 放到负载最低的主机、平局按配置顺序、全满时 503 且不扣费、终止后释放名额、跳过排空和不可达的主机、一台主机不可达只影响它上面的 Agent、主机配置文件校验，以及经 SSH 隧道访问远程 Podman：用一个真正转发 Unix socket 的替身 `ssh` 验证参数、复用连接、隧道断开后重连、主机指纹验证失败时立即报错）；Podman 输出流的拆分和退出码读取。
+测试用 `pgserver` 在临时目录启动 PostgreSQL，并加载 `sql/01_schema.sql`。它的预编译包只支持 Python 3.11 和 3.12。测试覆盖：加入 Slave（经隧道检查无 root Podman、数据根目录和 Hermes 安装，按内存计算 `max_agents`，首次写入时先加入本机 `local`，名称或地址重复、`data_root` 不是绝对路径、URL 格式错误时不连网就拒绝且不改文件）；暂停与恢复（保留容器、数据和对话记录，暂停期间拒绝命令和修改配置，Podman 不可用时回滚，开机后再次停止被拉起的已暂停容器）；删除（名称不符或缺少确认时拒绝，删除容器、数据目录和对话记录，保留账单，Podman 不可用时回滚，重启后完成中断的删除）；已暂停的 Agent 占用数量上限、不占主机容量、主机满时不能恢复；数据目录按用户和 Agent 划分、ID 必须是 UUID；辅助容器脚本用真实 `sh` 创建和删除单个 Agent 的目录；宿主机安装模式（三个目录只读挂载、Hermes 主目录不挂载、keep-id 与丢弃 capabilities、平台变量优先于 `AGENT_ENV_FILE`、容器内启动脚本用真实 `sh` 解析格式化和紧凑两种 `facts.json`、命令参数不经 shell 解析、环境缺失时给出修复提示、启动时检查安装是否完整）；邮箱注册、登录、刷新和退出；重复注册不能篡改密码；登录锁定；Agent 创建、列表、流式对话、历史记录和扣费；暂停时先取消重启策略再停止、Podman 拒绝修改策略时仍停止、恢复时改回 always；镜像名必须带仓库地址；模型配置（创建时传入容器、Token 不出现在任何接口响应和数据库明文中、修改时替换容器、不填 Token 时保留原值、其他用户无权访问、地址校验、Podman 不可用时配置仍保存、已终止的 Agent 拒绝修改）；加密密文与 Agent 和密钥绑定；容器启动脚本（用真实 `sh` 运行：写入与恢复 Hermes 配置、模型名中的 shell 语法不会被执行）；容器替换先建新再删旧、建新失败时不动旧容器；创建失败退款；数量上限和余额不足时整笔回滚；跨用户访问；QQ 登录与伪造 state；微信扫码与微信内登录按 unionid 进入同一账户、unionid 首次出现时保留原账户、授权码被拒；绑定与解绑 QQ、已被其他账户使用时拒绝绑定、泄露的绑定链接不能用于登录、不能解绑唯一登录方式、QQ 账户绑定邮箱后用邮箱登录；HTTPS 配置校验、80 端口的 ACME 应答与重定向、证书续期只完成一半时继续提供旧证书、部署在路径前缀（`/AgentService`）下时 Cookie 路径与登录回跳带上前缀；多主机（新 Agent 放到负载最低的主机、平局按配置顺序、全满时 503 且不扣费、终止后释放名额、跳过排空和不可达的主机、一台主机不可达只影响它上面的 Agent、主机配置文件校验，以及经 SSH 隧道访问远程 Podman：用一个真正转发 Unix socket 的替身 `ssh` 验证参数、复用连接、隧道断开后重连、主机指纹验证失败时立即报错）；Podman 输出流的拆分和退出码读取。
 
 内置 HTTPS 的 ACME 流程另外用 Let's Encrypt 的测试 CA [Pebble](https://github.com/letsencrypt/pebble) 在本机完整运行过：申请证书、HTTP-01 验证、以 TLS 1.3 提供服务、80 端口重定向、续期后不重启即换上新证书、Ctrl+C 后两个端口都正常关闭。这项验证需要下载 Pebble，不在 pytest 测试中。
 
