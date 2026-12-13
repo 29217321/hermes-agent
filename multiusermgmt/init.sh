@@ -760,7 +760,7 @@ step_env() {
 # signs in once to prove them. SMTP_STARTTLS, VERIFICATION_CODE_TTL_MINUTES and VERIFICATION_RESEND_SECONDS keep
 # their .env.example defaults. The password is never printed; it is stored only in Server/.env (mode 600).
 SMTP_HOST_DEFAULT="smtpdm.aliyun.com"
-SMTP_PORT_DEFAULT=465                              # implicit TLS (SMTP over SSL); 587 = STARTTLS
+SMTP_PORT_DEFAULT=465                              # implicit TLS (SMTP over SSL); Aliyun DirectMail: 25, 80, 465
 SMTP_USER_DEFAULT="root@cloudtools.ltd"
 
 step_smtp() {
@@ -768,6 +768,8 @@ step_smtp() {
   local host port user password from starttls saved_password key out
   host="$(env_value SMTP_HOST)"; port="$(env_value SMTP_PORT)"; user="$(env_value SMTP_USER)"
   saved_password="$(env_value SMTP_PASSWORD)"; from="$(env_value SMTP_FROM)"
+  # Until SMTP is configured, .env holds .env.example's placeholders (SMTP_PORT=587): offer the defaults above.
+  if [ -z "$host" ]; then port=""; fi
   if [ "$CHECK_ONLY" = 0 ]; then
     for key in SMTP_STARTTLS:true VERIFICATION_CODE_TTL_MINUTES:15 VERIFICATION_RESEND_SECONDS:60; do
       env_stage_default "${key%%:*}" "${key#*:}"
@@ -783,7 +785,7 @@ step_smtp() {
       warn "SMTP off: verification codes go to the server log only (development)"; return 0
     fi
     while :; do
-      port="$(ask "SMTP port (465 = SSL, 587 = STARTTLS)" "${port:-$SMTP_PORT_DEFAULT}")"
+      port="$(ask "SMTP port (465 = SSL; 587 = STARTTLS, not offered by Aliyun DirectMail)" "${port:-$SMTP_PORT_DEFAULT}")"
       [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] && break
       info "a port number, please"; port=""
     done
