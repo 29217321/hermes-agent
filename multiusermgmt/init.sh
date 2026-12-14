@@ -220,13 +220,14 @@ if [ "$CHECK_ONLY" = 0 ] && [ -t 0 ] && { : </dev/tty; } 2>/dev/null; then INTER
 # ---------------------------------------------------------------------------------------------------
 if [ -t 1 ]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; N=$'\e[0m'; else G='' Y='' R='' B='' N=''; fi
 PROBLEMS=0
+PROBLEM_LINES=()         # each ✗, repeated in the summary
 WARNINGS=0
 ADMIN_STEPS=()           # what an administrator must run when this user cannot use sudo
 PENDING=()               # under --check: what the setup command sets up by itself, as this user
 section() { printf '\n%s== %s ==%s\n' "$B" "$1" "$N"; }
 ok()      { printf '  %s✓%s %s\n' "$G" "$N" "$1"; }
 warn()    { printf '  %s!%s %s\n' "$Y" "$N" "$1"; WARNINGS=$((WARNINGS + 1)); }
-bad()     { printf '  %s✗%s %s\n' "$R" "$N" "$1"; PROBLEMS=$((PROBLEMS + 1)); }
+bad()     { printf '  %s✗%s %s\n' "$R" "$N" "$1"; PROBLEMS=$((PROBLEMS + 1)); PROBLEM_LINES+=("$1"); }
 info()    { printf '    %s\n' "$1"; }
 die()     { printf '\n%s✗ %s%s\n' "$R" "$1" "$N" >&2; exit 1; }
 trap 'die "init.sh stopped at line $LINENO: $BASH_COMMAND"' ERR
@@ -377,6 +378,7 @@ finish() {
   printf '  %s✗ %d problem(s)%s, %d warning(s).' "$R" "$PROBLEMS" "$N" "$WARNINGS"
   [ "$CHECK_ONLY" = 1 ] && printf ' Run %s as %s to fix what it can (see each "→ to fix" line).' "$SETUP_CMD" "$ME"
   printf '\n'
+  for line in "${PROBLEM_LINES[@]}"; do info "✗ $line"; done
   if [ "${#PENDING[@]}" -gt 0 ]; then info "$SETUP_CMD also sets up the ${#PENDING[@]} item(s) marked ↻ above."; fi
   exit 1
 }
