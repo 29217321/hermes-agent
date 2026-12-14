@@ -93,7 +93,7 @@ class Settings:
     verification_code_ttl_minutes: int = 15
     verification_resend_seconds: int = 60
     smtp_host: str = ""
-    smtp_port: int = 587
+    smtp_port: int = 465  # SMTP over SSL; any other port connects in plain text, then STARTTLS (SMTP_STARTTLS)
     smtp_user: str = ""
     smtp_password: str = ""
     smtp_from: str = ""
@@ -344,7 +344,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         verification_code_ttl_minutes=_int(env, "VERIFICATION_CODE_TTL_MINUTES", 15, minimum=1),
         verification_resend_seconds=_int(env, "VERIFICATION_RESEND_SECONDS", 60),
         smtp_host=text("SMTP_HOST"),
-        smtp_port=_int(env, "SMTP_PORT", 587, minimum=1),
+        smtp_port=_int(env, "SMTP_PORT", 465, minimum=1),
         smtp_user=text("SMTP_USER"),
         smtp_password=env.get("SMTP_PASSWORD", ""),
         smtp_from=text("SMTP_FROM"),

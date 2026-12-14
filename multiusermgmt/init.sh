@@ -770,7 +770,7 @@ step_smtp() {
   local host port user password from starttls saved_password key out
   host="$(env_value SMTP_HOST)"; port="$(env_value SMTP_PORT)"; user="$(env_value SMTP_USER)"
   saved_password="$(env_value SMTP_PASSWORD)"; from="$(env_value SMTP_FROM)"
-  # Until SMTP is configured, .env holds .env.example's placeholders (SMTP_PORT=587): offer the defaults above.
+  # Until SMTP is configured, .env may still hold an older .env.example placeholder (SMTP_PORT=587).
   if [ -z "$host" ]; then port=""; fi
   if [ "$CHECK_ONLY" = 0 ]; then
     for key in SMTP_STARTTLS:true VERIFICATION_CODE_TTL_MINUTES:15 VERIFICATION_RESEND_SECONDS:60; do
