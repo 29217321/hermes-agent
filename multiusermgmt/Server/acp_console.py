@@ -32,7 +32,6 @@ from host_install import AGENT_DATA_DIR
 
 logger = logging.getLogger(__name__)
 
-ACP_ARGV = ["hermes", "acp"]
 ACP_PROTOCOL_VERSION = 1
 MAX_BROWSER_MESSAGE_BYTES = 64 * 1024
 MAX_PROMPT_CHARS = 16_000

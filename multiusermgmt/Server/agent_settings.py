@@ -1,14 +1,14 @@
-"""Per-agent Hermes settings a web user may change, and how they reach the agent's container.
+"""Per-agent Hermes settings a web user may change, and how they reach the agent's Hermes profile.
 
 Only the keys in ``SETTINGS`` can be set: each is a real Hermes ``config.yaml`` path (see
 hermes_cli/config_defaults.py) with a type and bounds, so a user can tune the agent but cannot reach the
 terminal backend, MCP servers, credentials or anything else that would leave the container's sandbox.
-``soul`` is the agent's identity text (``$HERMES_HOME/SOUL.md``).
+``soul`` is the agent's identity text (the profile's ``SOUL.md``).
 
-Values are stored in ``agent_settings`` and handed to the container as environment variables
-(``settings_env``); ``agent_runtime.BOOT_SCRIPT`` applies them with ``hermes config set`` before the
-gateway starts, and unsets keys that were managed here before but are not any more. They are enforced on
-every container start, so the agent's own edits to these keys do not outlive a restart.
+Values are stored in ``agent_settings`` and handed to ``agent_runtime.PROFILE_SCRIPT`` as environment
+variables (``settings_env``); it applies them to the agent's profile with ``hermes -p <profile> config set``
+in the running container, and unsets keys that were managed here before but are not any more. They are
+written whenever the agent is created or its configuration is saved.
 
 Hermes keeps a session's system prompt for its whole life (prompt caching), so a changed ``soul`` or
 personality reaches the web console on its next session (``agents.console_session``).
@@ -149,7 +149,7 @@ def _config_value(value: Any) -> str:
 
 
 def settings_env(settings: dict[str, Any], soul: str | None) -> dict[str, str]:
-    """Container environment for BOOT_SCRIPT; empty when nothing is managed (Hermes' own defaults)."""
+    """``PROFILE_SCRIPT`` environment; empty when nothing is managed (Hermes' own defaults)."""
     env: dict[str, str] = {}
     lines = [f"{spec.key}={_config_value(settings[spec.key])}" for spec in SETTINGS if spec.key in settings]
     if lines:

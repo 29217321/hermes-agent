@@ -95,25 +95,33 @@ CREATE TABLE IF NOT EXISTS accounts (
     updated_at    timestamptz NOT NULL DEFAULT now()
 );
 
--- One Podman container running a Hermes Agent gateway, plus its data: a host directory (data_dir,
--- <AGENT_DATA_ROOT>/users/<user_id>/agents/<agent id>/hermes-home, mounted as HERMES_HOME) or, for agents
--- created before 06_agent_lifecycle.sql, a named Podman volume (volume_name).
---   creating -> running <-> paused (container stopped, data kept); deleting -> row removed with container and data
---   creating -> failed (refunded; can be deleted)
+-- One Podman container per web user: its Hermes gateway serves every one of the user's agents, each a
+-- Hermes profile in the container's data directory (data_dir, <AGENT_DATA_ROOT>/users/<user_id>/containers/
+-- <id>/hermes-home, mounted as /opt/data). Created with the user's first agent, removed with the last.
+CREATE TABLE IF NOT EXISTS user_containers (
+    id             uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id        uuid        NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+    -- Agent host (a name in AGENT_HOSTS_FILE) whose Podman runs the container and keeps its data.
+    host           text        NOT NULL DEFAULT 'local',
+    container_name text        NOT NULL UNIQUE,
+    data_dir       text        NOT NULL UNIQUE,
+    container_id   text,
+    image          text        NOT NULL,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    updated_at     timestamptz NOT NULL DEFAULT now()
+);
+
+-- One agent = one Hermes profile in its user's container.
+--   creating -> running <-> paused (console closed; the container stops when none of the user's agents runs)
+--   creating -> failed (refunded; can be deleted); deleting -> row removed with its profile
 CREATE TABLE IF NOT EXISTS agents (
     id             uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id        uuid        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     name           text        NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
     status         text        NOT NULL DEFAULT 'creating'
-                               CONSTRAINT agents_status_check
                                CHECK (status IN ('creating', 'running', 'paused', 'failed', 'deleting')),
-    -- Agent host (a name in AGENT_HOSTS_FILE) whose Podman runs the container and keeps its volume.
-    host           text        NOT NULL DEFAULT 'local',
-    container_name text        NOT NULL UNIQUE,
-    volume_name    text        UNIQUE,
-    data_dir       text        UNIQUE,
-    container_id   text,
-    image          text        NOT NULL,
+    -- The agent's Hermes profile (agent_runtime.profile_name), under /opt/data/profiles/ in the container.
+    profile        text        NOT NULL,
     error          text,
     -- Set while a message is executing, so one agent runs one command at a time across workers.
     busy_since     timestamptz,
@@ -124,13 +132,11 @@ CREATE TABLE IF NOT EXISTS agents (
     -- The Hermes session the live web console (ACP) continues; NULL until the first one is created.
     acp_session_id text,
     created_at     timestamptz NOT NULL DEFAULT now(),
-    updated_at     timestamptz NOT NULL DEFAULT now()
+    updated_at     timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id, profile)
 );
 CREATE INDEX IF NOT EXISTS agents_user_idx ON agents (user_id, created_at DESC);
--- Placement counts the active agents of each host.
-CREATE INDEX IF NOT EXISTS agents_active_host_idx ON agents (host) WHERE status IN ('creating', 'running');
-
--- Backend LLM endpoint of one agent, handed to its container at start (see agent_runtime.BOOT_SCRIPT).
+-- Backend LLM endpoint of one agent, written into its profile (see agent_runtime.PROFILE_SCRIPT).
 -- The token is AES-256-GCM encrypted with MODEL_CONFIG_KEY (12-byte nonce || ciphertext+tag, the
 -- agent id as associated data); only its last characters are kept in clear for display.
 CREATE TABLE IF NOT EXISTS agent_model_configs (
@@ -143,8 +149,8 @@ CREATE TABLE IF NOT EXISTS agent_model_configs (
     updated_at           timestamptz NOT NULL DEFAULT now()
 );
 
--- Whitelisted Hermes config.yaml values (agent_settings.SETTINGS) and the agent's SOUL.md text, handed to
--- its container at start (agent_runtime.BOOT_SCRIPT).
+-- Whitelisted Hermes config.yaml values (agent_settings.SETTINGS) and the agent's SOUL.md text, written
+-- into its profile (agent_runtime.PROFILE_SCRIPT).
 CREATE TABLE IF NOT EXISTS agent_settings (
     agent_id   uuid        PRIMARY KEY REFERENCES agents (id) ON DELETE CASCADE,
     settings   jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(settings) = 'object'),

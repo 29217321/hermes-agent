@@ -13,9 +13,10 @@ from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from acp_console import (ACP_ARGV, MAX_BROWSER_MESSAGE_BYTES, TICKET_TTL_SECONDS, AcpGuard, ConsoleTickets, ExecStream,
+from acp_console import (MAX_BROWSER_MESSAGE_BYTES, TICKET_TTL_SECONDS, AcpGuard, ConsoleTickets, ExecStream,
                          ready_message, rpc_error)
-from agent_runtime import RuntimeUnavailable
+from agent_runtime import RuntimeUnavailable, acp_command
+from agents_routes import AGENT_SELECT
 from billing import InsufficientBalance, apply_ledger_entry
 from config import Settings
 from deps import CurrentUserDep, PoolDep, api_error
@@ -83,11 +84,10 @@ async def console_live(websocket: WebSocket, agent_id: uuid.UUID, ticket: str = 
     pool = app.state.pool
     async with pool.connection() as conn:
         cur = await conn.execute(
-            """SELECT a.id, a.user_id, a.name, a.status, a.host, a.container_name, a.acp_session_id
-                 FROM agents a JOIN users u ON u.id = a.user_id
+            f"""{AGENT_SELECT} JOIN users u ON u.id = a.user_id
                 WHERE a.id = %s AND a.user_id = %s AND u.status = 'active'""", (agent_id, user_id))
         agent = await cur.fetchone()
-    if agent is None or agent["status"] != "running":
+    if agent is None or agent["status"] != "running" or not agent["container_name"]:
         await websocket.close(code=CLOSE_NOT_READY, reason="not running")
         return
     viewers: dict[uuid.UUID, int] = app.state.console_viewers
@@ -99,7 +99,8 @@ async def console_live(websocket: WebSocket, agent_id: uuid.UUID, ticket: str = 
         runtime = app.state.runtime
         try:
             await run_in_threadpool(runtime.ensure_running, agent["host"], agent["container_name"])
-            sock = await run_in_threadpool(runtime.open_console, agent["host"], agent["container_name"], ACP_ARGV)
+            sock = await run_in_threadpool(runtime.open_console, agent["host"], agent["container_name"],
+                                           acp_command(agent["profile"]))
         except RuntimeUnavailable:
             logger.warning("console for %s could not start", agent["container_name"], exc_info=True)
             await websocket.close(code=CLOSE_RUNTIME, reason="runtime unavailable")

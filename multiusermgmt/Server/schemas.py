@@ -210,6 +210,8 @@ class AgentOut(BaseModel):
     id: uuid.UUID
     name: str
     status: Literal["creating", "running", "paused", "failed", "deleting"]
+    # The agent's Hermes profile inside its user's container (one container per user).
+    profile: str
     container_name: str
     container_id: str | None
     image: str

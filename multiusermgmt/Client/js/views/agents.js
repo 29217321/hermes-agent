@@ -14,7 +14,7 @@ function agentCard(agent) {
   return h('li', {},
     h('a', { class: 'agent-card', href: `#/app/agents/${agent.id}` },
       h('div', { class: 'agent-card-head' }, h('strong', { class: 'agent-name' }, agent.name), statusBadge(agent)),
-      h('code', { class: 'agent-container' }, agent.container_name),
+      h('code', { class: 'agent-container' }, `${agent.container_name} · ${agent.profile}`),
       h('span', { class: 'agent-meta' }, modelSummaryText(agent.model)),
       h('span', { class: 'agent-meta' }, `创建于 ${formatTime(agent.created_at)}`),
       agent.error ? h('span', { class: 'agent-error' }, agent.error) : null));
@@ -107,14 +107,15 @@ export function renderAgentConsole(pane, agentId) {
 
   const showPaused = (agent) => {
     showActions(agent);
-    setStatus(status, `该智能体已于 ${formatTime(agent.paused_at)} 暂停：容器已停止，记忆、会话和配置都已保留。`
+    setStatus(status, `该智能体已于 ${formatTime(agent.paused_at)} 暂停：记忆、会话和配置都已保留。`
       + '点击“恢复”继续使用。', 'info');
   };
 
   pauseButton.addEventListener('click', async () => {
     const confirmed = await confirmDialog({
       title: `暂停「${current.name}」？`,
-      body: '将停止这个智能体的容器，正在执行的命令会被中断。容器和智能体的全部数据都会保留，之后可以随时恢复。'
+      body: '这个智能体正在执行的命令会被中断，它的全部数据都会保留，之后可以随时恢复。'
+        + '你的全部智能体都暂停后，你的容器会停止。'
         + '暂停期间仍占用你的智能体数量名额。',
       confirmLabel: '暂停智能体',
     });
@@ -152,7 +153,7 @@ export function renderAgentConsole(pane, agentId) {
     const name = current.name;
     const first = await confirmDialog({
       title: `删除「${name}」？`,
-      body: '将永久删除这个智能体的容器，以及它的全部数据：记忆、会话、技能、配置和对话记录。此操作无法撤销。'
+      body: '将永久删除这个智能体的全部数据：记忆、会话、技能、配置和对话记录（删除你的最后一个智能体时，同时删除你的容器）。此操作无法撤销。'
         + '如果之后还想使用，请改用“暂停”。已扣除的费用不退还。',
       confirmLabel: '继续删除',
     });
@@ -192,10 +193,10 @@ export function renderAgentConsole(pane, agentId) {
     current = agent;
     heading.textContent = agent.name;
     showActions(agent);
-    meta.textContent = agent.container_name;
+    meta.textContent = `${agent.container_name} · ${agent.profile}`;
     modelLine.textContent = modelSummaryText(agent.model);
     if (agent.status === 'creating') {
-      setStatus(status, '容器正在创建，完成后会自动打开交互窗口…', 'info');
+      setStatus(status, '智能体正在创建，完成后会自动打开交互窗口…', 'info');
       await sleep(2000);
       if (!disposed) show();
       return;

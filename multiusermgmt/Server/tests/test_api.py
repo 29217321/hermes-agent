@@ -20,8 +20,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from agent_runtime import (BOOT_SCRIPT, STOP_TIMEOUT_SECONDS, AgentSpec, ExecExit, ExecOutput, PodmanRuntime,
-                           hermes_console_command)
+from agent_runtime import (BOOT_SCRIPT, STOP_TIMEOUT_SECONDS, ContainerSpec, ExecExit, ExecOutput, PodmanRuntime,
+                           hermes_console_command, profile_name)
 from podman.errors import NotFound
 from secretbox import SecretBox
 from agent_runtime import RuntimeUnavailable
@@ -93,13 +93,15 @@ def test_agent_create_list_console_and_billing(env):
     c, auth = env.client, register_and_verify(env)
     created = c.post("/api/agents", json={"name": "  代码   助手 "}, headers=auth)
     assert created.status_code == 202 and created.json()["status"] == "creating"
-    agent_id = created.json()["id"]
-    assert created.json()["name"] == "代码 助手"
+    agent_id, profile = created.json()["id"], created.json()["profile"]
+    assert created.json()["name"] == "代码 助手" and profile == profile_name(agent_id)
 
     assert c.get(f"/api/agents/{agent_id}", headers=auth).json()["status"] == "running"
     listing = c.get("/api/agents", headers=auth).json()
     assert listing["runtime_available"] is True
     assert [(a["id"], a["container_state"]) for a in listing["items"]] == [(agent_id, "running")]
+    container = created.json()["container_name"]
+    assert list(env.runtime.profiles[container]) == [profile]
 
     stream = c.post(f"/api/agents/{agent_id}/messages", json={"text": "-h 帮我看看"}, headers=auth)
     assert stream.headers["content-type"].startswith("application/x-ndjson")
@@ -107,8 +109,9 @@ def test_agent_create_list_console_and_billing(env):
     assert [e["type"] for e in events] == ["start", "output", "output", "done"]
     assert events[-1]["exit_code"] == 0
     container_name, argv = env.runtime.commands[-1]
-    assert container_name == created.json()["container_name"]
-    assert argv == hermes_console_command("-h 帮我看看") and argv[-1] == "--query=-h 帮我看看"
+    assert container_name == container
+    assert argv == hermes_console_command(profile, "-h 帮我看看") and argv[-1] == "--query=-h 帮我看看"
+    assert argv[:3] == ["hermes", "-p", profile]
 
     history = c.get(f"/api/agents/{agent_id}/messages", headers=auth).json()
     assert [(m["role"], m["content"], m["exit_code"]) for m in history] == [
@@ -125,6 +128,22 @@ def test_agent_create_list_console_and_billing(env):
     assert c.get(f"/api/agents/{agent_id}", headers=other).status_code == 404
     assert c.post(f"/api/agents/{agent_id}/messages", json={"text": "hi"}, headers=other).status_code == 404
     assert c.get("/api/agents", headers=other).json()["items"] == []
+
+
+def test_a_users_agents_are_profiles_in_one_container_and_other_users_get_their_own(env):
+    c, auth = env.client, register_and_verify(env)
+    first, second = (c.post("/api/agents", json={"name": n}, headers=auth).json() for n in ("a", "b"))
+    assert first["container_name"] == second["container_name"]
+    container = first["container_name"]
+    spec = env.runtime.specs[container]
+    assert spec.data_dir.endswith(f"/users/{spec.owner_id}/containers/{spec.container_id}/hermes-home")
+    assert sorted(env.runtime.profiles[container]) == sorted([first["profile"], second["profile"]])
+    assert first["profile"] != second["profile"]
+
+    other = register_and_verify(env, "bob@example.com")
+    theirs = c.post("/api/agents", json={"name": "a"}, headers=other).json()
+    assert theirs["container_name"] != container
+    assert list(env.runtime.profiles[theirs["container_name"]]) == [theirs["profile"]]
 
 
 def test_failed_provisioning_is_refunded(env):
@@ -152,33 +171,44 @@ def test_agent_limit_and_insufficient_balance(env):
     refused = c.post("/api/agents", json={"name": "x"}, headers=poor)
     assert refused.status_code == 402
     assert c.get("/api/agents", headers=poor).json()["items"] == []  # the agent row rolled back with the charge
+    with psycopg.connect(env.database_url) as conn:  # and so did the container record
+        assert conn.execute("SELECT count(*) FROM user_containers c JOIN users u ON u.id = c.user_id "
+                            "WHERE u.email = 'poor@example.com'").fetchone()[0] == 0
 
 
-def test_pausing_keeps_the_container_and_data_and_resuming_brings_it_back(env):
+def test_pausing_stops_the_container_only_when_none_of_the_users_agents_runs(env):
     c, auth = env.client, register_and_verify(env)
-    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
-    url = f"/api/agents/{agent['id']}"
+    one, two = (c.post("/api/agents", json={"name": n}, headers=auth).json() for n in ("one", "two"))
+    container = one["container_name"]
+    url = f"/api/agents/{one['id']}"
     c.post(f"{url}/messages", json={"text": "hi"}, headers=auth)
-    container = agent["container_name"]
 
     other = register_and_verify(env, "mallory@example.com")
     assert c.post(f"{url}/pause", headers=other).status_code == 404
 
     paused = c.post(f"{url}/pause", headers=auth)
     assert paused.status_code == 200 and paused.json()["status"] == "paused" and paused.json()["paused_at"]
-    assert env.runtime.paused == [container] and env.runtime.removed == []
-    assert c.post(f"{url}/pause", headers=auth).status_code == 200 and env.runtime.paused == [container]  # idempotent
+    assert env.runtime.paused == []  # "two" still runs in the same container
+    assert env.runtime.parked == {(container, one["profile"])}  # ... but no longer serves "one" (nor its cron)
+    assert c.post(f"{url}/pause", headers=auth).status_code == 200  # idempotent
     refused = c.post(f"{url}/messages", json={"text": "hi"}, headers=auth)
     assert refused.json()["detail"]["code"] == "agent_paused"
     assert c.put(f"{url}/model-config", json=MODEL, headers=auth).json()["detail"]["code"] == "agent_paused"
+
+    c.post(f"/api/agents/{two['id']}/pause", headers=auth)
+    assert env.runtime.paused == [container]
     listed = {a["id"]: (a["status"], a["container_state"]) for a in c.get("/api/agents", headers=auth).json()["items"]}
-    assert listed[agent["id"]] == ("paused", "exited")
+    assert listed[one["id"]] == ("paused", "exited")
+    env.runtime.profiles[container].pop(one["profile"])  # e.g. a save that could not reach the container
 
     resumed = c.post(f"{url}/resume", headers=auth)
     assert resumed.status_code == 200 and resumed.json()["status"] == "running" and resumed.json()["paused_at"] is None
-    assert env.runtime.resumed == [container]
+    assert env.runtime.containers[container].state == "running"
+    assert one["profile"] in env.runtime.profiles[container]  # the saved settings are written again
+    assert (container, one["profile"]) not in env.runtime.parked
     assert len(c.get(f"{url}/messages", headers=auth).json()) == 2  # transcript kept across the pause
     assert c.post(f"{url}/messages", json={"text": "again"}, headers=auth).status_code == 200
+    assert c.get(f"/api/agents/{two['id']}", headers=auth).json()["status"] == "paused"
 
 
 def test_paused_agents_hold_their_slot_until_deleted(env):
@@ -190,20 +220,19 @@ def test_paused_agents_hold_their_slot_until_deleted(env):
     assert c.post("/api/agents", json={"name": "d"}, headers=auth).status_code == 202
 
 
-def test_deleting_an_agent_removes_its_container_data_and_transcript_after_a_second_confirmation(env):
+def test_deleting_an_agent_removes_its_profile_and_the_last_one_the_container_after_a_second_confirmation(env):
     c, auth = env.client, register_and_verify(env)
     agent = c.post("/api/agents", json={"name": "研究助手"}, headers=auth).json()
+    sibling = c.post("/api/agents", json={"name": "b"}, headers=auth).json()
+    container = agent["container_name"]
     url = f"/api/agents/{agent['id']}"
     c.post(f"{url}/messages", json={"text": "hi"}, headers=auth)
-    spec = env.runtime.specs[agent["container_name"]]
-    assert spec.data_dir.endswith(f"/users/{spec.owner_id}/agents/{agent['id']}/hermes-home")
 
     other = register_and_verify(env, "mallory@example.com")
     assert c.request("DELETE", url, json={"confirm_name": "研究助手"}, headers=other).status_code == 404
     wrong = c.request("DELETE", url, json={"confirm_name": "研究"}, headers=auth)
     assert wrong.status_code == 400 and wrong.json()["detail"]["code"] == "confirm_name_mismatch"
     assert c.request("DELETE", url, headers=auth).status_code == 422  # no confirmation at all
-    assert env.runtime.removed == []
 
     env.runtime.unavailable = True
     assert c.request("DELETE", url, json={"confirm_name": "研究助手"}, headers=auth).status_code == 503
@@ -211,12 +240,28 @@ def test_deleting_an_agent_removes_its_container_data_and_transcript_after_a_sec
     env.runtime.unavailable = False
 
     assert c.request("DELETE", url, json={"confirm_name": "研究助手"}, headers=auth).status_code == 204
-    assert [s.data_dir for s in env.runtime.removed] == [spec.data_dir]
+    assert env.runtime.deleted_profiles == [(container, agent["profile"])] and env.runtime.removed == []
+    assert list(env.runtime.profiles[container]) == [sibling["profile"]]
     assert c.get(url, headers=auth).status_code == 404
     with psycopg.connect(env.database_url) as conn:
         assert conn.execute("SELECT count(*) FROM agent_messages").fetchone()[0] == 0
         # The creation charge stays in the ledger, detached from the deleted agent.
-        assert conn.execute("SELECT agent_id FROM billing_records WHERE kind = 'agent_create'").fetchall() == [(None,)]
+        assert conn.execute("SELECT count(*) FROM billing_records WHERE kind = 'agent_create' "
+                            "AND agent_id IS NULL").fetchone()[0] == 1
+
+    # The last agent takes the container and its whole data directory with it.
+    spec = env.runtime.specs[container]
+    env.runtime.unavailable = True
+    assert c.request("DELETE", f"/api/agents/{sibling['id']}", json={"confirm_name": "b"}, headers=auth).status_code == 503
+    with psycopg.connect(env.database_url) as conn:
+        assert conn.execute("SELECT container_name FROM user_containers").fetchall() == [(container,)]
+    env.runtime.unavailable = False
+    assert c.request("DELETE", f"/api/agents/{sibling['id']}", json={"confirm_name": "b"}, headers=auth).status_code == 204
+    assert [s.data_dir for s in env.runtime.removed] == [spec.data_dir]
+    with psycopg.connect(env.database_url) as conn:
+        assert conn.execute("SELECT count(*) FROM user_containers").fetchone()[0] == 0
+    fresh = c.post("/api/agents", json={"name": "new"}, headers=auth).json()
+    assert fresh["container_name"] != container  # a new container, not the removed one's name
 
 
 def test_pause_is_rolled_back_when_podman_is_unreachable(env):
@@ -228,13 +273,31 @@ def test_pause_is_rolled_back_when_podman_is_unreachable(env):
     assert (agent["status"], agent["paused_at"]) == ("running", None)
 
 
-def test_restart_revives_nothing_a_user_paused_and_finishes_interrupted_deletes(env):
-    """Podman 4.x (Ubuntu 24.04) keeps restart=always, so podman-restart.service revives paused containers
-    at boot; the next server start must stop them again and leave running agents alone."""
+def test_interrupted_deletes_of_a_users_last_two_agents_remove_the_container(env):
     c, auth = env.client, register_and_verify(env)
-    keep, ended, gone = (c.post("/api/agents", json={"name": n}, headers=auth).json() for n in ("keep", "ended", "gone"))
-    c.post(f"/api/agents/{ended['id']}/pause", headers=auth)
-    env.runtime._set_state(ended["container_name"], "running")
+    agents = [c.post("/api/agents", json={"name": n}, headers=auth).json() for n in ("a", "b")]
+    with psycopg.connect(env.database_url) as conn:
+        conn.execute("UPDATE agents SET status = 'deleting'")
+        conn.commit()
+    with TestClient(create_app(env.settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)):
+        deadline = time.monotonic() + 5
+        while not env.runtime.removed and time.monotonic() < deadline:
+            time.sleep(0.02)
+    assert [s.container_name for s in env.runtime.removed] == [agents[0]["container_name"]]
+    with psycopg.connect(env.database_url) as conn:
+        assert conn.execute("SELECT count(*) FROM agents").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM user_containers").fetchone()[0] == 0
+
+
+def test_restart_revives_no_idle_container_and_finishes_interrupted_deletes(env):
+    """Podman 4.x (Ubuntu 24.04) keeps restart=always, so podman-restart.service revives stopped containers
+    at boot; the next server start must stop those of users with no running agent and leave the rest alone."""
+    c, auth = env.client, register_and_verify(env)
+    keep, gone = (c.post("/api/agents", json={"name": n}, headers=auth).json() for n in ("keep", "gone"))
+    idle_auth = register_and_verify(env, "idle@example.com")
+    idle = c.post("/api/agents", json={"name": "idle"}, headers=idle_auth).json()
+    c.post(f"/api/agents/{idle['id']}/pause", headers=idle_auth)
+    env.runtime._set_state(idle["container_name"], "running")
     env.runtime.paused.clear()
     with psycopg.connect(env.database_url) as conn:  # a delete cut short by a server stop
         conn.execute("UPDATE agents SET status = 'deleting' WHERE id = %s", (gone["id"],))
@@ -242,14 +305,15 @@ def test_restart_revives_nothing_a_user_paused_and_finishes_interrupted_deletes(
 
     with TestClient(create_app(env.settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)):
         deadline = time.monotonic() + 5  # both passes run in the background after start-up
-        while (not env.runtime.paused or not env.runtime.removed) and time.monotonic() < deadline:
+        while (not env.runtime.paused or not env.runtime.deleted_profiles) and time.monotonic() < deadline:
             time.sleep(0.05)
         time.sleep(0.1)
 
-    assert env.runtime.paused == [ended["container_name"]]
+    assert env.runtime.paused == [idle["container_name"]]
     assert env.runtime.containers[keep["container_name"]].state == "running"
-    assert [s.container_name for s in env.runtime.removed] == [gone["container_name"]]
+    assert env.runtime.deleted_profiles == [(keep["container_name"], gone["profile"])]
     assert c.get(f"/api/agents/{gone['id']}", headers=auth).status_code == 404
+    assert c.get(f"/api/agents/{keep['id']}", headers=auth).json()["status"] == "running"
 
 
 BASE_ENV = {"DATABASE_URL": "postgresql://x", "JWT_SECRET": "t" * 48,
@@ -277,20 +341,20 @@ MODEL = {"base_url": "https://llm.example.com/v1/", "model": "qwen-max", "api_to
 
 
 def model_env_for(base_url, model, token=None):
-    env = {"MUM_MODEL_BASE_URL": base_url, "MUM_MODEL_NAME": model, "CUSTOM_BASE_URL": base_url,
-           "OPENAI_BASE_URL": base_url}
-    return {**env, "OPENAI_API_KEY": token} if token else env
+    env = {"MUM_MODEL_BASE_URL": base_url, "MUM_MODEL_NAME": model}
+    return {**env, "MUM_MODEL_TOKEN": token} if token else env
 
 
-def test_model_config_given_at_creation_reaches_the_container_and_the_token_stays_secret(env):
+def test_model_config_given_at_creation_reaches_the_profile_and_the_token_stays_secret(env):
     c, auth = env.client, register_and_verify(env)
     created = c.post("/api/agents", json={"name": "a", "model_config": MODEL}, headers=auth)
     assert created.status_code == 202 and MODEL["api_token"] not in created.text
     assert created.json()["model"] == {"base_url": "https://llm.example.com/v1", "model": "qwen-max",
                                        "token_set": True, "token_hint": "…6789",
                                        "updated_at": created.json()["model"]["updated_at"]}
-    agent_id, container = created.json()["id"], created.json()["container_name"]
-    assert env.runtime.envs[container] == model_env_for("https://llm.example.com/v1", "qwen-max", MODEL["api_token"])
+    agent_id, container, profile = created.json()["id"], created.json()["container_name"], created.json()["profile"]
+    assert env.runtime.profiles[container][profile] == model_env_for("https://llm.example.com/v1", "qwen-max",
+                                                                     MODEL["api_token"])
 
     for path in (f"/api/agents/{agent_id}/model-config", f"/api/agents/{agent_id}", "/api/agents"):
         response = c.get(path, headers=auth)
@@ -301,22 +365,29 @@ def test_model_config_given_at_creation_reaches_the_container_and_the_token_stay
     assert MODEL["api_token"].encode() not in bytes(stored[0]) and stored[1] == "…6789"
 
 
-def test_changing_the_model_config_replaces_the_container(env):
+def test_changing_the_model_config_rewrites_only_that_profile_without_restarting(env):
     c, auth = env.client, register_and_verify(env)
     agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
-    url, name = f"/api/agents/{agent['id']}/model-config", agent["container_name"]
-    assert env.runtime.envs[name] == {}
+    sibling = c.post("/api/agents", json={"name": "b"}, headers=auth).json()
+    url, name, profile = f"/api/agents/{agent['id']}/model-config", agent["container_name"], agent["profile"]
+    assert env.runtime.profiles[name][profile] == {}
     assert c.get(url, headers=auth).json() == {"configured": False, "config": None, "applied": True,
                                               "apply_error": None}
+    ensured = len(env.runtime.ensured)
 
     saved = c.put(url, json=MODEL, headers=auth).json()
     assert saved["applied"] is True and saved["config"]["model"] == "qwen-max"
-    assert env.runtime.envs[name] == model_env_for("https://llm.example.com/v1", "qwen-max", MODEL["api_token"])
-    assert c.get(f"/api/agents/{agent['id']}", headers=auth).json()["container_id"] == f"cid-{agent['id']}-1"
+    assert env.runtime.profiles[name][profile] == model_env_for("https://llm.example.com/v1", "qwen-max",
+                                                                MODEL["api_token"])
+    assert env.runtime.profiles[name][sibling["profile"]] == {}  # the other agent is not touched
+    assert len(env.runtime.ensured) == ensured  # no container restart or re-create
+    # The console's next session uses the new model.
+    assert c.get(f"/api/agents/{agent['id']}", headers=auth).json()["console_session"] == 1
 
     # No token in the update: the stored one is kept.
     c.put(url, json={"base_url": "http://10.0.0.5:8000/v1", "model": "llama-3"}, headers=auth)
-    assert env.runtime.envs[name] == model_env_for("http://10.0.0.5:8000/v1", "llama-3", MODEL["api_token"])
+    assert env.runtime.profiles[name][profile] == model_env_for("http://10.0.0.5:8000/v1", "llama-3",
+                                                                MODEL["api_token"])
 
     other = register_and_verify(env, "mallory@example.com")
     assert c.put(url, json=MODEL, headers=other).status_code == 404
@@ -325,20 +396,23 @@ def test_changing_the_model_config_replaces_the_container(env):
         assert c.put(url, json=bad, headers=auth).status_code == 422
 
     cleared = c.delete(url, headers=auth).json()
-    assert cleared["configured"] is False and env.runtime.envs[name] == {}
-    assert env.runtime.replaced == [name, name, name]
+    assert cleared["configured"] is False and env.runtime.profiles[name][profile] == {}
 
 
-def test_model_config_is_saved_even_when_the_container_cannot_restart(env):
+def test_model_config_is_saved_even_when_it_cannot_be_written_into_the_profile(env):
     c, auth = env.client, register_and_verify(env)
     agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
     url = f"/api/agents/{agent['id']}/model-config"
     env.runtime.unavailable = True
     saved = c.put(url, json=MODEL, headers=auth).json()
     assert saved["applied"] is False and saved["apply_error"] and saved["configured"] is True
-    assert c.get(f"/api/agents/{agent['id']}", headers=auth).json()["busy"] is False
-
     env.runtime.unavailable = False
+
+    env.runtime.profile_error = "[multiusermgmt] profile x: could not apply model.default"
+    partly = c.put(url, json=MODEL, headers=auth).json()
+    assert partly["applied"] is False and "model.default" in partly["apply_error"]
+    env.runtime.profile_error = None
+
     c.post(f"/api/agents/{agent['id']}/pause", headers=auth)
     assert c.put(url, json=MODEL, headers=auth).json()["detail"]["code"] == "agent_paused"
 
@@ -353,51 +427,90 @@ def test_secret_box_ties_a_ciphertext_to_its_agent_and_key():
         SecretBox(bytes(32)).decrypt(blob, "agent-a")
 
 
-def _run_boot_script(tmp_path, **env):
-    """BOOT_SCRIPT under /bin/sh with a stub ``hermes`` that records its arguments."""
+def _run_profile_script(tmp_path, profile="agent-0123456789ab", script=None, **env):
+    """PROFILE_SCRIPT under /bin/sh with a stub ``hermes`` that records its arguments and, for
+    ``profile create``, makes the profile directory with Hermes' SOUL.md. Returns (calls, exit code)."""
+    from agent_runtime import PROFILE_SCRIPT
+
     log = tmp_path / "hermes.log"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     stub = bin_dir / "hermes"
-    stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n')
+    stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n'
+                    'if [ "$1 $2" = "profile create" ]; then mkdir -p "$HERMES_HOME/profiles/$3"; '
+                    'echo hermes-default > "$HERMES_HOME/profiles/$3/SOUL.md"; fi\n'
+                    'if [ "$1 $2" = "profile delete" ]; then rm -rf "$HERMES_HOME/profiles/$3"; fi\n')
     stub.chmod(0o755)
-    subprocess.run(["sh", "-c", BOOT_SCRIPT], check=True, cwd=tmp_path,
-                   env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "HERMES_HOME": str(tmp_path), **env})
-    lines = log.read_text().splitlines()
-    log.unlink()
-    return lines
+    done = subprocess.run(["sh", "-c", script or PROFILE_SCRIPT], cwd=tmp_path, capture_output=True, text=True,
+                          env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "HERMES_HOME": str(tmp_path),
+                               "MUM_PROFILE": profile, **env})
+    lines = log.read_text().splitlines() if log.exists() else []
+    log.unlink(missing_ok=True)
+    return lines, done.returncode
 
 
-def test_boot_script_writes_the_model_into_hermes_config_and_reverts_it(tmp_path):
-    marker = tmp_path / ".multiusermgmt-model"
-    assert _run_boot_script(tmp_path) == ["gateway run"]
-
+def test_profile_script_creates_the_profile_and_writes_and_reverts_the_model(tmp_path):
+    p = "agent-0123456789ab"
     tricky = "m $(touch pwned) `touch pwned`"
-    assert _run_boot_script(tmp_path, MUM_MODEL_BASE_URL="https://x/v1", MUM_MODEL_NAME=tricky) == [
-        "config set model.provider custom", "config set model.base_url https://x/v1",
-        f"config set model.default {tricky}", "gateway run"]
-    assert marker.exists() and not (tmp_path / "pwned").exists()
+    calls, code = _run_profile_script(tmp_path, MUM_MODEL_BASE_URL="https://x/v1", MUM_MODEL_NAME=tricky,
+                                      MUM_MODEL_TOKEN="sk-1")
+    assert code == 0 and calls == [
+        f"profile create {p} --no-alias --no-credentials",
+        f"-p {p} config set model.provider custom", f"-p {p} config set model.base_url https://x/v1",
+        f"-p {p} config set model.default {tricky}", f"-p {p} config set model.api_key sk-1"]
+    home = tmp_path / "profiles" / p
+    assert (home / ".multiusermgmt-model").exists() and not (tmp_path / "pwned").exists()
 
-    assert _run_boot_script(tmp_path) == [
-        "config set model.provider auto", "config unset model.base_url", "config unset model.default", "gateway run"]
-    assert not marker.exists()
-    assert _run_boot_script(tmp_path) == ["gateway run"]  # a configuration the user wrote by hand is left alone
+    calls, _ = _run_profile_script(tmp_path)  # model removed: exactly what was set is unset; no re-create
+    assert calls == [f"-p {p} config unset model.api_key", f"-p {p} config unset model.default",
+                     f"-p {p} config unset model.base_url", f"-p {p} config unset model.provider"]
+    assert _run_profile_script(tmp_path) == ([], 0)  # a configuration the user wrote by hand is left alone
 
 
-def test_boot_script_applies_managed_settings_and_soul_and_unsets_them_when_dropped(tmp_path):
-    soul = tmp_path / "SOUL.md"
+def test_profile_script_applies_managed_settings_and_soul_and_restores_hermes_soul(tmp_path):
+    p = "agent-0123456789ab"
+    home = tmp_path / "profiles" / p
     tricky = "x $(touch pwned) `touch pwned`"
-    assert _run_boot_script(tmp_path, MUM_CONFIG_SET="agent.max_turns=40\ndisplay.personality=concise",
-                            MUM_SOUL=f"你是小唐。\n{tricky}") == [
-        "config set agent.max_turns 40", "config set display.personality concise", "gateway run"]
-    assert soul.read_text() == f"你是小唐。\n{tricky}\n" and not (tmp_path / "pwned").exists()
+    calls, code = _run_profile_script(tmp_path, MUM_CONFIG_SET="agent.max_turns=40\ndisplay.personality=concise",
+                                      MUM_SOUL=f"你是小唐。\n{tricky}")
+    assert code == 0 and calls[1:] == [f"-p {p} config set agent.max_turns 40",
+                                       f"-p {p} config set display.personality concise"]
+    assert (home / "SOUL.md").read_text(encoding="utf-8") == f"你是小唐。\n{tricky}\n"
+    assert not (tmp_path / "pwned").exists()
 
-    # personality dropped: unset; max_turns kept; the managed SOUL.md goes back to Hermes' default.
-    assert _run_boot_script(tmp_path, MUM_CONFIG_SET="agent.max_turns=40") == [
-        "config unset display.personality", "config set agent.max_turns 40", "gateway run"]
-    assert not soul.exists()
-    assert _run_boot_script(tmp_path) == ["config unset agent.max_turns", "gateway run"]
-    assert _run_boot_script(tmp_path) == ["gateway run"]
+    # personality dropped: unset; max_turns kept; Hermes' own SOUL.md comes back.
+    calls, _ = _run_profile_script(tmp_path, MUM_CONFIG_SET="agent.max_turns=40")
+    assert calls == [f"-p {p} config unset display.personality", f"-p {p} config set agent.max_turns 40"]
+    assert (home / "SOUL.md").read_text() == "hermes-default\n"
+    assert _run_profile_script(tmp_path) == ([f"-p {p} config unset agent.max_turns"], 0)
+
+    # Platform-wide variables (AGENT_ENV_FILE) go into the profile's own .env.
+    calls, _ = _run_profile_script(tmp_path, MUM_PROFILE_ENV="OPENROUTER_API_KEY=sk-x")
+    assert calls == [f"-p {p} config set OPENROUTER_API_KEY sk-x"]
+
+
+def test_delete_profile_script_removes_only_that_profile(tmp_path):
+    from agent_runtime import DELETE_PROFILE_SCRIPT
+
+    _run_profile_script(tmp_path, profile="agent-aaaaaaaaaaaa")
+    _run_profile_script(tmp_path, profile="agent-bbbbbbbbbbbb")
+    calls, code = _run_profile_script(tmp_path, profile="agent-aaaaaaaaaaaa", script=DELETE_PROFILE_SCRIPT)
+    assert code == 0 and calls == ["profile delete agent-aaaaaaaaaaaa --yes"]
+    assert sorted(path.name for path in (tmp_path / "profiles").iterdir()) == ["agent-bbbbbbbbbbbb"]
+    assert _run_profile_script(tmp_path, profile="agent-aaaaaaaaaaaa", script=DELETE_PROFILE_SCRIPT) == ([], 0)
+
+
+def test_park_script_parks_the_profile_and_configuring_it_serves_it_again(tmp_path):
+    from agent_runtime import PARK_SCRIPT
+
+    p = "agent-0123456789ab"
+    _run_profile_script(tmp_path, profile=p)
+    marker = tmp_path / "profiles" / p / "gateway.parked"
+    assert _run_profile_script(tmp_path, profile=p, script=PARK_SCRIPT) == ([f"-p {p} gateway stop --yes"], 0)
+    assert marker.exists()
+    _run_profile_script(tmp_path, profile=p)
+    assert not marker.exists()
+    assert _run_profile_script(tmp_path, profile="agent-ffffffffffff", script=PARK_SCRIPT) == ([], 0)  # gone: no-op
 
 
 def test_agent_settings_are_whitelisted_typed_and_reach_hermes_config_set_verbatim():
@@ -424,22 +537,22 @@ def test_agent_settings_are_whitelisted_typed_and_reach_hermes_config_set_verbat
         validate({}, "bad \x1b[31m")
 
 
-def test_agent_settings_api_restarts_the_container_and_new_sessions_reach_the_console(env):
+def test_agent_settings_api_writes_the_profile_and_new_sessions_reach_the_console(env):
     c, auth = env.client, register_and_verify(env)
     fields = c.get("/api/agents/settings-schema", headers=auth).json()["fields"]
     assert "agent.max_turns" in [f["key"] for f in fields]
     agent = c.post("/api/agents", json={"name": "a", "settings": {"agent.max_turns": 50}, "soul": "你是小唐"},
                    headers=auth).json()
-    url, name = f"/api/agents/{agent['id']}/settings", agent["container_name"]
-    assert env.runtime.envs[name] == {"MUM_CONFIG_SET": "agent.max_turns=50", "MUM_SOUL": "你是小唐"}
+    url, name, profile = f"/api/agents/{agent['id']}/settings", agent["container_name"], agent["profile"]
+    assert env.runtime.profiles[name][profile] == {"MUM_CONFIG_SET": "agent.max_turns=50", "MUM_SOUL": "你是小唐"}
 
     saved = c.put(url, json={"settings": {"approvals.single_query_mode": "approve"}, "new_session": True},
                   headers=auth).json()
     assert (saved["settings"], saved["soul"], saved["applied"], saved["console_session"]) == (
         {"approvals.single_query_mode": "approve"}, None, True, 1)
-    assert env.runtime.envs[name] == {"MUM_CONFIG_SET": "approvals.single_query_mode=approve"}
+    assert env.runtime.profiles[name][profile] == {"MUM_CONFIG_SET": "approvals.single_query_mode=approve"}
     c.post(f"/api/agents/{agent['id']}/messages", json={"text": "hi"}, headers=auth)
-    assert env.runtime.commands[-1][1] == hermes_console_command("hi", 1)
+    assert env.runtime.commands[-1][1] == hermes_console_command(profile, "hi", 1)
     assert "--continue=web-console-1" in env.runtime.commands[-1][1]
     assert c.post(f"/api/agents/{agent['id']}/console/new-session", headers=auth).json()["console_session"] == 2
 
@@ -449,8 +562,9 @@ def test_agent_settings_api_restarts_the_container_and_new_sessions_reach_the_co
     assert c.get(url, headers=other).status_code == 404 and c.put(url, json={}, headers=other).status_code == 404
 
     cleared = c.delete(url, headers=auth).json()
-    assert cleared["settings"] == {} and env.runtime.envs[name] == {}
+    assert cleared["settings"] == {} and env.runtime.profiles[name][profile] == {}
     assert c.get(url, headers=auth).json()["updated_at"] is None
+
 
 
 def wait_until(condition, timeout=5.0):
@@ -547,7 +661,7 @@ def test_live_console_needs_a_fresh_ticket_and_continues_the_same_hermes_session
         ws.send_json({"jsonrpc": "2.0", "id": question["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}})
         assert ws.receive_json()["params"]["update"]["content"]["text"] == "echo: 你好 (allow)"
         assert ws.receive_json() == {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
-    assert env.runtime.console_argv == [["hermes", "acp"]]
+    assert env.runtime.console_argv == [["hermes", "-p", agent["profile"], "acp"]]
     wait_until(lambda: any(m.get("id") == "fs-1" for m in env.runtime.consoles[-1].received))
 
     # The next window continues the remembered session; Hermes replays it.
@@ -575,61 +689,67 @@ def test_live_console_needs_a_fresh_ticket_and_continues_the_same_hermes_session
         assert ws.receive_json()["params"] == {"sessionId": None}
 
 
-def test_podman_replace_creates_the_new_container_before_touching_the_old_one():
+def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_existing_one(tmp_path):
     calls = []
-    spec = AgentSpec("agent-1", "owner-1", "hermes-x", "hermes-x-data", "docker.io/nousresearch/hermes-agent:latest")
+    spec = ContainerSpec(CONTAINER_UUID, OWNER_UUID, "hermes-x", "docker.io/nousresearch/hermes-agent:latest",
+                         data_dir=f"{tmp_path}/users/{OWNER_UUID}/containers/{CONTAINER_UUID}/hermes-home")
 
-    class Old:
-        def stop(self, **kwargs):
-            calls.append("old.stop")
+    class Container:
+        id = "cid-1"
+        status = "exited"
 
-        def remove(self, **kwargs):
-            calls.append("old.remove")
-
-    class New:
-        id = "new-id"
-
-        def rename(self, name):
-            calls.append(f"new.rename:{name}")
+        def update(self, **kwargs):
+            calls.append(("update", kwargs))
 
         def start(self):
-            calls.append("new.start")
-
-        def remove(self, **kwargs):
-            calls.append("new.remove")
+            calls.append("start")
 
     class FakeClient:
-        fail_create = False
+        exists = False
+
+        class images:
+            @staticmethod
+            def pull(image, policy):
+                calls.append("pull")
 
         class containers:
             @staticmethod
             def get(name):
-                if name == "hermes-x":
-                    return Old()
+                if FakeClient.exists:
+                    return Container()
                 raise NotFound("no such container")
 
             @staticmethod
             def create(image, **kwargs):
-                calls.append(f"create:{kwargs['name']}")
-                assert kwargs["environment"] == {"MUM_MODEL_NAME": "m"}
+                calls.append(("create", kwargs["name"]))
                 assert kwargs["command"] == ["sh", "-c", BOOT_SCRIPT]
-                assert kwargs["volumes"] == {"hermes-x-data": {"bind": "/opt/data", "mode": "rw"}}
-                if FakeClient.fail_create:
-                    raise APIError("create failed")
-                return New()
+                assert kwargs["mounts"] == [{"type": "bind", "source": spec.data_dir, "target": "/opt/data",
+                                             "read_only": False}]
+                assert kwargs["labels"]["io.hermes.multiusermgmt.owner"] == OWNER_UUID
+                FakeClient.exists = True
+                return Container()
 
         def close(self):
             pass
 
     runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48), client_factory=lambda host: FakeClient())
-    assert runtime.replace(spec, {"MUM_MODEL_NAME": "m"}) == "new-id"
-    assert calls == ["create:hermes-x-next", "old.stop", "old.remove", "new.rename:hermes-x", "new.start"]
-
+    runtime._run_helper = lambda client, image, root, script, env, **kw: calls.append(("helper", env["CONTAINER_REL"]))
+    assert runtime.ensure_container(spec) == "cid-1"
+    assert calls == ["pull", ("helper", f"users/{OWNER_UUID}/containers/{CONTAINER_UUID}"), ("create", "hermes-x"),
+                     "start"]
     calls.clear()
-    FakeClient.fail_create = True
-    with pytest.raises(Exception):
-        runtime.replace(spec, {"MUM_MODEL_NAME": "m"})
-    assert calls == ["create:hermes-x-next"]  # the running agent was not touched
+    assert runtime.ensure_container(spec) == "cid-1"  # it exists now: only made to run
+    assert calls == [("update", {"restart_policy": "always"}), "start"]
+
+
+def test_boot_script_turns_on_profile_multiplexing_before_the_gateway(tmp_path):
+    log = tmp_path / "hermes.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "hermes").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n')
+    (bin_dir / "hermes").chmod(0o755)
+    subprocess.run(["sh", "-c", BOOT_SCRIPT], check=True, env={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    assert log.read_text().splitlines() == ["config set gateway.multiplex_profiles true", "gateway run"]
 
 
 @pytest.mark.parametrize("refuses_update", [False, True])
@@ -888,7 +1008,7 @@ def test_podman_exec_stream_demultiplexes_output_and_reports_exit_code():
             pass
 
     runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48), client_factory=lambda host: FakeClient())
-    argv = hermes_console_command("hi")
+    argv = hermes_console_command("agent-0123456789ab", "hi")
     events = list(runtime.exec_stream("local", "hermes-x", argv))
 
     assert calls[0] == ("/containers/hermes-x/exec", {"AttachStdout": True, "AttachStderr": True,
@@ -1031,68 +1151,79 @@ def create(c, headers, name):
     return c.post("/api/agents", json={"name": name}, headers=headers)
 
 
-def test_agents_are_placed_on_the_least_loaded_host_and_nothing_is_charged_when_all_are_full(env):
+def wait_running(c, headers, agent):
+    deadline = time.monotonic() + 5
+    while c.get(f"/api/agents/{agent['id']}", headers=headers).json()["status"] != "running":
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+def test_user_containers_are_placed_on_the_least_loaded_host_and_nothing_is_charged_when_all_are_full(env):
     with TestClient(two_host_app(env)) as c:
         env.client = c
-        headers = register_and_verify(env)
+        users = [register_and_verify(env, f"u{n}@example.com") for n in range(4)]
         placed = []
-        for name in ("one", "two", "three"):
-            response = create(c, headers, name)
+        for headers in users[:3]:
+            response = create(c, headers, "one")
             assert response.status_code == 202, response.text
             placed.append(env.runtime.hosts[response.json()["container_name"]])
         assert placed == ["node-a", "node-b", "node-b"]  # a tie goes to the first host in the file
 
-        balance = c.get("/api/account", headers=headers).json()["balance_cents"]
-        full = create(c, headers, "four")
+        # A user's next agent joins the user's container: it needs no new room.
+        second = create(c, users[0], "two")
+        assert second.status_code == 202 and env.runtime.hosts[second.json()["container_name"]] == "node-a"
+
+        balance = c.get("/api/account", headers=users[3]).json()["balance_cents"]
+        full = create(c, users[3], "one")
         assert full.status_code == 503 and full.json()["detail"]["code"] == "no_capacity"
-        assert c.get("/api/account", headers=headers).json()["balance_cents"] == balance
-        assert len(c.get("/api/agents", headers=headers).json()["items"]) == 3
+        assert c.get("/api/account", headers=users[3]).json()["balance_cents"] == balance
+        assert c.get("/api/agents", headers=users[3]).json()["items"] == []
 
-        # A paused agent frees its host's capacity (not its data), so it can only resume when there is room.
-        first = c.get("/api/agents", headers=headers).json()["items"][-1]
-        assert c.post(f"/api/agents/{first['id']}/pause", headers=headers).status_code == 200
-        assert env.runtime.hosts[create(c, headers, "four").json()["container_name"]] == "node-a"
-        full_host = c.post(f"/api/agents/{first['id']}/resume", headers=headers)
+        # A user whose agents are all paused frees the host's capacity (not their data), so a resume needs room.
+        mine = c.get("/api/agents", headers=users[0]).json()["items"]
+        for agent in mine:
+            assert c.post(f"/api/agents/{agent['id']}/pause", headers=users[0]).status_code == 200
+        assert env.runtime.hosts[create(c, users[3], "one").json()["container_name"]] == "node-a"
+        full_host = c.post(f"/api/agents/{mine[0]['id']}/resume", headers=users[0])
         assert full_host.status_code == 503 and full_host.json()["detail"]["code"] == "no_capacity"
-        assert c.get(f"/api/agents/{first['id']}", headers=headers).json()["status"] == "paused"
+        assert c.get(f"/api/agents/{mine[0]['id']}", headers=users[0]).json()["status"] == "paused"
 
 
-def test_draining_and_unreachable_hosts_receive_no_new_agents(env):
+def test_draining_and_unreachable_hosts_receive_no_new_containers(env):
     from config import HostConfig
 
     app = two_host_app(env, extra_hosts=(HostConfig("node-c", "unix:///run/c.sock", max_agents=5, draining=True),))
     with TestClient(app) as c:
         env.client = c
-        headers = register_and_verify(env)
+        x, y, z = (register_and_verify(env, f"{n}@example.com") for n in "xyz")
         app.state.host_health.record("node-a", False)
-        assert env.runtime.hosts[create(c, headers, "x").json()["container_name"]] == "node-b"
-        assert env.runtime.hosts[create(c, headers, "y").json()["container_name"]] == "node-b"
-        assert create(c, headers, "z").json()["detail"]["code"] == "no_capacity"  # node-c is draining
+        assert env.runtime.hosts[create(c, x, "a").json()["container_name"]] == "node-b"
+        assert env.runtime.hosts[create(c, y, "a").json()["container_name"]] == "node-b"
+        assert create(c, z, "a").json()["detail"]["code"] == "no_capacity"  # node-c is draining
         app.state.host_health.record("node-a", True)
-        assert env.runtime.hosts[create(c, headers, "z").json()["container_name"]] == "node-a"
+        assert env.runtime.hosts[create(c, z, "a").json()["container_name"]] == "node-a"
 
 
-def test_an_unreachable_host_only_affects_its_own_agents(env):
+def test_an_unreachable_host_only_affects_its_own_users(env):
     with TestClient(two_host_app(env)) as c:
         env.client = c
-        headers = register_and_verify(env)
-        on_a = create(c, headers, "on-a").json()
-        on_b = create(c, headers, "on-b").json()
-        for agent in (on_a, on_b):
-            deadline = time.monotonic() + 5
-            while c.get(f"/api/agents/{agent['id']}", headers=headers).json()["status"] != "running":
-                assert time.monotonic() < deadline
-                time.sleep(0.02)
+        on_a_user, on_b_user = register_and_verify(env, "a@example.com"), register_and_verify(env, "b@example.com")
+        on_a, on_b = create(c, on_a_user, "on-a").json(), create(c, on_b_user, "on-b").json()
+        wait_running(c, on_a_user, on_a)
+        wait_running(c, on_b_user, on_b)
+        assert (env.runtime.hosts[on_a["container_name"]], env.runtime.hosts[on_b["container_name"]]) == (
+            "node-a", "node-b")
         env.runtime.down.add("node-a")
 
-        listing = c.get("/api/agents", headers=headers).json()
-        states = {item["name"]: item["container_state"] for item in listing["items"]}
-        assert listing["runtime_available"] is False and states == {"on-a": None, "on-b": "running"}
+        listing = c.get("/api/agents", headers=on_a_user).json()
+        assert listing["runtime_available"] is False and listing["items"][0]["container_state"] is None
+        listing = c.get("/api/agents", headers=on_b_user).json()
+        assert listing["runtime_available"] is True and listing["items"][0]["container_state"] == "running"
 
-        with c.stream("POST", f"/api/agents/{on_a['id']}/messages", json={"text": "hi"}, headers=headers) as r:
+        with c.stream("POST", f"/api/agents/{on_a['id']}/messages", json={"text": "hi"}, headers=on_a_user) as r:
             events = [json.loads(line) for line in r.iter_lines() if line]
         assert events[-1]["type"] == "error"
-        with c.stream("POST", f"/api/agents/{on_b['id']}/messages", json={"text": "hi"}, headers=headers) as r:
+        with c.stream("POST", f"/api/agents/{on_b['id']}/messages", json={"text": "hi"}, headers=on_b_user) as r:
             events = [json.loads(line) for line in r.iter_lines() if line]
         assert events[-1] == {"type": "done", "exit_code": 0}
 
@@ -1294,17 +1425,23 @@ def test_host_install_is_mounted_read_only_and_hermes_runs_as_the_service_user(t
         def close(self):
             pass
 
-    spec = AgentSpec("a1", "o1", "hermes-x", "hermes-x-data", settings.container_image())
+    from agent_runtime import container_data_dir
+
+    data_dir = container_data_dir(str(tmp_path / "data"), OWNER_UUID, CONTAINER_UUID)
+    spec = ContainerSpec(CONTAINER_UUID, OWNER_UUID, "hermes-x", settings.container_image(), data_dir=data_dir)
+    runtime = PodmanRuntime(settings, client_factory=lambda host: FakeClient())
+    runtime._run_helper = lambda *args, **kwargs: ""
     with pytest.raises(RuntimeUnavailable):
-        PodmanRuntime(settings, client_factory=lambda host: FakeClient()).provision(spec, {"MUM_MODEL_NAME": "m"})
+        runtime.ensure_container(spec)
     assert created["image"] == "docker.io/library/ubuntu:24.04"
     assert created["userns_mode"] == "keep-id" and created["cap_drop"] == ["ALL"] and created["init"] is True
     assert {(m["source"], m["target"], m["read_only"]) for m in created["mounts"]} == {
-        (str(p.resolve()), str(p.resolve()), True) for p in (install.root, install.state_dir, install.tools_dir)}
+        *((str(p.resolve()), str(p.resolve()), True) for p in (install.root, install.state_dir, install.tools_dir)),
+        (data_dir, "/opt/data", False)}
     assert str(install.home.resolve()) not in {m["source"] for m in created["mounts"]}  # the owner's .env stays out
     env = created["environment"]
     assert env["HERMES_HOME"] == env["HOME"] == "/opt/data"  # the platform's value wins over AGENT_ENV_FILE
-    assert env["OPENROUTER_API_KEY"] == "k" and env["MUM_MODEL_NAME"] == "m"
+    assert env["OPENROUTER_API_KEY"] == "k"
     assert created["command"] == ["sh", "-c", host_install.PRELUDE + BOOT_SCRIPT]
 
 
@@ -1354,50 +1491,56 @@ def test_host_install_settings_are_checked_at_start_up(tmp_path):
 
 
 AGENT_UUID = "6f0b8a9e-0d3c-4c8e-9d6c-2f1e7b9a1c11"
+CONTAINER_UUID = "2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091"
 OWNER_UUID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 
 
-def test_agent_data_directory_layout_is_per_user_and_per_agent():
-    from agent_runtime import agent_data_dir, data_root_of
+def test_user_data_directory_layout_and_profile_names():
+    from agent_runtime import container_data_dir, data_root_of
 
-    path = agent_data_dir("/srv/mum-data/", OWNER_UUID, AGENT_UUID)
-    assert path == f"/srv/mum-data/users/{OWNER_UUID}/agents/{AGENT_UUID}/hermes-home"
-    spec = AgentSpec(AGENT_UUID, OWNER_UUID, "hermes-x", None, "img", data_dir=path)
+    path = container_data_dir("/srv/mum-data/", OWNER_UUID, CONTAINER_UUID)
+    assert path == f"/srv/mum-data/users/{OWNER_UUID}/containers/{CONTAINER_UUID}/hermes-home"
+    spec = ContainerSpec(CONTAINER_UUID, OWNER_UUID, "hermes-x", "img", data_dir=path)
     assert data_root_of(spec) == "/srv/mum-data"
     with pytest.raises(ValueError):
-        agent_data_dir("/srv", "../../etc", AGENT_UUID)  # ids must be UUIDs: no path tricks
+        container_data_dir("/srv", "../../etc", CONTAINER_UUID)  # ids must be UUIDs: no path tricks
+    assert profile_name(AGENT_UUID) == "agent-6f0b8a9e0d3c"  # a valid Hermes profile id
+    with pytest.raises(ValueError):
+        profile_name("../x")
 
 
 def _run_helper_script(script, root, **env):
     subprocess.run(["sh", "-c", script], check=True, env={"PATH": os.environ["PATH"], "HELPER_ROOT": str(root), **env})
 
 
-def test_data_helper_scripts_create_and_remove_one_agents_directory(tmp_path):
-    from agent_runtime import PREPARE_SCRIPT, REMOVE_SCRIPT, agent_relative_dir
+def test_data_helper_scripts_create_and_remove_one_users_directory(tmp_path):
+    from agent_runtime import PREPARE_SCRIPT, REMOVE_SCRIPT, container_relative_dir
 
-    rel = agent_relative_dir(OWNER_UUID, AGENT_UUID)
-    manifest = json.dumps({"agent_id": AGENT_UUID, "agent_name": "名字 $(touch pwned)"}, ensure_ascii=False)
-    common = {"AGENT_REL": rel, "OWNER_ID": OWNER_UUID}
+    rel = container_relative_dir(OWNER_UUID, CONTAINER_UUID)
+    manifest = json.dumps({"container_id": CONTAINER_UUID, "container": "?? $(touch pwned)"}, ensure_ascii=False)
+    common = {"CONTAINER_REL": rel, "OWNER_ID": OWNER_UUID}
     # Without HOME_UID (host-install mode); with it, the container's root chowns hermes-home to the image's user.
-    _run_helper_script(PREPARE_SCRIPT, tmp_path, AGENT_MANIFEST=manifest, **common)
-    agent_dir = tmp_path / rel
-    assert (agent_dir / "hermes-home").is_dir() and json.loads((agent_dir / "agent.json").read_text()) == json.loads(manifest)
-    assert oct((agent_dir / "hermes-home").stat().st_mode & 0o777) == "0o700"
+    _run_helper_script(PREPARE_SCRIPT, tmp_path, CONTAINER_MANIFEST=manifest, **common)
+    user_dir = tmp_path / rel
+    assert (user_dir / "hermes-home").is_dir()
+    assert json.loads((user_dir / "container.json").read_text()) == json.loads(manifest)
+    assert oct((user_dir / "hermes-home").stat().st_mode & 0o777) == "0o700"
     assert not (tmp_path / "pwned").exists()
-    sibling = tmp_path / agent_relative_dir(OWNER_UUID, "11111111-2222-4333-8444-555555555555") / "hermes-home"
-    sibling.mkdir(parents=True)
-    (agent_dir / "hermes-home" / "state.db").write_text("x")
+    _run_helper_script(PREPARE_SCRIPT, tmp_path, CONTAINER_MANIFEST=manifest, **common)  # idempotent
+    other = tmp_path / container_relative_dir(OWNER_UUID, "11111111-2222-4333-8444-555555555555") / "hermes-home"
+    other.mkdir(parents=True)
+    (user_dir / "hermes-home" / "state.db").write_text("x")
 
     _run_helper_script(REMOVE_SCRIPT, tmp_path, **common)
-    assert not agent_dir.exists() and sibling.is_dir()  # only this agent's directory goes
-    sibling.rmdir()
-    sibling.parent.rmdir()
-    _run_helper_script(REMOVE_SCRIPT, tmp_path, **{**common, "AGENT_REL": rel})  # idempotent; empties users/<id>
+    assert not user_dir.exists() and other.is_dir()  # only this container's directory goes
+    other.rmdir()
+    other.parent.rmdir()
+    _run_helper_script(REMOVE_SCRIPT, tmp_path, **common)  # idempotent; empties users/<id>
     assert not (tmp_path / "users" / OWNER_UUID).exists()
 
 
-def test_provision_and_remove_use_the_host_directory_through_a_helper_container(tmp_path):
-    from agent_runtime import PREPARE_SCRIPT, REMOVE_SCRIPT, agent_data_dir
+def test_ensure_and_remove_container_use_the_host_directory_through_a_helper_container(tmp_path):
+    from agent_runtime import PREPARE_SCRIPT, REMOVE_SCRIPT, container_data_dir
 
     root = tmp_path / "data"
     events = []
@@ -1419,11 +1562,12 @@ def test_provision_and_remove_use_the_host_directory_through_a_helper_container(
         def remove(self, force):
             events.append(("helper.remove",))
 
-    class Agent:
+    class UserContainer:
         id = "cid"
+        status = "created"
 
         def start(self):
-            events.append(("agent.start",))
+            events.append(("container.start",))
 
     class FakeClient:
         class images:
@@ -1437,8 +1581,8 @@ def test_provision_and_remove_use_the_host_directory_through_a_helper_container(
                 if "entrypoint" in kwargs:
                     assert kwargs["network_mode"] == "none" and kwargs["user"] == "0"
                     return Helper(kwargs)
-                events.append(("agent.create", kwargs["mounts"], "volumes" in kwargs))
-                return Agent()
+                events.append(("container.create", kwargs["mounts"]))
+                return UserContainer()
 
             @staticmethod
             def get(name):
@@ -1448,17 +1592,18 @@ def test_provision_and_remove_use_the_host_directory_through_a_helper_container(
             pass
 
     settings = Settings(database_url="unused", jwt_secret="t" * 48, agent_data_root=str(root))
-    data_dir = agent_data_dir(str(root), OWNER_UUID, AGENT_UUID)
-    spec = AgentSpec(AGENT_UUID, OWNER_UUID, "hermes-x", None, "img", data_dir=data_dir, name="a")
+    data_dir = container_data_dir(str(root), OWNER_UUID, CONTAINER_UUID)
+    spec = ContainerSpec(CONTAINER_UUID, OWNER_UUID, "hermes-x", "img", data_dir=data_dir)
     runtime = PodmanRuntime(settings, client_factory=lambda host: FakeClient())
-    assert runtime.provision(spec, {}) == "cid"
+    assert runtime.ensure_container(spec) == "cid"
     assert root.is_dir() and oct(root.stat().st_mode & 0o777) == "0o700"  # the local root is created here
     assert events[0] == ("helper", PREPARE_SCRIPT, str(root), "10000")  # image mode: owned by the image's hermes
-    assert events[2] == ("agent.create", [{"type": "bind", "source": data_dir, "target": "/opt/data",
-                                           "read_only": False}], False)
+    assert events[2] == ("container.create", [{"type": "bind", "source": data_dir, "target": "/opt/data",
+                                               "read_only": False}])
+    assert events[3] == ("container.start",)
 
     events.clear()
-    runtime.remove(spec)
+    runtime.remove_container(spec)
     assert events == [("helper", REMOVE_SCRIPT, str(root), None), ("helper.remove",)]
 
 

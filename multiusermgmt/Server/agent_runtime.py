@@ -1,18 +1,19 @@
-"""Podman operations for per-user Hermes Agent containers (podman-py, talking to the Podman API socket).
+"""Podman operations for the Hermes Agent containers (podman-py, talking to the Podman API socket).
 
-Each agent is one container from the Hermes Agent image running ``hermes gateway run`` (kept
-alive and supervised inside the image) with a named volume at ``/opt/data`` (the agent's
-HERMES_HOME), so the agent's configuration, memory and sessions survive restarts. A console
-message runs ``hermes chat -Q`` through ``podman exec`` against the persistent gateway, continuing
-one named Hermes session per agent.
+One container per web user, one Hermes profile per agent. Each user's container runs ``hermes gateway
+run`` with its data directory at ``/opt/data`` (the Hermes root, ``HERMES_HOME``) and
+``gateway.multiplex_profiles`` on, so that one gateway serves every profile under
+``/opt/data/profiles/``. Each of the user's agents is the profile ``agent-<12 hex digits of its id>``
+there: its own config.yaml (model, settings), .env (model token), SOUL.md, memories, skills and
+sessions. The container is shared, so files and resources are not isolated between one user's agents;
+different users are isolated by their containers.
 
-The agent's backend model reaches the container as environment variables (``model_env``); the
-container's start command (``BOOT_SCRIPT``) writes them into Hermes' own config before the
-gateway starts. A container's environment is fixed when it is created, so changing the model
-configuration replaces the container (``replace``), keeping the data volume.
+A profile is created and configured inside the running container (``PROFILE_SCRIPT`` through ``podman
+exec``): changing an agent's model or settings never restarts the container or touches the user's other
+agents. The web console attaches with ``hermes -p <profile> acp`` (acp_console.py).
 
-Agents can be spread over several machines (``Settings.hosts()``); every call names the host the
-agent lives on. Remote hosts are reached through one long-lived SSH tunnel each (``SshTunnel``),
+Containers can be spread over several machines (``Settings.hosts()``); every call names the host the
+container lives on. Remote hosts are reached through one long-lived SSH tunnel each (``SshTunnel``),
 which forwards that host's rootless Podman socket to a local socket.
 
 Two ways to provide Hermes in the container:
@@ -20,16 +21,15 @@ Two ways to provide Hermes in the container:
 * image mode (default): the Hermes Agent image; its init drops privileges to its ``hermes`` user.
 * host-install mode (``HERMES_INSTALL_DIR``): a plain base image plus the service user's own Hermes
   install mounted read-only (``host_install``). The container uses ``--userns=keep-id``, so Hermes runs
-  with the service user's uid and files in the agent's volume belong to that user on the host.
+  with the service user's uid and the user's files belong to that user on the host.
 
-Agent data lives in a host directory, one per agent (``agent_data_dir``):
+User data lives in a host directory, one per container (``container_data_dir``):
 
-    <data root>/users/<user id>/agents/<agent id>/agent.json     who owns it, which container uses it
-    <data root>/users/<user id>/agents/<agent id>/hermes-home/   bind-mounted as /opt/data = HERMES_HOME
+    <data root>/users/<user id>/containers/<container id>/container.json   whose it is, which container
+    <data root>/users/<user id>/containers/<container id>/hermes-home/     bind-mounted as /opt/data
 
 It is created and deleted by a short-lived helper container through the same Podman API (so remote
 hosts need no other access, and files owned by the container's subordinate uids can be removed).
-Agents created before this layout keep their named volume (``AgentSpec.volume_name``).
 
 Every method is blocking; call it from a worker thread.
 """
@@ -66,57 +66,124 @@ logger = logging.getLogger(__name__)
 
 LABEL_MANAGED = "io.hermes.multiusermgmt.managed"
 LABEL_OWNER = "io.hermes.multiusermgmt.owner"
-LABEL_AGENT = "io.hermes.multiusermgmt.agent"
 AGENT_DATA_DIR = host_install.AGENT_DATA_DIR
 HERMES_SESSION_TITLE = "web-console"
 # Time the supervised gateway gets to shut down cleanly before Podman kills it.
 STOP_TIMEOUT_SECONDS = 20
+# Profile commands: creating one installs the bundled skills, which takes a while.
+PROFILE_SCRIPT_TIMEOUT_SECONDS = 300
 
-# Runs as the image's main program (main-wrapper.sh drops it to the hermes user). The image seeds
-# config.yaml with provider "auto" and an OpenRouter base_url, and Hermes lets config.yaml beat
-# HERMES_INFERENCE_PROVIDER, so the endpoint must be written into config.yaml itself. Values arrive
-# only as environment variables and are always quoted: user input is never part of the script text.
-# A failed config step is reported but does not keep the gateway from starting. The per-agent settings
-# (agent_settings.settings_env) follow the same pattern: MUM_CONFIG_SET holds "key=value" lines of
-# whitelisted keys, applied with ``hermes config set``; keys applied before but gone now are unset.
-# MUM_SOUL, when present, becomes SOUL.md. ``hermes`` reads no stdin here (</dev/null).
+# The container's main program (in image mode main-wrapper.sh drops it to the hermes user). The gateway
+# decides at boot whether it serves every profile; an explicit setting is used as is, so a user whose
+# first agent is being created gets a gateway that also picks up the profiles added later.
 BOOT_SCRIPT = """\
-home="${HERMES_HOME:-/opt/data}"
+hermes config set gateway.multiplex_profiles true </dev/null >/dev/null \\
+  || echo "[multiusermgmt] could not enable gateway.multiplex_profiles" >&2
+exec hermes gateway run
+"""
+
+# Runs through ``podman exec`` in a user's running container (``PodmanRuntime.configure_profile``): creates
+# the agent's profile if it is missing, then makes its model, managed settings and SOUL.md match the
+# environment. Values arrive only as environment variables and are always quoted: user input is never part
+# of the script text. Tokens never reach the output. Exit 1: the profile could not be created; exit 2: it
+# exists but something listed on stderr was not applied.
+PROFILE_SCRIPT = """\
+set -u
+P="$MUM_PROFILE"
+home="${HERMES_HOME:-/opt/data}/profiles/$P"
+if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
+  hermes() { sh -c "$MUM_HERMES_LAUNCHER" hermes "$@"; }
+fi
+failed=""
+warn() { echo "[multiusermgmt] profile $P: could not apply $1" >&2; failed="$failed $1"; }
+hp() { hermes -p "$P" "$@" </dev/null >/dev/null; }
+if [ ! -e "$home/config.yaml" ] && [ ! -e "$home/SOUL.md" ]; then
+  hermes profile create "$P" --no-alias --no-credentials </dev/null >/dev/null || {
+    echo "[multiusermgmt] could not create profile $P" >&2; exit 1; }
+fi
+# A paused agent's profile is parked (PARK_SCRIPT); the gateway serves it again on its next rescan.
+rm -f "$home/gateway.parked"
 marker="$home/.multiusermgmt-model"
-warn() { echo "[multiusermgmt] could not apply the configuration: $1" >&2; }
 if [ -n "${MUM_MODEL_BASE_URL:-}" ]; then
-  hermes config set model.provider custom </dev/null || warn provider
-  hermes config set model.base_url "$MUM_MODEL_BASE_URL" </dev/null || warn base_url
-  hermes config set model.default "$MUM_MODEL_NAME" </dev/null || warn model
+  hp config set model.provider custom || warn model.provider
+  hp config set model.base_url "$MUM_MODEL_BASE_URL" || warn model.base_url
+  hp config set model.default "$MUM_MODEL_NAME" || warn model.default
+  if [ -n "${MUM_MODEL_TOKEN:-}" ]; then
+    hp config set model.api_key "$MUM_MODEL_TOKEN" 2>/dev/null || warn model.api_key
+  else
+    hp config unset model.api_key 2>/dev/null || true
+  fi
   : > "$marker"
 elif [ -f "$marker" ]; then
-  hermes config set model.provider auto </dev/null || warn provider
-  hermes config unset model.base_url </dev/null || warn base_url
-  hermes config unset model.default </dev/null || warn model
+  for key in model.api_key model.default model.base_url model.provider; do
+    hp config unset "$key" 2>/dev/null || true
+  done
   rm -f "$marker"
 fi
+
 settings_marker="$home/.multiusermgmt-settings"
 keys=$(printf '%s\\n' "${MUM_CONFIG_SET:-}" | sed -n 's/=.*//p')
 if [ -f "$settings_marker" ]; then
   while IFS= read -r key; do
-    printf '%s\\n' "$keys" | grep -qxF -- "$key" || hermes config unset "$key" </dev/null || warn "$key"
+    [ -n "$key" ] || continue
+    printf '%s\\n' "$keys" | grep -qxF -- "$key" || hp config unset "$key" 2>/dev/null || true
   done < "$settings_marker"
 fi
-if [ -n "$keys" ]; then
-  printf '%s\\n' "$MUM_CONFIG_SET" | while IFS= read -r line; do
-    hermes config set "${line%%=*}" "${line#*=}" </dev/null || warn "${line%%=*}"
-  done
-  printf '%s\\n' "$keys" > "$settings_marker"
-else
-  rm -f "$settings_marker"
-fi
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  hp config set "${line%%=*}" "${line#*=}" || warn "${line%%=*}"
+done <<EOF
+${MUM_CONFIG_SET:-}
+EOF
+if [ -n "$keys" ]; then printf '%s\\n' "$keys" > "$settings_marker"; else rm -f "$settings_marker"; fi
+
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  hp config set "${line%%=*}" "${line#*=}" 2>/dev/null || warn "${line%%=*}"
+done <<EOF
+${MUM_PROFILE_ENV:-}
+EOF
+
 soul_marker="$home/.multiusermgmt-soul"
+soul_orig="$home/.multiusermgmt-soul.orig"
 if [ -n "${MUM_SOUL+set}" ]; then
+  if [ ! -f "$soul_marker" ] && [ -f "$home/SOUL.md" ]; then cp "$home/SOUL.md" "$soul_orig"; fi
   if printf '%s\\n' "$MUM_SOUL" > "$home/SOUL.md"; then : > "$soul_marker"; else warn SOUL.md; fi
 elif [ -f "$soul_marker" ]; then
-  rm -f "$home/SOUL.md" "$soul_marker"
+  if [ -f "$soul_orig" ]; then mv "$soul_orig" "$home/SOUL.md"; fi
+  rm -f "$soul_marker"
 fi
-exec hermes gateway run
+[ -z "$failed" ] || exit 2
+"""
+
+# Deletes an agent's profile (``hermes profile delete`` tells the gateway to stop serving it first).
+DELETE_PROFILE_SCRIPT = """\
+set -u
+P="$MUM_PROFILE"
+home="${HERMES_HOME:-/opt/data}/profiles/$P"
+if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
+  hermes() { sh -c "$MUM_HERMES_LAUNCHER" hermes "$@"; }
+fi
+if [ -e "$home" ]; then
+  hermes profile delete "$P" --yes </dev/null >/dev/null || rm -rf "$home"
+fi
+[ ! -e "$home" ]
+"""
+
+# Pauses an agent while the user's container keeps running for other agents: Hermes' ``gateway.parked``
+# marker keeps the gateway from serving the profile (its cron jobs and bots stop), now and after restarts;
+# ``gateway stop --yes`` also unserves it at once, interrupting its running turn.
+PARK_SCRIPT = """\
+set -u
+P="$MUM_PROFILE"
+home="${HERMES_HOME:-/opt/data}/profiles/$P"
+if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
+  hermes() { sh -c "$MUM_HERMES_LAUNCHER" hermes "$@"; }
+fi
+[ -d "$home" ] || exit 0
+: > "$home/gateway.parked" || exit 1
+hermes -p "$P" gateway stop --yes </dev/null >/dev/null 2>&1 || true
+[ -e "$home/gateway.parked" ]
 """
 
 
@@ -125,49 +192,62 @@ class RuntimeUnavailable(RuntimeError):
 
 
 class ContainerMissing(RuntimeUnavailable):
-    """The agent's container no longer exists."""
+    """The user's container no longer exists."""
+
+
+class ProfileError(RuntimeError):
+    """A profile command ran but failed; the message is its stderr (never a secret)."""
+
+    def __init__(self, message: str, *, created: bool) -> None:
+        super().__init__(message)
+        self.created = created  # the profile exists (only some settings were not applied)
 
 
 @dataclass(frozen=True)
-class AgentSpec:
-    agent_id: str
+class ContainerSpec:
+    """One web user's container: where it runs and where its data lives."""
+
+    container_id: str      # this platform's id of the container (user_containers.id), not Podman's
     owner_id: str
     container_name: str
-    volume_name: str | None  # legacy agents only
     image: str
     host: str = LOCAL_HOST
-    data_dir: str | None = None  # host path of the agent's hermes-home (agent_data_dir)
-    name: str = ""
+    data_dir: str = ""     # host path mounted as /opt/data (container_data_dir)
 
 
 HELPER_ROOT = "/agent-data"
 IMAGE_HERMES_UID = 10000  # the Hermes image's ``hermes`` user (Dockerfile: useradd -u 10000)
 
 
-def agent_relative_dir(owner_id: str, agent_id: str) -> str:
-    """``users/<user id>/agents/<agent id>``; both must be UUIDs, so the path cannot leave the data root."""
-    return f"users/{uuid.UUID(owner_id)}/agents/{uuid.UUID(agent_id)}"
+def profile_name(agent_id: str | uuid.UUID) -> str:
+    """The agent's Hermes profile: a valid profile id (lowercase, digits, '-'), unique within its container."""
+    return f"agent-{uuid.UUID(str(agent_id)).hex[:12]}"
 
 
-def agent_data_dir(data_root: str, owner_id: str, agent_id: str) -> str:
-    return f"{data_root.rstrip('/')}/{agent_relative_dir(owner_id, agent_id)}/hermes-home"
+def container_relative_dir(owner_id: str, container_id: str) -> str:
+    """``users/<user id>/containers/<container id>``; both must be UUIDs, so the path cannot leave the root."""
+    return f"users/{uuid.UUID(owner_id)}/containers/{uuid.UUID(container_id)}"
 
 
-def data_root_of(spec: AgentSpec) -> str:
+def container_data_dir(data_root: str, owner_id: str, container_id: str) -> str:
+    return f"{data_root.rstrip('/')}/{container_relative_dir(owner_id, container_id)}/hermes-home"
+
+
+def data_root_of(spec: ContainerSpec) -> str:
     """The data root a stored ``data_dir`` was created under (it may differ from today's setting)."""
-    suffix = f"/{agent_relative_dir(spec.owner_id, spec.agent_id)}/hermes-home"
-    if not spec.data_dir or not spec.data_dir.endswith(suffix):
-        raise ValueError(f"unexpected agent data directory {spec.data_dir!r}")
+    suffix = f"/{container_relative_dir(spec.owner_id, spec.container_id)}/hermes-home"
+    if not spec.data_dir.endswith(suffix):
+        raise ValueError(f"unexpected container data directory {spec.data_dir!r}")
     return spec.data_dir[: -len(suffix)] or "/"
 
 
 # Helper container scripts. Paths arrive as environment variables, never as script text.
 PREPARE_SCRIPT = """\
 set -eu
-dir="$HELPER_ROOT/$AGENT_REL"
+dir="$HELPER_ROOT/$CONTAINER_REL"
 mkdir -p "$dir/hermes-home"
-chmod 700 "$HELPER_ROOT/users/$OWNER_ID" "$dir" "$dir/hermes-home"
-printf '%s\\n' "$AGENT_MANIFEST" > "$dir/agent.json"
+chmod 700 "$HELPER_ROOT/users/$OWNER_ID" "$HELPER_ROOT/users/$OWNER_ID/containers" "$dir" "$dir/hermes-home"
+printf '%s\\n' "$CONTAINER_MANIFEST" > "$dir/container.json"
 if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$dir/hermes-home"; fi
 """
 # ``hermes --version`` through the host-install launcher (which execs with "$@").
@@ -179,8 +259,8 @@ ACP_INSTALL_HINT = "hermes pm install --extra acp"
 LIBPOD_API = "/v4.0.0/libpod"
 REMOVE_SCRIPT = """\
 set -eu
-rm -rf "$HELPER_ROOT/$AGENT_REL"
-rmdir "$HELPER_ROOT/users/$OWNER_ID/agents" "$HELPER_ROOT/users/$OWNER_ID" 2>/dev/null || true
+rm -rf "$HELPER_ROOT/$CONTAINER_REL"
+rmdir "$HELPER_ROOT/users/$OWNER_ID/containers" "$HELPER_ROOT/users/$OWNER_ID" 2>/dev/null || true
 """
 
 
@@ -189,7 +269,7 @@ class ContainerInfo:
     id: str
     name: str
     state: str
-    agent_id: str | None
+    owner_id: str | None
 
 
 @dataclass(frozen=True)
@@ -214,32 +294,32 @@ class ModelConfig:
 
 
 def model_env(config: ModelConfig | None) -> dict[str, str]:
-    """Container environment for an agent's backend model (empty: the image's own defaults).
+    """``PROFILE_SCRIPT`` environment for an agent's backend model (empty: none configured).
 
-    ``MUM_MODEL_*`` drive ``BOOT_SCRIPT``. ``CUSTOM_BASE_URL`` also selects the endpoint at
-    runtime. The token rides in ``OPENAI_API_KEY`` paired with ``OPENAI_BASE_URL``: Hermes then
-    sends that key only to the configured endpoint's exact origin.
-    """
+    The profile gets ``model.provider: custom`` with this ``base_url`` and model; the token goes through
+    ``hermes config set model.api_key``, which keeps it in the profile's own ``.env`` (only a reference in
+    config.yaml). Under the multiplexing gateway each profile reads only its own ``.env``."""
     if config is None:
         return {}
-    env = {"MUM_MODEL_BASE_URL": config.base_url, "MUM_MODEL_NAME": config.model,
-           "CUSTOM_BASE_URL": config.base_url, "OPENAI_BASE_URL": config.base_url}
+    env = {"MUM_MODEL_BASE_URL": config.base_url, "MUM_MODEL_NAME": config.model}
     if config.api_token:
-        env["OPENAI_API_KEY"] = config.api_token
+        env["MUM_MODEL_TOKEN"] = config.api_token
     return env
 
 
 class AgentRuntime(Protocol):
-    """``host`` is a name from ``Settings.hosts()``; ``AgentSpec.host`` says where an agent lives."""
+    """``host`` is a name from ``Settings.hosts()``; ``ContainerSpec.host`` says where a container lives."""
 
-    def provision(self, spec: AgentSpec, env: dict[str, str]) -> str: ...
-    def replace(self, spec: AgentSpec, env: dict[str, str]) -> str: ...
+    def ensure_container(self, spec: ContainerSpec) -> str: ...
+    def configure_profile(self, host: str, container_name: str, profile: str, env: dict[str, str]) -> None: ...
+    def delete_profile(self, host: str, container_name: str, profile: str) -> None: ...
+    def park_profile(self, host: str, container_name: str, profile: str) -> None: ...
+    def remove_container(self, spec: ContainerSpec) -> None: ...
     def list_containers(self, host: str, owner_id: str) -> list[ContainerInfo]: ...
     def list_managed_containers(self, host: str) -> list[ContainerInfo]: ...
     def ensure_running(self, host: str, container_name: str) -> None: ...
     def pause(self, host: str, container_name: str) -> None: ...
     def resume(self, host: str, container_name: str) -> None: ...
-    def remove(self, spec: AgentSpec) -> None: ...
     def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]: ...
     def open_console(self, host: str, container_name: str, argv: list[str]) -> socket.socket: ...
     def ping(self, host: str) -> None: ...
@@ -252,14 +332,18 @@ def console_session_title(generation: int) -> str:
     return HERMES_SESSION_TITLE if generation == 0 else f"{HERMES_SESSION_TITLE}-{generation}"
 
 
-def hermes_console_command(text: str, generation: int = 0) -> list[str]:
+def hermes_console_command(profile: str, text: str, generation: int = 0) -> list[str]:
     """argv for one console message. ``--query=`` keeps text that starts with ``-`` from parsing as a flag."""
-    return ["hermes", "chat", "-Q", f"--continue={console_session_title(generation)}", "--create-if-missing",
-            f"--query={text}"]
+    return ["hermes", "-p", profile, "chat", "-Q", f"--continue={console_session_title(generation)}",
+            "--create-if-missing", f"--query={text}"]
 
 
-def _labels(spec: AgentSpec) -> dict[str, str]:
-    return {LABEL_MANAGED: "true", LABEL_OWNER: spec.owner_id, LABEL_AGENT: spec.agent_id}
+def acp_command(profile: str) -> list[str]:
+    return ["hermes", "-p", profile, "acp"]
+
+
+def _labels(spec: ContainerSpec) -> dict[str, str]:
+    return {LABEL_MANAGED: "true", LABEL_OWNER: spec.owner_id}
 
 
 def _read_http_head(sock: socket.socket, limit: int = 16 * 1024) -> bytes:
@@ -400,46 +484,129 @@ class PodmanRuntime:
         finally:
             client.close()
 
-    def provision(self, spec: AgentSpec, env: dict[str, str]) -> str:
-        """Pull the image if missing, create the agent's data directory and container, start it; returns the
-        container id."""
+    def ensure_container(self, spec: ContainerSpec) -> str:
+        """The user's container, running: created (with its data directory) when missing, started when
+        stopped. Returns Podman's container id. Idempotent."""
         with self._client(spec.host) as client:
-            client.images.pull(spec.image, policy="missing")
-            if spec.data_dir:
-                self._prepare_data_dir(client, spec)
-            else:
-                client.volumes.create(spec.volume_name, labels=_labels(spec))
             try:
-                container = self._create(client, spec, env, spec.container_name)
+                container = client.containers.get(spec.container_name)
+            except NotFound:
+                container = None
+            if container is None:
+                client.images.pull(spec.image, policy="missing")
+                self._prepare_data_dir(client, spec)
+                try:
+                    container = self._create(client, spec)
+                except Exception:
+                    try:
+                        client.containers.get(spec.container_name).remove(force=True)
+                    except (PodmanError, requests.RequestException):
+                        logger.debug("cleanup after a failed create of %s", spec.container_name, exc_info=True)
+                    raise
+            else:
+                try:
+                    container.update(restart_policy="always")
+                except (APIError, PodmanError):
+                    logger.debug("Podman kept the restart policy of %s", spec.container_name, exc_info=True)
+            if container.status != "running":
                 container.start()
-            except Exception:
-                self._remove_quietly(client, spec)
-                raise
             return container.id
 
-    def replace(self, spec: AgentSpec, env: dict[str, str]) -> str:
-        """Swap the agent's container for one created with ``env``; the data volume is kept.
+    def _prepare_data_dir(self, client: PodmanClient, spec: ContainerSpec) -> None:
+        root = data_root_of(spec)
+        self._ensure_local_root(spec.host, root)
+        manifest = json.dumps({"user_id": spec.owner_id, "container_id": spec.container_id, "host": spec.host,
+                               "container": spec.container_name, "hermes_home": spec.data_dir,
+                               "mounted_at": AGENT_DATA_DIR,
+                               "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                              ensure_ascii=False)
+        env = {"CONTAINER_REL": container_relative_dir(spec.owner_id, spec.container_id), "OWNER_ID": spec.owner_id,
+               "CONTAINER_MANIFEST": manifest}
+        if self._settings.hermes_install is None:
+            # Image mode: Hermes runs as the image's hermes user; host-install mode runs as the service user.
+            env["HOME_UID"] = str(IMAGE_HERMES_UID)
+        self._run_helper(client, spec.image, root, PREPARE_SCRIPT, env)
 
-        The new container is created before the old one is touched, so a failed create leaves the
-        agent as it was. Returns the new container id.
-        """
-        staging = f"{spec.container_name}-next"
+    def _create(self, client: PodmanClient, spec: ContainerSpec):
+        s = self._settings
+        env: dict[str, str] = {}
+        options: dict = {"mounts": []}
+        script = BOOT_SCRIPT
+        if s.hermes_install is not None:
+            env = s.hermes_install.container_env()
+            script = host_install.PRELUDE + BOOT_SCRIPT
+            options = {"mounts": s.hermes_install.mounts(), "userns_mode": "keep-id", "init": True,
+                       "cap_drop": ["ALL"], "working_dir": AGENT_DATA_DIR}
+        options["mounts"] = [*options["mounts"], {"type": "bind", "source": spec.data_dir,
+                                                   "target": AGENT_DATA_DIR, "read_only": False}]
+        return client.containers.create(
+            spec.image,
+            command=["sh", "-c", script],
+            name=spec.container_name,
+            hostname="hermes-agent",
+            labels=_labels(spec),
+            # Platform variables last: AGENT_ENV_FILE may not move the install.
+            environment={**s.agent_env, **env},
+            restart_policy={"Name": "always"},
+            mem_limit=s.agent_memory_limit,
+            nano_cpus=int(s.agent_cpus * 1_000_000_000),
+            pids_limit=s.agent_pids_limit,
+            security_opt=["no-new-privileges"],
+            **options,
+        )
+
+    def remove_container(self, spec: ContainerSpec) -> None:
+        """Delete the user's container and its whole data directory (every profile in it). Idempotent."""
         with self._client(spec.host) as client:
-            old = client.containers.get(spec.container_name)
             try:
-                client.containers.get(staging).remove(force=True)  # left over from an interrupted swap
+                client.containers.get(spec.container_name).remove(force=True)
             except NotFound:
                 pass
-            new = self._create(client, spec, env, staging)
-            try:
-                old.stop(timeout=STOP_TIMEOUT_SECONDS, ignore=True)
-                old.remove(force=True)
-            except Exception:
-                new.remove(force=True)
-                raise
-            new.rename(spec.container_name)
-            new.start()
-            return new.id
+            root = data_root_of(spec)
+            config = next(h for h in self._settings.hosts() if h.name == spec.host)
+            if urlsplit(config.podman_url).scheme == "unix" and not Path(root).is_dir():
+                return  # nothing was ever written here
+            client.images.pull(spec.image, policy="missing")
+            self._run_helper(client, spec.image, root, REMOVE_SCRIPT,
+                             {"CONTAINER_REL": container_relative_dir(spec.owner_id, spec.container_id),
+                              "OWNER_ID": spec.owner_id})
+
+    def _profile_env(self, profile: str, env: dict[str, str]) -> dict[str, str]:
+        values = {"MUM_PROFILE": profile, **env}
+        if self._settings.agent_env:
+            # A secondary profile never sees the container's environment (the gateway scopes secrets per
+            # profile), so platform-wide variables (AGENT_ENV_FILE) go into each profile's own .env.
+            values["MUM_PROFILE_ENV"] = "\n".join(f"{k}={v}" for k, v in self._settings.agent_env.items())
+        return values
+
+    def configure_profile(self, host: str, container_name: str, profile: str, env: dict[str, str]) -> None:
+        """Create the agent's profile in the running container if missing and apply ``env`` (model_env and
+        agent_settings.settings_env) to it. Raises ProfileError naming what failed."""
+        code, output = self._exec_script(host, container_name, PROFILE_SCRIPT, self._profile_env(profile, env))
+        if code:
+            raise ProfileError(output[-500:] or f"exit code {code}", created=code == 2)
+
+    def delete_profile(self, host: str, container_name: str, profile: str) -> None:
+        code, output = self._exec_script(host, container_name, DELETE_PROFILE_SCRIPT, {"MUM_PROFILE": profile})
+        if code:
+            raise ProfileError(output[-500:] or f"exit code {code}", created=True)
+
+    def park_profile(self, host: str, container_name: str, profile: str) -> None:
+        """Stop serving a paused agent's profile (configure_profile serves it again)."""
+        code, output = self._exec_script(host, container_name, PARK_SCRIPT, {"MUM_PROFILE": profile})
+        if code:
+            raise ProfileError(output[-500:] or f"exit code {code}", created=True)
+
+    def _exec_script(self, host: str, container_name: str, script: str, env: dict[str, str]) -> tuple[int, str]:
+        """``sh -c script`` in the container with ``env`` added; returns (exit code, combined output)."""
+        output: list[str] = []
+        code: int | None = None
+        for event in self._exec(host, container_name, ["sh", "-c", script], env, PROFILE_SCRIPT_TIMEOUT_SECONDS):
+            if isinstance(event, ExecOutput):
+                output.append(event.text)
+            else:
+                code = event.exit_code
+        return (code if code is not None else -1), "".join(output).strip()
 
     def _ensure_local_root(self, host: str, root: str) -> None:
         """A unix:// host is this machine: create the data root here. A remote host must already have it."""
@@ -474,89 +641,6 @@ class PodmanRuntime:
                 helper.remove(force=True)
             except (PodmanError, requests.RequestException):
                 logger.debug("removing the data helper container failed", exc_info=True)
-
-    def _prepare_data_dir(self, client: PodmanClient, spec: AgentSpec) -> None:
-        root = data_root_of(spec)
-        self._ensure_local_root(spec.host, root)
-        manifest = json.dumps({"user_id": spec.owner_id, "agent_id": spec.agent_id, "agent_name": spec.name,
-                               "host": spec.host, "container": spec.container_name,
-                               "hermes_home": spec.data_dir, "mounted_at": AGENT_DATA_DIR,
-                               "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
-                              ensure_ascii=False)
-        env = {"AGENT_REL": agent_relative_dir(spec.owner_id, spec.agent_id), "OWNER_ID": spec.owner_id,
-               "AGENT_MANIFEST": manifest}
-        if self._settings.hermes_install is None:
-            # Image mode: Hermes runs as the image's hermes user; host-install mode runs as the service user.
-            env["HOME_UID"] = str(IMAGE_HERMES_UID)
-        self._run_helper(client, spec.image, root, PREPARE_SCRIPT, env)
-
-    def _create(self, client: PodmanClient, spec: AgentSpec, env: dict[str, str], name: str):
-        s = self._settings
-        options: dict = {"mounts": []}
-        script = BOOT_SCRIPT
-        if s.hermes_install is not None:
-            # Platform variables last: neither AGENT_ENV_FILE nor a model config may move the install.
-            env = {**env, **s.hermes_install.container_env()}
-            script = host_install.PRELUDE + BOOT_SCRIPT
-            options = {"mounts": s.hermes_install.mounts(), "userns_mode": "keep-id", "init": True,
-                       "cap_drop": ["ALL"], "working_dir": AGENT_DATA_DIR}
-        if spec.data_dir:
-            options["mounts"] = [*options["mounts"], {"type": "bind", "source": spec.data_dir,
-                                                       "target": AGENT_DATA_DIR, "read_only": False}]
-        else:
-            options["volumes"] = {spec.volume_name: {"bind": AGENT_DATA_DIR, "mode": "rw"}}
-        if not options["mounts"]:
-            del options["mounts"]
-        return client.containers.create(
-            spec.image,
-            command=["sh", "-c", script],
-            name=name,
-            hostname="hermes-agent",
-            labels=_labels(spec),
-            environment={**s.agent_env, **env},
-            restart_policy={"Name": "always"},
-            mem_limit=s.agent_memory_limit,
-            nano_cpus=int(s.agent_cpus * 1_000_000_000),
-            pids_limit=s.agent_pids_limit,
-            security_opt=["no-new-privileges"],
-            **options,
-        )
-
-    def _remove_quietly(self, client: PodmanClient, spec: AgentSpec) -> None:
-        """Best-effort cleanup after a failed create, so a retry does not hit name conflicts. A data
-        directory is kept: deleting the agent removes it."""
-        removals = [lambda: client.containers.get(spec.container_name).remove(force=True)]
-        if spec.volume_name:
-            removals.append(lambda: client.volumes.get(spec.volume_name).remove(force=True))
-        for remove in removals:
-            try:
-                remove()
-            except (PodmanError, requests.RequestException):
-                logger.debug("cleanup after failed provisioning of %s", spec.container_name, exc_info=True)
-
-    def remove(self, spec: AgentSpec) -> None:
-        """Delete the agent for good: its container (and an interrupted swap's), its volume or data directory.
-        Idempotent: parts already gone are skipped."""
-        with self._client(spec.host) as client:
-            for name in (spec.container_name, f"{spec.container_name}-next"):
-                try:
-                    client.containers.get(name).remove(force=True)
-                except NotFound:
-                    pass
-            if spec.volume_name:
-                try:
-                    client.volumes.get(spec.volume_name).remove(force=True)
-                except NotFound:
-                    pass
-            if spec.data_dir:
-                root = data_root_of(spec)
-                config = next(h for h in self._settings.hosts() if h.name == spec.host)
-                if urlsplit(config.podman_url).scheme == "unix" and not Path(root).is_dir():
-                    return  # nothing was ever written here
-                client.images.pull(spec.image, policy="missing")
-                self._run_helper(client, spec.image, root, REMOVE_SCRIPT,
-                                 {"AGENT_REL": agent_relative_dir(spec.owner_id, spec.agent_id),
-                                  "OWNER_ID": spec.owner_id})
 
     def list_containers(self, host: str, owner_id: str) -> list[ContainerInfo]:
         return self._list(host, [f"{LABEL_MANAGED}=true", f"{LABEL_OWNER}={owner_id}"])
@@ -619,7 +703,7 @@ class PodmanRuntime:
     def _list(self, host: str, labels: list[str]) -> list[ContainerInfo]:
         with self._client(host) as client:
             containers = client.containers.list(all=True, filters={"label": labels})
-            return [ContainerInfo(id=c.id, name=c.name, state=c.status, agent_id=c.labels.get(LABEL_AGENT))
+            return [ContainerInfo(id=c.id, name=c.name, state=c.status, owner_id=c.labels.get(LABEL_OWNER))
                     for c in containers]
 
     def ensure_running(self, host: str, container_name: str) -> None:
@@ -634,7 +718,8 @@ class PodmanRuntime:
             client.containers.get(container_name).restart(timeout=STOP_TIMEOUT_SECONDS)
 
     def pause(self, host: str, container_name: str) -> None:
-        """Stop the container, keeping it and the agent's data. Idempotent.
+        """Stop the user's container (when all of the user's agents are paused), keeping it and its data.
+        Idempotent.
 
         The restart policy is dropped first so ``podman-restart.service`` does not revive it at boot.
         Podman 4.x (Ubuntu 24.04) cannot change it on an existing container; there the server's
@@ -662,7 +747,7 @@ class PodmanRuntime:
 
     def _container_argv(self, argv: list[str]) -> list[str]:
         if self._settings.hermes_install is not None and argv[:1] == ["hermes"]:
-            # Not the launcher file in the agent's volume: the user can change that one.
+            # Not the launcher file in the user's volume: the user can change that one.
             return ["sh", "-c", host_install.LAUNCHER, "hermes", *argv[1:]]
         return argv
 
@@ -710,13 +795,18 @@ class PodmanRuntime:
 
     def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]:
         """Run ``argv`` in the container, yielding output as it arrives, then one ``ExecExit``."""
-        timeout = self._settings.agent_exec_timeout_seconds
+        return self._exec(host, container_name, self._container_argv(argv), {},
+                          self._settings.agent_exec_timeout_seconds)
+
+    def _exec(self, host: str, container_name: str, argv: list[str], env: dict[str, str],
+              timeout: int) -> Iterator[ExecEvent]:
         deadline = time.monotonic() + timeout
-        argv = self._container_argv(argv)
         with self._client(host) as client:
             api = client.api
-            created = api.post(f"/containers/{container_name}/exec", data=json.dumps(
-                {"AttachStdout": True, "AttachStderr": True, "AttachStdin": False, "Tty": False, "Cmd": argv}))
+            body = {"AttachStdout": True, "AttachStderr": True, "AttachStdin": False, "Tty": False, "Cmd": argv}
+            if env:
+                body["Env"] = [f"{key}={value}" for key, value in env.items()]
+            created = api.post(f"/containers/{container_name}/exec", data=json.dumps(body))
             created.raise_for_status()
             exec_id = created.json()["Id"]
             # Read timeout bounds silence between frames; the deadline bounds the whole run.

@@ -39,7 +39,7 @@ export async function openModelConfigDialog(agent) {
   const form = h('form', { class: 'model-form' },
     h('h2', { id: 'model-dialog-title' }, `模型配置 · ${agent.name}`),
     h('p', { class: 'dialog-note' },
-      '保存后，这个智能体的容器会用新配置重新启动。数据卷、记忆和对话记录都会保留；正在执行的命令需要先完成。'),
+      '保存后，新配置直接写入这个智能体，不重启容器，你的其他智能体不受影响。记忆和对话记录都会保留；交互窗口从新的会话开始使用新模型。'),
     fields.element, status,
     h('div', { class: 'dialog-actions' }, clear, close, save));
   const dialog = h('dialog', { class: 'confirm-dialog model-dialog', 'aria-labelledby': 'model-dialog-title' }, form);

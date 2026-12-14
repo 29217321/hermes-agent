@@ -669,7 +669,7 @@ step_data_root() {
   if [ -d "$DATA_ROOT" ]; then
     if [ "$(stat -c %a "$DATA_ROOT")" = 700 ]; then ok "only $ME can open it (700)"; else
       fix "chmod 700 $DATA_ROOT" chmod 700 "$DATA_ROOT" && ok "permissions set to 700" || true; fi
-    info "Layout: $DATA_ROOT/users/<user id>/agents/<agent id>/{agent.json, hermes-home/}"
+    info "Layout: $DATA_ROOT/users/<user id>/containers/<container id>/{container.json, hermes-home/profiles/agent-*}"
     info "        hermes-home is the agent's HERMES_HOME (mounted at /opt/data in its container)."
   fi
 }
@@ -1284,15 +1284,40 @@ SQL
   fi
 
   if db_works "$DB_URL"; then
-    apply_schema() { for f in "$SERVER_DIR"/sql/0[1-9]_*.sql; do psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f" >/dev/null 2>&1 || { info "failed: $(basename "$f")"; return 1; }; done; }
+    apply_schema() { psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$SERVER_DIR/sql/01_schema.sql" >/dev/null 2>&1 || { info "failed: sql/01_schema.sql"; return 1; }; }
     schema_current() {
       [ "$(psql "$DB_URL" -qtAc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND
-            ((table_name = 'agents' AND column_name IN ('host', 'data_dir', 'paused_at', 'console_session', 'acp_session_id'))
+            ((table_name = 'agents' AND column_name IN ('profile', 'paused_at', 'console_session', 'acp_session_id'))
+             OR (table_name = 'user_containers' AND column_name IN ('host', 'container_name', 'data_dir'))
              OR (table_name = 'agent_settings' AND column_name = 'soul')
-             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 7 ]
+             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 9 ]
     }
-    if schema_current; then ok "schema up to date"
-    elif fix "create / upgrade the tables (sql/01..08, each safe to re-run)" apply_schema; then ok "schema applied"
+    # Before one container per user, every agent had its own container (agents.container_name). Those
+    # agents cannot be carried over: their tables are dropped (users, accounts and balances stay).
+    legacy_agents() {
+      [ "$(psql "$DB_URL" -qtAc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public'
+            AND table_name = 'agents' AND column_name = 'container_name'")" = 1 ]
+    }
+    drop_legacy_agents() {
+      psql "$DB_URL" -v ON_ERROR_STOP=1 -q -c "BEGIN; DROP TABLE IF EXISTS agent_messages, agent_settings,
+            agent_model_configs, billing_records, agents, user_containers CASCADE; COMMIT;" >/dev/null || return 1
+      if command -v podman >/dev/null; then
+        mapfile -t old < <(podman ps -aq --filter label=io.hermes.multiusermgmt.managed=true 2>/dev/null)
+        if [ "${#old[@]}" -gt 0 ]; then podman rm -f -t 5 "${old[@]}" >/dev/null && info "removed ${#old[@]} old agent container(s) on this host"; fi
+      fi
+      info "old agent data under \$AGENT_DATA_ROOT/users/*/agents/ is no longer used; remove it with: podman unshare rm -rf <AGENT_DATA_ROOT>/users/*/agents"
+      apply_schema
+    }
+    if legacy_agents; then
+      warn "this database has agents from the old one-container-per-agent layout; they cannot be carried over"
+      if [ "$CHECK_ONLY" = 1 ]; then DB_PENDING=1; pending "drop the old agent tables and containers (agents, their messages, settings and billing records)"
+      elif [[ "$(ask "Delete all old agents, their containers, messages and billing records? Users and balances are kept (y/n)" n)" =~ ^[Yy] ]]; then
+        if fix "drop the old agent tables and containers, recreate them (sql/01_schema.sql)" drop_legacy_agents; then ok "old agents removed; schema applied"; fi
+      else
+        bad "old agent tables kept: the service cannot run on them"; todo "run $SETUP_CMD again and answer y, or drop the database"
+      fi
+    elif schema_current; then ok "schema up to date"
+    elif fix "create the tables (sql/01_schema.sql, safe to re-run)" apply_schema; then ok "schema applied"
     elif [ "$CHECK_ONLY" = 1 ]; then DB_PENDING=1; fi
     if [ "$DB_PENDING" = 0 ]; then
       present="$(psql "$DB_URL" -qtAc "SELECT string_agg(table_name, ' ') FROM information_schema.tables WHERE table_schema = 'public'")"

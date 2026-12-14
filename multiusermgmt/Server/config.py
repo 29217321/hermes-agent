@@ -105,7 +105,7 @@ class Settings:
     qq_app_id: str = ""
     qq_app_key: str = ""
     podman_url: str = field(default_factory=_default_podman_url)
-    # Agent data on each host: <root>/users/<user id>/agents/<agent id>/hermes-home (see agent_runtime).
+    # User container data on each host: <root>/users/<user id>/containers/<container id>/hermes-home (see agent_runtime).
     agent_data_root: str = str(Path.home() / "multiusermgmt_data")
     # From AGENT_HOSTS_FILE; empty means one unlimited host "local" at podman_url (see hosts()).
     agent_hosts: tuple[HostConfig, ...] = ()

@@ -17,11 +17,11 @@ from fastapi.testclient import TestClient
 SERVER_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVER_DIR))
 
-from agent_runtime import ContainerInfo, ContainerMissing, ExecExit, ExecOutput, RuntimeUnavailable
+from agent_runtime import ContainerInfo, ContainerMissing, ExecExit, ExecOutput, ProfileError, RuntimeUnavailable
 from config import Settings
 from server import create_app
 
-TABLES = ("agent_messages", "billing_records", "agents", "accounts", "auth_sessions", "oauth_states",
+TABLES = ("agent_messages", "billing_records", "agents", "user_containers", "accounts", "auth_sessions", "oauth_states",
           "user_identities", "email_verifications", "users")
 
 
@@ -84,49 +84,74 @@ class FakeAcpAgent(threading.Thread):
 
 
 class FakeRuntime:
+    """Podman stand-in: one container per user (by name), the agents' profiles in it."""
+
     def __init__(self) -> None:
-        self.hosts: dict[str, str] = {}  # container name -> host it was provisioned on
+        self.hosts: dict[str, str] = {}  # container name -> host it was created on
         self.down: set[str] = set()      # hosts whose Podman is unreachable
-        self.owners: dict[str, str] = {}
         self.containers: dict[str, ContainerInfo] = {}
+        self.specs: dict[str, object] = {}  # container name -> ContainerSpec it was created with
+        self.profiles: dict[str, dict[str, dict[str, str]]] = {}  # container -> profile -> last applied env
+        self.ensured: list[str] = []     # ensure_container calls
         self.commands: list[tuple[str, list[str]]] = []
         self.paused: list[str] = []
-        self.resumed: list[str] = []
-        self.removed: list = []          # AgentSpecs passed to remove()
-        self.specs: dict[str, object] = {}  # container name -> AgentSpec it was provisioned with
-        self.envs: dict[str, dict[str, str]] = {}  # container name -> environment it was (re)created with
-        self.replaced: list[str] = []
+        self.removed: list = []          # ContainerSpecs passed to remove_container()
+        self.deleted_profiles: list[tuple[str, str]] = []
+        self.parked: set[tuple[str, str]] = set()  # (container, profile) not served by its gateway
         self.fail_provision = False
         self.unavailable = False
+        self.profile_error: str | None = None  # configure_profile raises ProfileError(created=True)
         self.consoles: list[FakeAcpAgent] = []
         self.console_argv: list[list[str]] = []
 
     def _reach(self, host):
         if host in self.down:
             raise RuntimeUnavailable(f"host {host} unreachable")
+        if self.unavailable:
+            raise RuntimeUnavailable("podman socket unreachable")
 
-    def provision(self, spec, env):
+    def ensure_container(self, spec):
         if self.fail_provision:
             raise RuntimeError("image pull failed")
         self._reach(spec.host)
-        self.specs[spec.container_name] = spec
-        self.hosts[spec.container_name] = spec.host
-        self.envs[spec.container_name] = env
+        self.ensured.append(spec.container_name)
+        if spec.container_name not in self.containers:
+            self.specs[spec.container_name] = spec
+            self.hosts[spec.container_name] = spec.host
+            self.profiles[spec.container_name] = {}
         self.containers[spec.container_name] = ContainerInfo(
-            id=f"cid-{spec.agent_id}", name=spec.container_name, state="running", agent_id=spec.agent_id)
-        self.owners[spec.container_name] = spec.owner_id
-        return f"cid-{spec.agent_id}"
+            id=f"cid-{spec.container_id}", name=spec.container_name, state="running", owner_id=spec.owner_id)
+        return f"cid-{spec.container_id}"
 
-    def replace(self, spec, env):
-        if self.unavailable:
-            raise RuntimeUnavailable("podman socket unreachable")
-        self.envs[spec.container_name] = env
-        self.replaced.append(spec.container_name)
-        return f"cid-{spec.agent_id}-{len(self.replaced)}"
+    def configure_profile(self, host, container_name, profile, env):
+        self._reach(host)
+        if container_name not in self.containers:
+            raise ContainerMissing(container_name)
+        self.profiles[container_name][profile] = env
+        self.parked.discard((container_name, profile))
+        if self.profile_error:
+            raise ProfileError(self.profile_error, created=True)
+
+    def delete_profile(self, host, container_name, profile):
+        self._reach(host)
+        self.profiles[container_name].pop(profile, None)
+        self.deleted_profiles.append((container_name, profile))
+
+    def park_profile(self, host, container_name, profile):
+        self._reach(host)
+        if container_name not in self.containers:
+            raise ContainerMissing(container_name)
+        self.parked.add((container_name, profile))
+
+    def remove_container(self, spec):
+        self._reach(spec.host)
+        self.removed.append(spec)
+        self.containers.pop(spec.container_name, None)
+        self.profiles.pop(spec.container_name, None)
 
     def list_containers(self, host, owner_id):
         self._reach(host)
-        return [c for name, c in self.containers.items() if self.owners[name] == owner_id and self.hosts[name] == host]
+        return [c for name, c in self.containers.items() if c.owner_id == owner_id and self.hosts[name] == host]
 
     def list_managed_containers(self, host):
         self._reach(host)
@@ -135,37 +160,23 @@ class FakeRuntime:
     def ensure_running(self, host, container_name):
         self._reach(host)
         assert self.hosts[container_name] == host
+        self._set_state(container_name, "running")
 
     def _set_state(self, container_name, state):
         old = self.containers[container_name]
         self.containers[container_name] = ContainerInfo(id=old.id, name=container_name, state=state,
-                                                        agent_id=old.agent_id)
+                                                        owner_id=old.owner_id)
 
     def pause(self, host, container_name):
-        if self.unavailable:
-            raise RuntimeUnavailable("podman socket unreachable")
+        self._reach(host)
+        if container_name not in self.containers:
+            raise ContainerMissing(container_name)
         assert self.hosts[container_name] == host
         self.paused.append(container_name)
         self._set_state(container_name, "exited")
 
-    def resume(self, host, container_name):
-        if self.unavailable:
-            raise RuntimeUnavailable("podman socket unreachable")
-        if container_name not in self.containers:
-            raise ContainerMissing(container_name)
-        self.resumed.append(container_name)
-        self._set_state(container_name, "running")
-
-    def remove(self, spec):
-        if self.unavailable:
-            raise RuntimeUnavailable("podman socket unreachable")
-        self.removed.append(spec)
-        self.containers.pop(spec.container_name, None)
-
     def open_console(self, host, container_name, argv):
         self._reach(host)
-        if self.unavailable:
-            raise RuntimeUnavailable("podman socket unreachable")
         self.console_argv.append(argv)
         ours, theirs = socket.socketpair()
         agent = FakeAcpAgent(theirs)
@@ -181,11 +192,11 @@ class FakeRuntime:
         yield ExecExit(0)
 
     def ping(self, host):
-        self._reach(host)
+        if host in self.down:
+            raise RuntimeUnavailable(f"host {host} unreachable")
 
     def close(self):
         pass
-
 
 def qq_provider(request: httpx.Request) -> httpx.Response:
     """QQ Connect's three endpoints, for app id 101 and one fixed user."""

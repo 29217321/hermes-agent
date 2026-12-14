@@ -188,7 +188,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     }
     if (!loaded) sessionId = (await call('session/new', {})).sessionId;
     if (!output.childElementCount) {
-      notice(`已连接到 ${agent.container_name} 中的智能体。输入问题或指令开始对话；关闭页面后，已提交的任务会继续在云端执行。`);
+      notice(`已连接到智能体「${agent.name}」（${agent.container_name} 中的 ${agent.profile}）。输入问题或指令开始对话；关闭页面后，已提交的任务会继续在云端执行。`);
     }
     block = null;
     retries = 0;
@@ -353,7 +353,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   const element = h('section', { class: 'terminal', 'aria-label': `${agent.name} 交互窗口` },
     h('div', { class: 'term-bar' },
       h('span', { class: 'term-dots', 'aria-hidden': 'true' }, h('i', {}), h('i', {}), h('i', {})),
-      h('span', { class: 'term-title' }, `hermes@${agent.container_name}`), usage, newChat, state),
+      h('span', { class: 'term-title' }, `${agent.profile}@${agent.container_name}`), usage, newChat, state),
     output, form);
 
   if (readOnly) lock('智能体已暂停，恢复后可以继续对话并查看之前的记录。');

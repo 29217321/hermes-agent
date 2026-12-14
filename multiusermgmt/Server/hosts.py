@@ -1,13 +1,15 @@
 """Agent host status for operators: ``python hosts.py`` (reads Server/.env like the server).
 
-Shows every host from AGENT_HOSTS_FILE (or the single default host) with its active agents, its
-limit, whether it is draining and whether its Podman answers.
+Shows every host from AGENT_HOSTS_FILE (or the single default host) with its active user containers (one
+per web user; all of a user's agents are Hermes profiles in it), its limit (``max_agents``, counted in
+containers), whether it is draining and whether its Podman answers.
 
-``python hosts.py --list-agents [--user EMAIL]`` shows, for every web user's agent, its container, host and
-the host directory that holds its Hermes data (HERMES_HOME).
+``python hosts.py --list-agents [--user EMAIL]`` shows, for every web user's agent, its profile, container,
+host and the host directory that holds the profile.
 
-``python hosts.py --restart-agents`` restarts every running agent container, e.g. after ``hermes update``
-on the host when agents run the host's install (HERMES_INSTALL_DIR): each one then starts on the new code.
+``python hosts.py --restart-agents`` restarts every user container with a running agent, e.g. after
+``hermes update`` on the host when agents run the host's install (HERMES_INSTALL_DIR): each one then starts
+on the new code.
 
 ``python hosts.py --probe-hosts`` checks every host again the way ``--add-host`` did (``init.sh --check``
 runs it): rootless Podman, the agent image, the data root and the Hermes install, whose version on each
@@ -166,34 +168,37 @@ def probe_hosts(settings: Settings) -> int:
 
 
 def restart_agents(settings, runtime) -> int:
+    """Restarts every user container that has a running agent (all of a user's agents live in one)."""
     with psycopg.connect(settings.database_url, row_factory=dict_row) as conn:
-        agents = conn.execute("SELECT host, container_name FROM agents WHERE status = 'running' "
-                              "ORDER BY host, container_name").fetchall()
+        containers = conn.execute(
+            """SELECT c.host, c.container_name FROM user_containers c
+                WHERE EXISTS (SELECT 1 FROM agents a WHERE a.user_id = c.user_id AND a.status = 'running')
+                ORDER BY c.host, c.container_name""").fetchall()
     failed = 0
-    for agent in agents:
+    for container in containers:
         try:
-            runtime.restart(agent["host"], agent["container_name"])
-            print(f"restarted {agent['container_name']} on {agent['host']}")
+            runtime.restart(container["host"], container["container_name"])
+            print(f"restarted {container['container_name']} on {container['host']}")
         except RuntimeUnavailable as exc:
             failed += 1
-            print(f"FAILED   {agent['container_name']} on {agent['host']}: {exc}")
-    print(f"{len(agents) - failed} restarted, {failed} failed")
+            print(f"FAILED   {container['container_name']} on {container['host']}: {exc}")
+    print(f"{len(containers) - failed} restarted, {failed} failed")
     return 1 if failed else 0
 
 
 def list_agents(settings, email: str | None) -> int:
     with psycopg.connect(settings.database_url, row_factory=dict_row) as conn:
         rows = conn.execute(
-            """SELECT coalesce(u.email, u.display_name) AS owner, u.id AS user_id, a.id, a.name, a.status, a.host,
-                      a.container_name, a.data_dir, a.volume_name
-                 FROM agents a JOIN users u ON u.id = a.user_id
+            """SELECT coalesce(u.email, u.display_name) AS owner, u.id AS user_id, a.id, a.name, a.status,
+                      a.profile, c.host, c.container_name, c.data_dir
+                 FROM agents a JOIN users u ON u.id = a.user_id LEFT JOIN user_containers c ON c.user_id = a.user_id
                 WHERE %s::text IS NULL OR u.email = lower(%s::text)
                 ORDER BY owner, a.created_at""", (email, email)).fetchall()
     for row in rows:
-        data = row["data_dir"] or f"podman volume {row['volume_name']} (podman volume inspect --format '{{{{.Mountpoint}}}}')"
+        data = f"{row['data_dir']}/profiles/{row['profile']}" if row["data_dir"] else "-"
         print(f"{row['owner']}  (user {row['user_id']})\n"
               f"  agent     {row['name']}  [{row['status']}]  {row['id']}\n"
-              f"  container {row['container_name']} on host {row['host']}\n"
+              f"  profile   {row['profile']} in container {row['container_name'] or '-'} on host {row['host'] or '-'}\n"
               f"  data      {data}\n")
     print(f"{len(rows)} agent(s)")
     return 0
@@ -235,11 +240,13 @@ def main() -> None:
         finally:
             runtime.close()
     with psycopg.connect(settings.database_url, row_factory=dict_row) as conn:
-        rows = conn.execute("SELECT host, count(*) AS n FROM agents WHERE status = ANY(%s) GROUP BY host",
-                            (list(ACTIVE_STATUSES),)).fetchall()
+        rows = conn.execute(
+            """SELECT c.host, count(*) AS n FROM user_containers c
+                WHERE EXISTS (SELECT 1 FROM agents a WHERE a.user_id = c.user_id AND a.status = ANY(%s))
+                GROUP BY c.host""", (list(ACTIVE_STATUSES),)).fetchall()
     active = {row["host"]: row["n"] for row in rows}
     runtime = PodmanRuntime(settings)
-    print(f"{'HOST':<16} {'AGENTS':>8} {'LIMIT':>6}  {'STATE':<9} PODMAN")
+    print(f"{'HOST':<16} {'USERS':>8} {'LIMIT':>6}  {'STATE':<9} PODMAN")
     try:
         for host in settings.hosts():
             try:

@@ -1,7 +1,7 @@
 {
   "name": "Tang Gou（唐狗）您的云端智能体",
   "short_name": "唐狗智能体",
-  "description": "创建并管理你自己的智能体，每个智能体运行在独立的容器中",
+  "description": "创建并管理你自己的智能体，你的智能体运行在你专属的独立容器中",
   "id": "./",
   "start_url": "./#/app/agents",
   "scope": "./",
