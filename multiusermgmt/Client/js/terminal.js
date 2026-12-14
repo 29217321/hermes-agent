@@ -1,28 +1,21 @@
 // Live console: the browser is an ACP (Agent Client Protocol) client of the agent's Hermes, through the
-// server's guard (Server/acp_console.py). The task the user submitted runs in the container's Hermes gateway,
+// server's guard (Server/acp_console.py), over plain HTTP: one streamed response brings the agent's messages
+// (Server/console_routes.py), every message of ours is a POST to that stream's channel. The task the user submitted runs in the container's Hermes gateway,
 // so it finishes even when this page is closed; reopening the page replays the conversation and follows
 // a task that is still running.
 
-import { api } from './api.js';
+import { api, streamGet } from './api.js';
 import { h, stripAnsi } from './dom.js';
 
 const RETRY_DELAYS = [1000, 2000, 5000, 10000, 20000];
-const CLOSE_REASONS = {
-  4401: '连接凭证已过期，正在重新连接…',
-  4403: '当前网址不被允许连接，请从平台首页进入。',
-  4409: '智能体未在运行。',
-  4429: '该智能体打开的窗口过多（刚断开的连接可能尚未释放），稍后自动重试…',
-  4503: '与智能体的连接中断，正在重新连接…',
-};
-// 4429 is retried: after a network drop the server counts the dead connection until its ping times out.
-const FINAL_CLOSE = new Set([4403, 4409]);
 const STOP_REASONS = {
   cancelled: '已停止', max_tokens: '已达到输出长度上限', max_turn_requests: '已达到单次任务轮数上限', refusal: '模型拒绝了此请求',
 };
 const TOOL_STATUS = { pending: '等待', in_progress: '执行中', completed: '完成', failed: '失败' };
 
 export function createTerminal(agent, { readOnly = false } = {}) {
-  let ws = null;
+  let link = null;  // the open stream: { channel, abort }
+  let sendChain = Promise.resolve();  // our messages reach the server in order
   let closed = false;
   let sessionId = null;
   let nextId = 1;
@@ -161,17 +154,27 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   }
 
   // ---------- protocol ----------
+  function post(message) {
+    const current = link;
+    if (!current?.channel) return Promise.reject(new Error('连接已断开'));
+    const sent = sendChain.then(() => api(`api/agents/${agent.id}/console/channels/${current.channel}`,
+      { method: 'POST', body: message }));
+    sendChain = sent.catch(() => {});
+    // The server no longer knows the channel: drop the stream, which reconnects.
+    sent.catch((error) => { if (error.status === 404 && link === current) current.abort.abort(); });
+    return sent;
+  }
   function call(method, params) {
     const id = nextId++;
     return new Promise((resolve, reject) => {
       calls.set(id, { resolve, reject });
-      ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      post({ jsonrpc: '2.0', id, method, params }).catch((error) => {
+        if (calls.delete(id)) reject(error);
+      });
     });
   }
-  const notify = (method, params) => ws?.readyState === WebSocket.OPEN
-    && ws.send(JSON.stringify({ jsonrpc: '2.0', method, params }));
-  const reply = (id, result) => ws?.readyState === WebSocket.OPEN
-    && ws.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  const notify = (method, params) => { post({ jsonrpc: '2.0', method, params }).catch(() => {}); };
+  const reply = (id, result) => { post({ jsonrpc: '2.0', id, result }).catch(() => {}); };
 
   async function onReady(remembered) {
     output.replaceChildren();
@@ -198,10 +201,9 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     if (!form.hidden) input.focus();
   }
 
-  function onMessage(event) {
-    let message;
-    try { message = JSON.parse(event.data); } catch { return; }
+  function onMessage(message) {
     if (message.method === '_mum/ready') {
+      if (link) link.channel = message.params?.channel ?? null;
       onReady(message.params?.sessionId ?? null).catch((error) => notice(`连接失败：${error.message}`, 'term-error'));
     } else if (message.method === 'session/update') {
       // A task of the previous session may still be streaming after "新建对话"; it is not this conversation.
@@ -217,19 +219,21 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     }
   }
 
-  function onClose(event) {
-    ws = null;
+  function onClosed(error) {
+    link = null;
     for (const { reject } of calls.values()) reject(new Error('连接已断开'));
     calls.clear();
     running = 0;
     setBusy(false);
     if (closed) return;
-    if (FINAL_CLOSE.has(event.code)) {
-      lock(CLOSE_REASONS[event.code], '已断开');
+    if ([401, 404, 409].includes(error?.status)) {
+      lock(error.message, '已断开');
       return;
     }
     state.textContent = '重新连接中…';
-    if (retries === 0) notice(CLOSE_REASONS[event.code] ?? '连接中断，正在重新连接…（已提交的任务仍在云端执行）');
+    if (retries === 0) {
+      notice(error?.status === 429 ? error.message : '连接中断，正在重新连接…（已提交的任务仍在云端执行）');
+    }
     scheduleConnect();
   }
 
@@ -242,27 +246,20 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   async function connect() {
     retryTimer = null;
     if (closed) return;
-    let ticket;
+    const current = { channel: null, abort: new AbortController() };
+    link = current;
+    let failure = null;
     try {
-      ticket = (await api(`api/agents/${agent.id}/console/ticket`, { method: 'POST' })).ticket;
+      await streamGet(`api/agents/${agent.id}/console/stream`, onMessage, current.abort.signal);
     } catch (error) {
-      if (closed) return;
-      if (error.status === 409 || error.status === 404) { lock(error.message, '已断开'); return; }
-      scheduleConnect();
-      return;
+      failure = error;
     }
-    if (closed) return;
-    const url = new URL(`api/agents/${agent.id}/console/live`, location.href);
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    url.searchParams.set('ticket', ticket);
-    ws = new WebSocket(url);
-    ws.addEventListener('message', onMessage);
-    ws.addEventListener('close', onClose);
+    if (link === current) onClosed(failure);
   }
 
   // ---------- input ----------
   function setBusy(busy) {
-    state.textContent = busy ? '执行中…' : (ws ? '就绪' : state.textContent);
+    state.textContent = busy ? '执行中…' : (link?.channel ? '就绪' : state.textContent);
     state.classList.toggle('busy', busy);
     stop.hidden = !busy;
     newChat.disabled = busy;
@@ -271,7 +268,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   async function submit() {
     const text = input.value;
     if (!text.trim()) return;
-    if (!ws || ws.readyState !== WebSocket.OPEN || !sessionId) {
+    if (!link?.channel || !sessionId) {
       notice('尚未连接到智能体，请稍候再发送。');
       return;
     }
@@ -310,7 +307,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   // A fresh Hermes session on the open connection (the server's guard lets session/new switch to it and
   // remembers it). Without a connection, the next one starts fresh: the server has forgotten the old one.
   async function startNewSession() {
-    if (!ws || ws.readyState !== WebSocket.OPEN || !sessionId) return;
+    if (!link?.channel || !sessionId) return;
     sessionId = (await call('session/new', {})).sessionId;
     output.replaceChildren();
     userPre = null;
@@ -354,7 +351,8 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   function lock(message, label = '已暂停') {
     closed = true;
     clearTimeout(retryTimer);
-    ws?.close(1000, 'locked');
+    link?.abort.abort();
+    link = null;
     form.hidden = true;
     newChat.hidden = true;
     state.textContent = label;
@@ -379,7 +377,8 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     dispose: () => {
       closed = true;
       clearTimeout(retryTimer);
-      ws?.close(1000, 'left');
+      link?.abort.abort();
+      link = null;
     },
   };
 }

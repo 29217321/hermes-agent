@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import io
 import json
@@ -641,53 +642,84 @@ def test_acp_guard_and_exec_stream_keep_the_browser_to_chat_methods():
     assert shown[-1] == {"jsonrpc": "2.0", "id": 5, "result": {"stopReason": "end_turn"}}
 
 
-def test_live_console_needs_a_fresh_ticket_and_continues_the_same_hermes_session(env):
-    from starlette.websockets import WebSocketDisconnect
+@contextlib.contextmanager
+def live_server(env):
+    """The app under a real uvicorn: TestClient cannot follow a response that streams until closed."""
+    import socket
+    import threading
 
+    import uvicorn
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    app = create_app(env.settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", loop="none"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    wait_until(lambda: server.started, timeout=20)
+    try:
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+    finally:
+        server.should_exit = True
+        thread.join(10)
+
+
+def test_live_console_streams_over_plain_http_and_continues_the_same_hermes_session(env, monkeypatch):
+    import httpx
+
+    import console_routes
+
+    monkeypatch.setattr(console_routes, "HEARTBEAT_SECONDS", 0.2)
     c, auth = env.client, register_and_verify(env)
+    mallory = register_and_verify(env, "mallory@example.com")
     agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
-    base = f"/api/agents/{agent['id']}/console"
-    ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
-    with c.websocket_connect(f"{base}/live?ticket={ticket}", headers={"origin": "http://testserver"}) as ws:
-        assert ws.receive_json() == {"jsonrpc": "2.0", "method": "_mum/ready", "params": {"sessionId": None}}
-        ws.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        assert ws.receive_json()["id"] == 1
-        ws.send_json({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
-        assert ws.receive_json()["result"] == {"sessionId": "S1"}
-        ws.send_json({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                      "params": {"sessionId": "S1", "prompt": [{"type": "text", "text": "你好"}]}})
-        question = ws.receive_json()
-        assert question["method"] == "session/request_permission"
-        ws.send_json({"jsonrpc": "2.0", "id": question["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}})
-        assert ws.receive_json()["params"]["update"]["content"]["text"] == "echo: 你好 (allow)"
-        assert ws.receive_json() == {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
-    assert env.runtime.console_argv == [["hermes", "-p", agent["profile"], "acp"]]
-    wait_until(lambda: any(m.get("id") == "fs-1" for m in env.runtime.consoles[-1].received))
+    url = f"/api/agents/{agent['id']}/console"
+    with live_server(env) as base, httpx.Client(base_url=base, headers=auth, timeout=10) as http:
+        with http.stream("GET", f"{url}/stream") as r:
+            assert r.status_code == 200 and r.headers["content-type"].startswith("application/x-ndjson")
+            lines = (json.loads(line) for line in r.iter_lines() if line)  # empty lines are keep-alives
+            ready = next(lines)
+            assert ready["method"] == "_mum/ready" and ready["params"]["sessionId"] is None
+            channel = f"{url}/channels/{ready['params']['channel']}"
 
-    # The next window continues the remembered session; Hermes replays it.
-    ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
-    with c.websocket_connect(f"{base}/live?ticket={ticket}") as ws:
-        assert ws.receive_json()["params"] == {"sessionId": "S1"}
-        ws.send_json({"jsonrpc": "2.0", "id": 1, "method": "session/load", "params": {"sessionId": "S1"}})
-        assert ws.receive_json()["params"]["update"]["sessionUpdate"] == "user_message_chunk"
-        assert ws.receive_json() == {"jsonrpc": "2.0", "id": 1, "result": {}}
-    # A ticket works once, only for its agent, only from this site.
-    def close_code(url, headers=None):
-        with c.websocket_connect(url, headers=headers or {}) as ws, pytest.raises(WebSocketDisconnect) as closed:
-            ws.receive_json()
-        return closed.value.code
+            def send(message):
+                assert http.post(channel, json=message).status_code == 204
 
-    assert close_code(f"{base}/live?ticket={ticket}") == 4401
-    assert close_code(f"{base}/live?ticket=nope") == 4401
-    ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
-    assert close_code(f"{base}/live?ticket={ticket}", {"origin": "https://evil.example"}) == 4403
-    assert c.post(f"{base}/ticket", headers=register_and_verify(env, "mallory@example.com")).status_code == 404
+            send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            assert next(lines)["id"] == 1
+            send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
+            assert next(lines)["result"] == {"sessionId": "S1"}
+            send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                  "params": {"sessionId": "S1", "prompt": [{"type": "text", "text": "你好"}]}})
+            question = next(lines)
+            assert question["method"] == "session/request_permission"
+            # The channel is only the stream owner's.
+            assert http.post(channel, json={"jsonrpc": "2.0", "method": "session/cancel"},
+                             headers=mallory).status_code == 404
+            send({"jsonrpc": "2.0", "id": question["id"],
+                  "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}})
+            assert next(lines)["params"]["update"]["content"]["text"] == "echo: 你好 (allow)"
+            assert next(lines) == {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
+        assert env.runtime.console_argv == [["hermes", "-p", agent["profile"], "acp"]]
+        wait_until(lambda: any(m.get("id") == "fs-1" for m in env.runtime.consoles[-1].received))
+        # A closed stream takes its channel with it.
+        wait_until(lambda: http.post(channel, json={"jsonrpc": "2.0", "method": "x"}).status_code == 404)
 
-    assert c.post(f"/api/agents/{agent['id']}/console/new-session", headers=auth).status_code == 200
-    ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
-    with c.websocket_connect(f"{base}/live?ticket={ticket}") as ws:
-        assert ws.receive_json()["params"] == {"sessionId": None}
+        # The next window continues the remembered session; Hermes replays it.
+        with http.stream("GET", f"{url}/stream") as r:
+            lines = (json.loads(line) for line in r.iter_lines() if line)
+            ready = next(lines)
+            assert ready["params"]["sessionId"] == "S1"
+            http.post(f"{url}/channels/{ready['params']['channel']}",
+                      json={"jsonrpc": "2.0", "id": 1, "method": "session/load", "params": {"sessionId": "S1"}})
+            assert next(lines)["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+            assert next(lines) == {"jsonrpc": "2.0", "id": 1, "result": {}}
 
+        assert http.get(f"{url}/stream", headers={"Authorization": ""}).status_code == 401
+        assert http.get(f"{url}/stream", headers=mallory).status_code == 404
+        assert c.post(f"{url}/new-session", headers=auth).status_code == 200
+        with http.stream("GET", f"{url}/stream") as r:
+            assert json.loads(next(line for line in r.iter_lines() if line))["params"]["sessionId"] is None
 
 def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_existing_one(tmp_path):
     calls = []

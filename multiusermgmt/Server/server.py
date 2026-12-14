@@ -17,7 +17,6 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
@@ -35,7 +34,6 @@ import console_routes
 import placement
 import sso
 import tls
-from acp_console import ConsoleTickets
 from agent_runtime import AgentRuntime, PodmanRuntime
 from config import Settings, load_settings
 from mailer import Mailer
@@ -83,11 +81,7 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
     app.state.mailer = mailer or Mailer(settings)
     app.state.secret_box = SecretBox(settings.model_config_key)
     app.state.host_health = placement.HostHealth()
-    app.state.console_tickets = ConsoleTickets()
-    app.state.console_viewers = {}
-    # The console WebSocket (older Safari does not count ws(s) of the own origin as 'self').
-    public = urlsplit(settings.public_base_url)
-    csp = _CSP.format(ws_origin=f"{'wss' if public.scheme == 'https' else 'ws'}://{public.netloc}")
+    app.state.console_channels = console_routes.ConsoleChannels()
 
     @app.exception_handler(RequestValidationError)
     async def _invalid_request(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -106,7 +100,7 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
             return response
-        response.headers.setdefault("Content-Security-Policy", csp)
+        response.headers.setdefault("Content-Security-Policy", _CSP)
         # Revalidated (ETag → 304) on every load, so a deploy never mixes old and new ES modules.
         response.headers["Cache-Control"] = "no-cache"
         return response

@@ -17,13 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
-import secrets
 import socket
-import time
-import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -36,8 +32,8 @@ ACP_PROTOCOL_VERSION = 1
 MAX_BROWSER_MESSAGE_BYTES = 64 * 1024
 MAX_PROMPT_CHARS = 16_000
 MAX_AGENT_LINE_BYTES = 16 * 1024 * 1024
-TICKET_TTL_SECONDS = 30
 READY_METHOD = "_mum/ready"  # this server's first message: which session the console continues
+CLOSED_METHOD = "_mum/closed"  # its last one, when the agent side ended
 
 _SAFE_CLIENT_CAPABILITIES = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
 _PERMISSION_METHOD = "session/request_permission"
@@ -221,27 +217,9 @@ class AcpGuard:
         return routed
 
 
-def ready_message(session_id: str | None) -> dict:
-    return {"jsonrpc": "2.0", "method": READY_METHOD, "params": {"sessionId": session_id}}
+def ready_message(session_id: str | None, channel: str) -> dict:
+    return {"jsonrpc": "2.0", "method": READY_METHOD, "params": {"sessionId": session_id, "channel": channel}}
 
 
-class ConsoleTickets:
-    """Single-use tickets that let a browser open the console WebSocket (it cannot send an Authorization
-    header there). Kept in memory: the service runs one process."""
-
-    def __init__(self) -> None:
-        self._tickets: dict[str, tuple[uuid.UUID, uuid.UUID, float]] = {}
-
-    def issue(self, user_id: uuid.UUID, agent_id: uuid.UUID) -> str:
-        now = time.monotonic()
-        self._tickets = {k: v for k, v in self._tickets.items() if v[2] > now}
-        ticket = secrets.token_urlsafe(32)
-        self._tickets[hashlib.sha256(ticket.encode()).hexdigest()] = (user_id, agent_id, now + TICKET_TTL_SECONDS)
-        return ticket
-
-    def redeem(self, ticket: str, agent_id: uuid.UUID) -> uuid.UUID | None:
-        """The user the ticket was issued to, if it is fresh and for this agent; it cannot be used again."""
-        entry = self._tickets.pop(hashlib.sha256(ticket.encode()).hexdigest(), None)
-        if entry is None or entry[2] < time.monotonic() or entry[1] != agent_id:
-            return None
-        return entry[0]
+def closed_message(reason: str) -> dict:
+    return {"jsonrpc": "2.0", "method": CLOSED_METHOD, "params": {"reason": reason}}
