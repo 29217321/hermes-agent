@@ -384,6 +384,75 @@ def test_boot_script_writes_the_model_into_hermes_config_and_reverts_it(tmp_path
     assert _run_boot_script(tmp_path) == ["gateway run"]  # a configuration the user wrote by hand is left alone
 
 
+def test_boot_script_applies_managed_settings_and_soul_and_unsets_them_when_dropped(tmp_path):
+    soul = tmp_path / "SOUL.md"
+    tricky = "x $(touch pwned) `touch pwned`"
+    assert _run_boot_script(tmp_path, MUM_CONFIG_SET="agent.max_turns=40\ndisplay.personality=concise",
+                            MUM_SOUL=f"你是小唐。\n{tricky}") == [
+        "config set agent.max_turns 40", "config set display.personality concise", "gateway run"]
+    assert soul.read_text() == f"你是小唐。\n{tricky}\n" and not (tmp_path / "pwned").exists()
+
+    # personality dropped: unset; max_turns kept; the managed SOUL.md goes back to Hermes' default.
+    assert _run_boot_script(tmp_path, MUM_CONFIG_SET="agent.max_turns=40") == [
+        "config unset display.personality", "config set agent.max_turns 40", "gateway run"]
+    assert not soul.exists()
+    assert _run_boot_script(tmp_path) == ["config unset agent.max_turns", "gateway run"]
+    assert _run_boot_script(tmp_path) == ["gateway run"]
+
+
+def test_agent_settings_are_whitelisted_typed_and_reach_hermes_config_set_verbatim():
+    from agent_settings import SettingsError, settings_env, validate
+
+    values, soul = validate({"agent.disabled_toolsets": ["browser", "web", "browser"], "compression.threshold": 0.6,
+                             "memory.memory_enabled": False, "agent.max_turns": 30.0, "display.personality": None},
+                            "  你是小唐  \r\n")
+    assert values == {"agent.disabled_toolsets": ["web", "browser"], "compression.threshold": 0.6,
+                      "memory.memory_enabled": False, "agent.max_turns": 30}
+    assert settings_env(values, soul) == {
+        "MUM_CONFIG_SET": 'agent.max_turns=30\nagent.disabled_toolsets=["web", "browser"]\n'
+                          "memory.memory_enabled=false\ncompression.threshold=0.6",
+        "MUM_SOUL": "你是小唐"}
+    assert settings_env({}, None) == {}
+    for bad in ({"terminal.backend": "docker"}, {"agent.max_turns": 0}, {"agent.max_turns": True},
+                {"agent.max_turns": 10**400}, {"compression.threshold": float("nan")}, {"agent.max_turns": 2.5},
+                {"approvals.mode": "yolo"}, {"agent.disabled_toolsets": ["mcp"]}, {"timezone": "Mars/Base"},
+                {"timezone": "Asia/Shanghai\n"}, {"display.personality": "concise\n"},
+                {"display.personality": "a=b\nterminal.backend=local"}):
+        with pytest.raises(SettingsError):
+            validate(bad, None)
+    with pytest.raises(SettingsError):
+        validate({}, "bad \x1b[31m")
+
+
+def test_agent_settings_api_restarts_the_container_and_new_sessions_reach_the_console(env):
+    c, auth = env.client, register_and_verify(env)
+    fields = c.get("/api/agents/settings-schema", headers=auth).json()["fields"]
+    assert "agent.max_turns" in [f["key"] for f in fields]
+    agent = c.post("/api/agents", json={"name": "a", "settings": {"agent.max_turns": 50}, "soul": "你是小唐"},
+                   headers=auth).json()
+    url, name = f"/api/agents/{agent['id']}/settings", agent["container_name"]
+    assert env.runtime.envs[name] == {"MUM_CONFIG_SET": "agent.max_turns=50", "MUM_SOUL": "你是小唐"}
+
+    saved = c.put(url, json={"settings": {"approvals.single_query_mode": "approve"}, "new_session": True},
+                  headers=auth).json()
+    assert (saved["settings"], saved["soul"], saved["applied"], saved["console_session"]) == (
+        {"approvals.single_query_mode": "approve"}, None, True, 1)
+    assert env.runtime.envs[name] == {"MUM_CONFIG_SET": "approvals.single_query_mode=approve"}
+    c.post(f"/api/agents/{agent['id']}/messages", json={"text": "hi"}, headers=auth)
+    assert env.runtime.commands[-1][1] == hermes_console_command("hi", 1)
+    assert "--continue=web-console-1" in env.runtime.commands[-1][1]
+    assert c.post(f"/api/agents/{agent['id']}/console/new-session", headers=auth).json()["console_session"] == 2
+
+    rejected = c.put(url, json={"settings": {"terminal.backend": "local"}}, headers=auth)
+    assert rejected.status_code == 422 and rejected.json()["detail"]["fields"] == ["terminal.backend"]
+    other = register_and_verify(env, "mallory@example.com")
+    assert c.get(url, headers=other).status_code == 404 and c.put(url, json={}, headers=other).status_code == 404
+
+    cleared = c.delete(url, headers=auth).json()
+    assert cleared["settings"] == {} and env.runtime.envs[name] == {}
+    assert c.get(url, headers=auth).json()["updated_at"] is None
+
+
 def test_podman_replace_creates_the_new_container_before_touching_the_old_one():
     calls = []
     spec = AgentSpec("agent-1", "owner-1", "hermes-x", "hermes-x-data", "docker.io/nousresearch/hermes-agent:latest")

@@ -31,7 +31,8 @@ function field(label, input, hint) {
 function brand() {
   return h('header', { class: 'auth-brand' },
     h('img', { class: 'auth-logo', src: 'icons/icon_full.png', alt: '唐狗 Tang Gou', width: 960, height: 451 }),
-    h('div', {}, h('h1', {}, '智能体平台'), h('p', {}, '每个账户拥有独立、常驻的智能体')));
+    h('div', {}, h('h1', {}, '您的云端智能体服务平台'),
+      h('p', {}, '您的专属 AI 助理常驻云端、全天在线、安全隔离。随时随地用手机或任意设备交代一句，它就开始工作——睡前布置，醒来查收结果。')));
 }
 
 function tabs(active) {

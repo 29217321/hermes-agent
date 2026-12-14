@@ -1,4 +1,4 @@
-// "我的 Agent 列表" and the per-agent console page.
+// "我的智能体列表" and the per-agent console page.
 
 import { api } from '../api.js';
 import {
@@ -34,8 +34,8 @@ export function renderAgentList(pane) {
         result.runtime_available ? 'info' : 'warning');
       if (result.items.length === 0) {
         list.replaceChildren(h('li', { class: 'empty' },
-          h('p', {}, '你还没有创建 Agent。'),
-          h('a', { class: 'btn btn-primary', href: '#/app/new' }, '创建新 Agent')));
+          h('p', {}, '你还没有创建智能体。'),
+          h('a', { class: 'btn btn-primary', href: '#/app/new' }, '创建新智能体')));
       } else {
         list.replaceChildren(...result.items.map(agentCard));
       }
@@ -50,8 +50,8 @@ export function renderAgentList(pane) {
   refresh.addEventListener('click', load);
 
   pane.replaceChildren(h('section', { class: 'panel' },
-    h('header', { class: 'panel-head' }, h('h1', {}, '我的 Agent 列表'), refresh),
-    h('p', { class: 'lead' }, '点击任意 Agent，进入它的交互窗口。'),
+    h('header', { class: 'panel-head' }, h('h1', {}, '我的智能体列表'), refresh),
+    h('p', { class: 'lead' }, '点击任意智能体，进入它的交互窗口。'),
     status, list));
   load();
   return () => { disposed = true; };
@@ -61,7 +61,7 @@ export function renderAgentConsole(pane, agentId) {
   let disposed = false;
   let terminal = null;
   const status = statusLine();
-  const heading = h('h1', {}, 'Agent');
+  const heading = h('h1', {}, '智能体');
   const badgeSlot = h('span', {});
   const meta = h('code', { class: 'agent-container' });
   const body = h('div', { class: 'console-body' });
@@ -74,7 +74,7 @@ export function renderAgentConsole(pane, agentId) {
   let current = null;
 
   pane.replaceChildren(h('section', { class: 'panel panel-console' },
-    h('a', { class: 'back-link', href: '#/app/agents' }, '← 我的 Agent 列表'),
+    h('a', { class: 'back-link', href: '#/app/agents' }, '← 我的智能体列表'),
     h('header', { class: 'panel-head' },
       h('div', { class: 'console-heading' }, h('div', { class: 'console-title' }, heading, badgeSlot), meta, modelLine),
       h('div', { class: 'console-actions' }, modelButton, pauseButton, resumeButton, deleteButton)),
@@ -95,8 +95,8 @@ export function renderAgentConsole(pane, agentId) {
       if (!result || disposed) return;
       modelLine.textContent = modelSummaryText(result.config);
       if (result.applied) {
-        setStatus(status, result.configured ? '模型配置已保存，Agent 已用新配置重新启动。'
-          : '模型配置已清除，Agent 已恢复为镜像的默认配置并重新启动。', 'success');
+        setStatus(status, result.configured ? '模型配置已保存，智能体已用新配置重新启动。'
+          : '模型配置已清除，智能体已恢复为镜像的默认配置并重新启动。', 'success');
       } else {
         setStatus(status, result.apply_error, 'warning');
       }
@@ -107,16 +107,16 @@ export function renderAgentConsole(pane, agentId) {
 
   const showPaused = (agent) => {
     showActions(agent);
-    setStatus(status, `该 Agent 已于 ${formatTime(agent.paused_at)} 暂停：容器已停止，记忆、会话和配置都已保留。`
+    setStatus(status, `该智能体已于 ${formatTime(agent.paused_at)} 暂停：容器已停止，记忆、会话和配置都已保留。`
       + '点击“恢复”继续使用。', 'info');
   };
 
   pauseButton.addEventListener('click', async () => {
     const confirmed = await confirmDialog({
       title: `暂停「${current.name}」？`,
-      body: '将停止这个 Agent 的容器，正在执行的命令会被中断。容器和 Agent 的全部数据都会保留，之后可以随时恢复。'
-        + '暂停期间仍占用你的 Agent 数量名额。',
-      confirmLabel: '暂停 Agent',
+      body: '将停止这个智能体的容器，正在执行的命令会被中断。容器和智能体的全部数据都会保留，之后可以随时恢复。'
+        + '暂停期间仍占用你的智能体数量名额。',
+      confirmLabel: '暂停智能体',
     });
     if (!confirmed || disposed) return;
     await withBusy(pauseButton, '正在暂停…', async () => {
@@ -125,7 +125,7 @@ export function renderAgentConsole(pane, agentId) {
         if (disposed) return;
         current = agent;
         showPaused(agent);
-        terminal?.lock('该 Agent 已暂停。');
+        terminal?.lock('该智能体已暂停。');
       } catch (error) {
         if (!disposed) setStatus(status, error.message, 'error');
       }
@@ -140,7 +140,7 @@ export function renderAgentConsole(pane, agentId) {
         terminal?.dispose();
         terminal = null;
         await show();
-        if (!disposed) setStatus(status, 'Agent 已恢复运行，之前的记忆和会话都在。', 'success');
+        if (!disposed) setStatus(status, '智能体已恢复运行，之前的记忆和会话都在。', 'success');
       } catch (error) {
         if (!disposed) setStatus(status, error.message, 'error');
       }
@@ -152,7 +152,7 @@ export function renderAgentConsole(pane, agentId) {
     const name = current.name;
     const first = await confirmDialog({
       title: `删除「${name}」？`,
-      body: '将永久删除这个 Agent 的容器，以及它的全部数据：记忆、会话、技能、配置和对话记录。此操作无法撤销。'
+      body: '将永久删除这个智能体的容器，以及它的全部数据：记忆、会话、技能、配置和对话记录。此操作无法撤销。'
         + '如果之后还想使用，请改用“暂停”。已扣除的费用不退还。',
       confirmLabel: '继续删除',
     });
@@ -205,7 +205,7 @@ export function renderAgentConsole(pane, agentId) {
       return;
     }
     if (agent.status === 'deleting') {
-      setStatus(status, '该 Agent 正在删除。', 'info');
+      setStatus(status, '该智能体正在删除。', 'info');
       return;
     }
     const paused = agent.status === 'paused';

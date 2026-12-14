@@ -1179,11 +1179,12 @@ SQL
     apply_schema() { for f in "$SERVER_DIR"/sql/0[1-9]_*.sql; do psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f" >/dev/null 2>&1 || { info "failed: $(basename "$f")"; return 1; }; done; }
     schema_current() {
       [ "$(psql "$DB_URL" -qtAc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND
-            ((table_name = 'agents' AND column_name IN ('host', 'data_dir', 'paused_at'))
-             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 4 ]
+            ((table_name = 'agents' AND column_name IN ('host', 'data_dir', 'paused_at', 'console_session'))
+             OR (table_name = 'agent_settings' AND column_name = 'soul')
+             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 6 ]
     }
     if schema_current; then ok "schema up to date"
-    elif fix "create / upgrade the tables (sql/01..06, each safe to re-run)" apply_schema; then ok "schema applied"
+    elif fix "create / upgrade the tables (sql/01..07, each safe to re-run)" apply_schema; then ok "schema applied"
     elif [ "$CHECK_ONLY" = 1 ]; then DB_PENDING=1; fi
     if [ "$DB_PENDING" = 0 ]; then
       present="$(psql "$DB_URL" -qtAc "SELECT string_agg(table_name, ' ') FROM information_schema.tables WHERE table_schema = 'public'")"

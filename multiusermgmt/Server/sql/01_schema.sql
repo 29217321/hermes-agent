@@ -119,6 +119,8 @@ CREATE TABLE IF NOT EXISTS agents (
     busy_since     timestamptz,
     -- Set while the agent is paused.
     paused_at      timestamptz,
+    -- The web console continues Hermes session "web-console" (0) or "web-console-<n>"; bumped to start afresh.
+    console_session integer    NOT NULL DEFAULT 0,
     created_at     timestamptz NOT NULL DEFAULT now(),
     updated_at     timestamptz NOT NULL DEFAULT now()
 );
@@ -137,6 +139,16 @@ CREATE TABLE IF NOT EXISTS agent_model_configs (
     api_token_hint       text,
     created_at           timestamptz NOT NULL DEFAULT now(),
     updated_at           timestamptz NOT NULL DEFAULT now()
+);
+
+-- Whitelisted Hermes config.yaml values (agent_settings.SETTINGS) and the agent's SOUL.md text, handed to
+-- its container at start (agent_runtime.BOOT_SCRIPT).
+CREATE TABLE IF NOT EXISTS agent_settings (
+    agent_id   uuid        PRIMARY KEY REFERENCES agents (id) ON DELETE CASCADE,
+    settings   jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(settings) = 'object'),
+    soul       text        CHECK (char_length(soul) BETWEEN 1 AND 20000),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- Append-only ledger; every balance change writes one row in the same transaction.

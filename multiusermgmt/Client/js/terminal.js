@@ -9,11 +9,11 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   const history = [];
   let historyIndex = 0;
 
-  const output = h('div', { class: 'term-output', role: 'log', 'aria-live': 'polite', 'aria-label': 'Agent 输出' });
+  const output = h('div', { class: 'term-output', role: 'log', 'aria-live': 'polite', 'aria-label': '智能体输出' });
   const state = h('span', { class: 'term-state' }, '就绪');
   const input = h('textarea', {
     class: 'term-input', rows: 1, spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off',
-    placeholder: '输入问题或指令，Enter 发送，Shift+Enter 换行', 'aria-label': '发送给 Agent 的内容',
+    placeholder: '输入问题或指令，Enter 发送，Shift+Enter 换行', 'aria-label': '发送给智能体的内容',
   });
   const send = h('button', { class: 'btn btn-primary btn-small term-send', type: 'submit' }, '发送');
   const form = h('form', { class: 'term-inputline' }, h('span', { class: 'term-prompt', 'aria-hidden': 'true' }, '❯'), input, send);

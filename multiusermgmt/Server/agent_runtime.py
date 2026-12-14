@@ -75,20 +75,45 @@ STOP_TIMEOUT_SECONDS = 20
 # config.yaml with provider "auto" and an OpenRouter base_url, and Hermes lets config.yaml beat
 # HERMES_INFERENCE_PROVIDER, so the endpoint must be written into config.yaml itself. Values arrive
 # only as environment variables and are always quoted: user input is never part of the script text.
-# A failed config step is reported but does not keep the gateway from starting.
+# A failed config step is reported but does not keep the gateway from starting. The per-agent settings
+# (agent_settings.settings_env) follow the same pattern: MUM_CONFIG_SET holds "key=value" lines of
+# whitelisted keys, applied with ``hermes config set``; keys applied before but gone now are unset.
+# MUM_SOUL, when present, becomes SOUL.md. ``hermes`` reads no stdin here (</dev/null).
 BOOT_SCRIPT = """\
-marker="${HERMES_HOME:-/opt/data}/.multiusermgmt-model"
-warn() { echo "[multiusermgmt] could not apply the model configuration: $1" >&2; }
+home="${HERMES_HOME:-/opt/data}"
+marker="$home/.multiusermgmt-model"
+warn() { echo "[multiusermgmt] could not apply the configuration: $1" >&2; }
 if [ -n "${MUM_MODEL_BASE_URL:-}" ]; then
-  hermes config set model.provider custom || warn provider
-  hermes config set model.base_url "$MUM_MODEL_BASE_URL" || warn base_url
-  hermes config set model.default "$MUM_MODEL_NAME" || warn model
+  hermes config set model.provider custom </dev/null || warn provider
+  hermes config set model.base_url "$MUM_MODEL_BASE_URL" </dev/null || warn base_url
+  hermes config set model.default "$MUM_MODEL_NAME" </dev/null || warn model
   : > "$marker"
 elif [ -f "$marker" ]; then
-  hermes config set model.provider auto || warn provider
-  hermes config unset model.base_url || warn base_url
-  hermes config unset model.default || warn model
+  hermes config set model.provider auto </dev/null || warn provider
+  hermes config unset model.base_url </dev/null || warn base_url
+  hermes config unset model.default </dev/null || warn model
   rm -f "$marker"
+fi
+settings_marker="$home/.multiusermgmt-settings"
+keys=$(printf '%s\\n' "${MUM_CONFIG_SET:-}" | sed -n 's/=.*//p')
+if [ -f "$settings_marker" ]; then
+  while IFS= read -r key; do
+    printf '%s\\n' "$keys" | grep -qxF -- "$key" || hermes config unset "$key" </dev/null || warn "$key"
+  done < "$settings_marker"
+fi
+if [ -n "$keys" ]; then
+  printf '%s\\n' "$MUM_CONFIG_SET" | while IFS= read -r line; do
+    hermes config set "${line%%=*}" "${line#*=}" </dev/null || warn "${line%%=*}"
+  done
+  printf '%s\\n' "$keys" > "$settings_marker"
+else
+  rm -f "$settings_marker"
+fi
+soul_marker="$home/.multiusermgmt-soul"
+if [ -n "${MUM_SOUL+set}" ]; then
+  if printf '%s\\n' "$MUM_SOUL" > "$home/SOUL.md"; then : > "$soul_marker"; else warn SOUL.md; fi
+elif [ -f "$soul_marker" ]; then
+  rm -f "$home/SOUL.md" "$soul_marker"
 fi
 exec hermes gateway run
 """
@@ -215,9 +240,15 @@ class AgentRuntime(Protocol):
     def close(self) -> None: ...
 
 
-def hermes_console_command(text: str) -> list[str]:
+def console_session_title(generation: int) -> str:
+    """The Hermes session the web console continues; a new generation starts a fresh one."""
+    return HERMES_SESSION_TITLE if generation == 0 else f"{HERMES_SESSION_TITLE}-{generation}"
+
+
+def hermes_console_command(text: str, generation: int = 0) -> list[str]:
     """argv for one console message. ``--query=`` keeps text that starts with ``-`` from parsing as a flag."""
-    return ["hermes", "chat", "-Q", f"--continue={HERMES_SESSION_TITLE}", "--create-if-missing", f"--query={text}"]
+    return ["hermes", "chat", "-Q", f"--continue={console_session_title(generation)}", "--create-if-missing",
+            f"--query={text}"]
 
 
 def _labels(spec: AgentSpec) -> dict[str, str]:

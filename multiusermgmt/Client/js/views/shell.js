@@ -9,8 +9,8 @@ import { renderAgentConsole, renderAgentList } from './agents.js';
 import { renderCreateAgent } from './create-agent.js';
 
 const MENU = [
-  { key: 'new', label: '创建新 Agent', short: '新建', icon: '＋' },
-  { key: 'agents', label: '我的 Agent 列表', short: '我的 Agent', icon: '☰' },
+  { key: 'new', label: '创建新智能体', short: '新建', icon: '＋' },
+  { key: 'agents', label: '我的智能体列表', short: '我的智能体', icon: '☰' },
   { key: 'account', label: '账户信息', short: '账户', icon: '◎' },
 ];
 

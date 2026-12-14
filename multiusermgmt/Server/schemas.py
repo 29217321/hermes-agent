@@ -154,10 +154,48 @@ class ModelConfigOut(BaseModel):
     apply_error: str | None = None
 
 
+class AgentSettingsIn(BaseModel):
+    """Replaces the agent's managed settings: keys from GET /api/agents/settings-schema; an omitted key (or
+    null) goes back to Hermes' default. ``soul`` is the agent's identity (SOUL.md); null = Hermes' default."""
+
+    settings: dict[str, bool | int | float | str | list[str] | None] = Field(default_factory=dict, max_length=50)
+    soul: str | None = Field(default=None, max_length=20_000)
+    # Start a fresh web-console session, so the new identity and settings take effect at once.
+    new_session: bool = False
+
+
+class AgentSettingsOut(BaseModel):
+    settings: dict[str, bool | int | float | str | list[str]]
+    soul: str | None
+    updated_at: datetime | None
+    console_session: int
+    # False when the settings were saved but the container could not be replaced to apply them.
+    applied: bool = True
+    apply_error: str | None = None
+
+
+class SettingFieldOut(BaseModel):
+    key: str
+    type: Literal["bool", "int", "float", "enum", "list", "name", "timezone"]
+    label: str
+    help: str
+    choices: list[str]
+    minimum: float | None
+    maximum: float | None
+
+
+class SettingsSchemaOut(BaseModel):
+    fields: list[SettingFieldOut]
+    soul_max_chars: int
+
+
 class AgentCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     # JSON key "model_config"; the attribute differs because pydantic reserves model_config.
     llm: ModelConfigIn | None = Field(default=None, alias="model_config")
+    # Hermes settings and identity the container starts with (same rules as PUT .../settings).
+    settings: dict[str, bool | int | float | str | list[str] | None] = Field(default_factory=dict, max_length=50)
+    soul: str | None = Field(default=None, max_length=20_000)
 
     @field_validator("name")
     @classmethod
@@ -180,6 +218,8 @@ class AgentOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     paused_at: datetime | None
+    # Generation of the web console's Hermes session (POST .../console/new-session starts the next one).
+    console_session: int = 0
     model: ModelSummary | None = None
     # Live Podman state ("running", "exited", ...); "missing" when the container is gone, None when unknown.
     container_state: str | None = None

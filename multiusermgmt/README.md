@@ -32,7 +32,8 @@ FastAPI + uvicorn (Server/server.py)，内置 HTTPS 与 Let's Encrypt 自动证�
 | `Server/placement.py`、`hosts.py` | 多主机：为新 Agent 选择主机、定时检查各主机是否可达；`python hosts.py` 查看各主机状态 |
 | `Server/account_routes.py`、`billing.py` | 账户信息、登录方式的绑定与解绑、余额、账单流水（余额变动与账单记录在同一事务中写入） |
 | `Server/model_config.py`、`secretbox.py` | 每个 Agent 的后端大模型配置：读写数据库，访问 Token 用 AES-256-GCM 加密保存 |
-| `Server/sql/` | 建库脚本 `00_create_database.sql`，表结构 `01_schema.sql`，旧版本数据库的升级脚本 `02_agent_stop.sql`、`03_agent_model_config.sql`、`04_account_linking.sql`、`05_agent_hosts.sql` |
+| `Server/agent_settings.py` | 每个 Agent 可调整的 Hermes 运行参数（白名单、类型校验）和身份设定 SOUL.md，以及交给容器的方式 |
+| `Server/sql/` | 建库脚本 `00_create_database.sql`，表结构 `01_schema.sql`，旧版本数据库的升级脚本 `02_agent_stop.sql`、`03_agent_model_config.sql`、`04_account_linking.sql`、`05_agent_hosts.sql`、`06_agent_lifecycle.sql`、`07_agent_settings.sql` |
 | `Server/tests/` | 后端测试：使用真实 PostgreSQL，Podman、SMTP、微信和 QQ 接口用替身代替 |
 | `Client/` | 无需构建的 HTML5 + JavaScript 模块、样式、PWA 清单、Service Worker 和图标 |
 
@@ -79,7 +80,7 @@ cd ~/hermes-mum/multiusermgmt
 | HTTPS 证书 | 询问证书（完整证书链）和私钥的位置，默认与 BackendService 相同：`/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem` 和 `privkey.pem`（输入 `off` 则不用 HTTPS）；检查有效期、私钥与证书是否匹配；用 ACL 让服务用户能读取证书，并安装 certbot 续期 hook 保证续期后仍可读取；检查 certbot 是否已定时续期（没有时添加 cron）、`--standalone` 续期所需的 80 端口是否空闲；询问用户访问的地址（默认 `https://<证书域名>/AgentService`）。写入 `TLS_MODE=files`、`TLS_CERT_FILE`、`TLS_KEY_FILE`、`HTTP_PORT=0`、`PUBLIC_BASE_URL`，详见第 5 节 |
 | 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
 | 端口与防火墙 | 服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；ufw 已启用时放行这些端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行放行 |
-| 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 10 张表；创建或更新角色和库（`DATABASE_URL` 在最后写入 `.env`），执行 `sql/01`–`06`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；标准输入不是终端时（如 `./init.sh </dev/null`）不提问，保留可用的数据库或使用默认值并随机生成密码 |
+| 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 11 张表；创建或更新角色和库（`DATABASE_URL` 在最后写入 `.env`），执行 `sql/01`–`07`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；标准输入不是终端时（如 `./init.sh </dev/null`）不提问，保留可用的数据库或使用默认值并随机生成密码 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
 | HTTPS 端口 | 仅当服务端口低于 1024 时（如 `TLS_MODE=acme` 的 80/443），允许普通用户绑定 |
 | 服务 | 写入用户级 systemd 单元 `hermes-mum.service`；所有检查（依赖、Podman 与基础镜像、Hermes、HTTPS 证书、数据库与表、端口、数据目录）都通过并写入 `.env` 后才启动（或重启），然后检查 `/api/health`，以及经 BackendService 访问的 `https://<域名>/AgentService/api/health`；成功后在结尾列出服务监听的地址和端口 |
@@ -409,6 +410,8 @@ PORT=8080
 | 暂停、恢复 Agent（详情页右上角“暂停”/“恢复”） | `POST /api/agents/{id}/pause`，`POST /api/agents/{id}/resume` |
 | 删除 Agent（详情页右上角“删除”，需两次确认，第二次输入 Agent 名称） | `DELETE /api/agents/{id}`，请求体 `{"confirm_name": "<Agent 名称>"}` |
 | 配置后端大模型（创建页可选；详情页右上角“模型配置”） | `POST /api/agents` 的 `model_config` 字段；`GET`、`PUT`、`DELETE /api/agents/{id}/model-config` |
+| 调整 Hermes 运行参数与身份设定（SOUL.md） | 可设置项及其类型、范围：`GET /api/agents/settings-schema`；`POST /api/agents` 的 `settings`、`soul` 字段；`GET`、`PUT`、`DELETE /api/agents/{id}/settings` |
+| 开始新对话（让新的身份设定立即生效） | `POST /api/agents/{id}/console/new-session`；或 `PUT .../settings` 时带 `"new_session": true` |
 | 平台容量 | 所有主机都已满、排空或不可达时，`POST /api/agents` 返回 503（`no_capacity`），不扣费 |
 | 账户信息 | `GET /api/account`（用户 ID、邮箱、余额、登录方式），`GET /api/account/billing`（账单分页） |
 
@@ -420,7 +423,37 @@ PORT=8080
 hermes chat -Q --continue=web-console --create-if-missing --query=<用户输入>
 ```
 
-容器中常驻的 `hermes gateway run` 负责保持会话，所有输入都进入名为 `web-console` 的同一个 Hermes 会话，所以 Agent 记得之前的对话。参数以列表形式传递，不经过 shell 解析；用户输入即使以 `-` 开头，也不会被当成命令行选项。同一个 Agent 同时只执行一条命令，即使部署了多个服务进程也是如此。
+容器中常驻的 `hermes gateway run` 负责保持会话，所有输入都进入同一个 Hermes 会话（`web-console`；开始新对话后为 `web-console-<n>`，`n` 即 `console_session`），所以 Agent 记得之前的对话。参数以列表形式传递，不经过 shell 解析；用户输入即使以 `-` 开头，也不会被当成命令行选项。同一个 Agent 同时只执行一条命令，即使部署了多个服务进程也是如此。
+
+**Hermes 运行参数与身份设定：** Hermes 启动前从 `HERMES_HOME`（容器内 `/opt/data`）读取 `config.yaml`（各项设置）、`.env`（密钥）和 `SOUL.md`（身份设定），也读取环境变量。本平台不修改 Hermes 的代码，而是把每个 Agent 的设置保存在 `agent_settings` 表中，在容器启动时交给 Hermes：
+
+- **只开放白名单。** 可设置项定义在 `Server/agent_settings.py` 的 `SETTINGS` 中，每一项都是 Hermes `config.yaml` 的真实路径，带类型和取值范围；`GET /api/agents/settings-schema` 返回这份清单（含中文名称和说明），页面可以据此生成表单。终端后端、MCP 服务器、密钥等会突破容器隔离的设置不开放。目前包括：
+
+  | 键 | 类型 | 说明 |
+  |---|---|---|
+  | `agent.max_turns` | 整数 1–1000 | 单次任务最多调用工具的轮数 |
+  | `agent.reasoning_effort` | `minimal`/`low`/`medium`/`high`/`xhigh` | 推理强度 |
+  | `agent.disabled_toolsets` | 列表 | 禁用的工具集，如 `web`、`browser`、`terminal` |
+  | `agent.gateway_timeout` | 整数（秒） | 空闲超时，0 为不限制 |
+  | `display.personality` | 名称 | 性格 |
+  | `memory.memory_enabled`、`memory.user_profile_enabled` | 布尔 | 长期记忆、用户画像 |
+  | `compression.enabled`、`compression.threshold` | 布尔、0.1–0.95 | 上下文压缩 |
+  | `approvals.mode`、`approvals.single_query_mode` | `manual`/`smart`/`off`、`deny`/`approve` | 危险命令审批；网页控制台以单次查询方式运行，由后者决定 |
+  | `timezone` | IANA 时区 | 如 `Asia/Shanghai` |
+
+- **`PUT /api/agents/{id}/settings` 是整体替换：** 请求体 `{"settings": {...}, "soul": "...", "new_session": false}`。未出现的键恢复为 Hermes 默认值；`soul` 为 `null` 时使用 Hermes 默认的身份设定。不支持的键或取值返回 422（`invalid_setting`，`fields` 给出出错的键）。
+- **如何交给 Hermes：** 设置以环境变量传入容器（`MUM_CONFIG_SET` 每行一个 `键=值`，`MUM_SOUL` 为身份设定文本）。启动脚本逐项运行 `hermes config set`，对以前设置过、现在已删除的键运行 `hermes config unset`，并写入 `SOUL.md`，然后才启动 `hermes gateway run`。用户输入只作为数据传递，不会成为脚本的一部分。这些值在每次容器启动时都会重新应用，所以 Agent 自己改动这些键，在重启后会被平台的设置覆盖；平台未管理的其他配置保持不变。
+- **何时生效：** 与模型配置一样，保存后会重建容器（数据保留）。Hermes 在一个会话中保持同一份系统提示词（便于提示词缓存），所以新的身份设定和性格要从**下一个会话**开始生效：调用 `POST /api/agents/{id}/console/new-session`，或保存时带 `"new_session": true`。浏览器中的对话记录保留，之前的会话仍在 Agent 自己的历史中。
+
+**Agent 数据如何持久保存：** 每个 Agent 的数据目录 `<AGENT_DATA_ROOT>/users/<用户>/agents/<Agent>/hermes-home` 以**读写**方式绑定挂载到容器的 `/opt/data`，它就是 Hermes 的 `HERMES_HOME`（宿主机安装模式下也是 `HOME`）。只读挂载的只有宿主机上的 Hermes 程序本身（安装目录、依赖环境和 Python，共三个目录）。Hermes 运行中积累的一切都写在 `/opt/data` 下，包括 `config.yaml`、`SOUL.md`、记忆（`memories/`）、自己创建或安装的技能（`skills/`）、会话数据库（`state.db`、`sessions/`）、定时任务（`cron/`）和日志（`logs/`），所以：
+
+| 操作 | 容器 | `/opt/data` 中的数据 | 容器内其他位置（如 `/tmp`、容器里装的软件） |
+|---|---|---|---|
+| 暂停 / 恢复、主机重启 | 停止后再启动同一个容器 | 保留 | 保留 |
+| 修改模型配置或运行参数 | 新建容器替换旧容器 | 保留 | 丢失 |
+| 删除 Agent | 删除 | 删除 | 删除 |
+
+数据目录在宿主机上，不会随容器消失；平台不做自动备份，需要时请备份 `AGENT_DATA_ROOT`。
 
 **后端大模型配置：** 每个 Agent 可以单独指定一个兼容 OpenAI 接口的模型服务，例如 `https://api.example.com/v1`，加上模型名称和访问 Token，保存在 `agent_model_configs` 表中。
 

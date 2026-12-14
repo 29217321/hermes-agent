@@ -32,14 +32,14 @@ export async function openModelConfigDialog(agent) {
   const current = (await api(`api/agents/${agent.id}/model-config`)).config;
   const fields = modelFields(current);
   const status = statusLine();
-  const save = h('button', { class: 'btn btn-primary', type: 'submit' }, '保存并重启 Agent');
+  const save = h('button', { class: 'btn btn-primary', type: 'submit' }, '保存并重启智能体');
   const clear = h('button', { class: 'btn btn-ghost btn-danger-text', type: 'button' }, '清除配置');
   clear.hidden = !current;
   const close = h('button', { class: 'btn btn-ghost', type: 'button' }, '取消');
   const form = h('form', { class: 'model-form' },
     h('h2', { id: 'model-dialog-title' }, `模型配置 · ${agent.name}`),
     h('p', { class: 'dialog-note' },
-      '保存后，这个 Agent 的容器会用新配置重新启动。数据卷、记忆和对话记录都会保留；正在执行的命令需要先完成。'),
+      '保存后，这个智能体的容器会用新配置重新启动。数据卷、记忆和对话记录都会保留；正在执行的命令需要先完成。'),
     fields.element, status,
     h('div', { class: 'dialog-actions' }, clear, close, save));
   const dialog = h('dialog', { class: 'confirm-dialog model-dialog', 'aria-labelledby': 'model-dialog-title' }, form);

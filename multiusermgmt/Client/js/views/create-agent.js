@@ -1,4 +1,4 @@
-// "创建新 Agent": submit, then follow provisioning until the container runs, then open its console.
+// "创建新智能体": submit, then follow provisioning until the container runs, then open its console.
 
 import { api } from '../api.js';
 import { h, setStatus, sleep, statusLine } from '../dom.js';
@@ -27,10 +27,10 @@ export function renderCreateAgent(pane) {
   const model = modelFields(null, { required: false });
   const modelSection = h('details', { class: 'model-section' },
     h('summary', {}, '配置后端大模型（可选）'),
-    h('p', { class: 'field-hint' }, '填写后，容器启动时会把这组配置交给智能体。不填则使用镜像的默认配置，创建后也可以在 Agent 页面右上角修改。'),
+    h('p', { class: 'field-hint' }, '填写后，容器启动时会把这组配置交给智能体。不填则使用镜像的默认配置，创建后也可以在智能体页面右上角修改。'),
     model.element);
   const form = h('form', { class: 'create-form' },
-    h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Agent 名称'), name), modelSection, submit);
+    h('label', { class: 'field' }, h('span', { class: 'field-label' }, '智能体名称'), name), modelSection, submit);
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -65,7 +65,7 @@ export function renderCreateAgent(pane) {
       }
       mark(1, 'error');
       setStatus(status, agent.status === 'failed' ? `${agent.error ?? '创建失败'}（费用已退回）`
-        : '创建仍在进行，可稍后在“我的 Agent 列表”中查看。', agent.status === 'failed' ? 'error' : 'info');
+        : '创建仍在进行，可稍后在“我的智能体列表”中查看。', agent.status === 'failed' ? 'error' : 'info');
     } catch (error) {
       steps.forEach((item, index) => { if (item.classList.contains('active')) mark(index, 'error'); });
       setStatus(status, error.message, 'error');
@@ -76,7 +76,7 @@ export function renderCreateAgent(pane) {
 
 
   pane.replaceChildren(h('section', { class: 'panel' },
-    h('header', { class: 'panel-head' }, h('h1', {}, '创建新 Agent')),
+    h('header', { class: 'panel-head' }, h('h1', {}, '创建新智能体')),
     h('p', { class: 'lead' },
       '系统会为你创建一个独立的 Podman 容器，在其中常驻运行智能体，并为它分配持久化数据卷。',
       '创建会从账户余额中扣费，失败会自动退款。'),

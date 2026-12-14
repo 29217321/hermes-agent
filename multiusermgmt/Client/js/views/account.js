@@ -7,7 +7,7 @@ import { SSO_ERRORS } from './auth.js';
 
 const KIND_LABELS = {
   signup_bonus: '注册赠送',
-  agent_create: '创建 Agent',
+  agent_create: '创建智能体',
   agent_message: '执行命令',
   refund: '退款',
   top_up: '充值',
