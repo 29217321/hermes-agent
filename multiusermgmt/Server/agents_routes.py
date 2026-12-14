@@ -476,8 +476,9 @@ async def _settings_out(pool: AsyncConnectionPool, agent_id: uuid.UUID, apply_er
 
 
 async def _next_console_session(conn: AsyncConnection, agent_id: uuid.UUID) -> None:
-    await conn.execute("UPDATE agents SET console_session = console_session + 1, updated_at = now() WHERE id = %s",
-                       (agent_id,))
+    # Both consoles start afresh: the live (ACP) one creates a new Hermes session on its next connection.
+    await conn.execute("""UPDATE agents SET console_session = console_session + 1, acp_session_id = NULL,
+                                 updated_at = now() WHERE id = %s""", (agent_id,))
 
 
 @router.get("/{agent_id}/settings")

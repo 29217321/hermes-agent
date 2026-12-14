@@ -453,6 +453,128 @@ def test_agent_settings_api_restarts_the_container_and_new_sessions_reach_the_co
     assert c.get(url, headers=auth).json()["updated_at"] is None
 
 
+def wait_until(condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        time.sleep(0.02)
+
+
+def test_acp_guard_and_exec_stream_keep_the_browser_to_chat_methods():
+    """Against the fake ``hermes acp``: rebuilt parameters, refused methods, file requests answered here."""
+    import asyncio
+    import socket
+
+    from acp_console import AcpGuard, ExecStream
+    from conftest import FakeAcpAgent
+
+    async def scenario():
+        ours, theirs = socket.socketpair()
+        agent = FakeAcpAgent(theirs)
+        agent.start()
+        stream, guard = await ExecStream.open(ours), AcpGuard(None)
+        messages = stream.messages()
+        shown: list[dict] = []
+
+        async def browser(message):
+            routed = guard.from_browser(message)
+            shown.extend(routed.to_browser)
+            for m in routed.to_agent:
+                await stream.send(m)
+            return routed
+
+        async def pump(until):
+            while not until():
+                routed = guard.from_agent(await anext(messages))
+                shown.extend(routed.to_browser)
+                for m in routed.to_agent:
+                    await stream.send(m)
+
+        await browser({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"clientCapabilities": {"terminal": True, "fs": {"readTextFile": True}}}})
+        await browser({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                       "params": {"cwd": "/", "mcpServers": [{"name": "x", "command": "sh"}]}})
+        await pump(lambda: guard.session_id is not None)
+        assert guard.session_id == "S1"
+        for refused in ("session/set_model", "session/fork", "authenticate", "terminal/create"):
+            await browser({"jsonrpc": "2.0", "id": refused, "method": refused, "params": {}})
+        assert await browser({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": "other"}}) \
+            and shown[-1]["error"]["message"] == "unknown session"
+        assert (await browser({"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {
+            "sessionId": "S1", "prompt": [{"type": "image", "data": "x"}]}})).prompt_text is None
+        routed = await browser({"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": {
+            "sessionId": "S1", "prompt": [{"type": "text", "text": "hi"}]}})
+        assert routed.prompt_text == "hi"
+        await pump(lambda: shown[-1].get("method") == "session/request_permission")
+        await browser({"jsonrpc": "2.0", "id": "perm-1", "result": {"outcome": {"outcome": "selected", "optionId": "deny"}}})
+        await pump(lambda: shown[-1].get("id") == 5)
+        await stream.close()
+        return agent, shown
+
+    agent, shown = asyncio.run(scenario())
+    sent = agent.received
+    assert sent[0]["params"]["clientCapabilities"] == {"fs": {"readTextFile": False, "writeTextFile": False},
+                                                       "terminal": False}
+    assert sent[1]["params"] == {"cwd": "/opt/data", "mcpServers": []}
+    assert {"jsonrpc": "2.0", "id": "fs-1", "error": {"code": -32601,
+            "message": "fs/read_text_file is not supported by this client"}} in sent
+    assert not any(m.get("method", "").startswith(("fs/", "terminal/", "session/set", "session/fork", "authenticate"))
+                   for m in sent)
+    assert [m["error"]["code"] for m in shown if m.get("id") in ("session/set_model", "session/fork",
+                                                                "authenticate", "terminal/create")] == [-32601] * 4
+    assert not any(m.get("method") == "fs/read_text_file" for m in shown)
+    assert shown[-2]["params"]["update"]["content"]["text"] == "echo: hi (deny)"
+    assert shown[-1] == {"jsonrpc": "2.0", "id": 5, "result": {"stopReason": "end_turn"}}
+
+
+def test_live_console_needs_a_fresh_ticket_and_continues_the_same_hermes_session(env):
+    from starlette.websockets import WebSocketDisconnect
+
+    c, auth = env.client, register_and_verify(env)
+    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
+    base = f"/api/agents/{agent['id']}/console"
+    ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
+    with c.websocket_connect(f"{base}/live?ticket={ticket}", headers={"origin": "http://testserver"}) as ws:
+        assert ws.receive_json() == {"jsonrpc": "2.0", "method": "_mum/ready", "params": {"sessionId": None}}
+        ws.send_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert ws.receive_json()["id"] == 1
+        ws.send_json({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
+        assert ws.receive_json()["result"] == {"sessionId": "S1"}
+        ws.send_json({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                      "params": {"sessionId": "S1", "prompt": [{"type": "text", "text": "你好"}]}})
+        question = ws.receive_json()
+        assert question["method"] == "session/request_permission"
+        ws.send_json({"jsonrpc": "2.0", "id": question["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}})
+        assert ws.receive_json()["params"]["update"]["content"]["text"] == "echo: 你好 (allow)"
+        assert ws.receive_json() == {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
+    assert env.runtime.console_argv == [["hermes", "acp"]]
+    wait_until(lambda: any(m.get("id") == "fs-1" for m in env.runtime.consoles[-1].received))
+
+    # The next window continues the remembered session; Hermes replays it.
+    ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
+    with c.websocket_connect(f"{base}/live?ticket={ticket}") as ws:
+        assert ws.receive_json()["params"] == {"sessionId": "S1"}
+        ws.send_json({"jsonrpc": "2.0", "id": 1, "method": "session/load", "params": {"sessionId": "S1"}})
+        assert ws.receive_json()["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+        assert ws.receive_json() == {"jsonrpc": "2.0", "id": 1, "result": {}}
+    # A ticket works once, only for its agent, only from this site.
+    def close_code(url, headers=None):
+        with c.websocket_connect(url, headers=headers or {}) as ws, pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        return closed.value.code
+
+    assert close_code(f"{base}/live?ticket={ticket}") == 4401
+    assert close_code(f"{base}/live?ticket=nope") == 4401
+    ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
+    assert close_code(f"{base}/live?ticket={ticket}", {"origin": "https://evil.example"}) == 4403
+    assert c.post(f"{base}/ticket", headers=register_and_verify(env, "mallory@example.com")).status_code == 404
+
+    assert c.post(f"/api/agents/{agent['id']}/console/new-session", headers=auth).status_code == 200
+    ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
+    with c.websocket_connect(f"{base}/live?ticket={ticket}") as ws:
+        assert ws.receive_json()["params"] == {"sessionId": None}
+
+
 def test_podman_replace_creates_the_new_container_before_touching_the_old_one():
     calls = []
     spec = AgentSpec("agent-1", "owner-1", "hermes-x", "hermes-x-data", "docker.io/nousresearch/hermes-agent:latest")

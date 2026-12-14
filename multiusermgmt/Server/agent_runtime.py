@@ -40,6 +40,7 @@ import codecs
 import json
 import logging
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -171,6 +172,11 @@ if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$dir/hermes-home"; 
 """
 # ``hermes --version`` through the host-install launcher (which execs with "$@").
 PROBE_HERMES_SCRIPT = "set -- --version\n" + host_install.LAUNCHER
+# The web console talks ACP to each agent (acp_console.py); ``hermes acp`` needs Hermes' optional ``acp`` extra.
+PROBE_ACP_SCRIPT = "set -- acp --check\n" + host_install.LAUNCHER
+ACP_INSTALL_HINT = "hermes pm install --extra acp"
+# Libpod API version used for the raw exec attach; Podman >= 4.4 (init.sh's minimum) serves it.
+LIBPOD_API = "/v4.0.0/libpod"
 REMOVE_SCRIPT = """\
 set -eu
 rm -rf "$HELPER_ROOT/$AGENT_REL"
@@ -235,6 +241,7 @@ class AgentRuntime(Protocol):
     def resume(self, host: str, container_name: str) -> None: ...
     def remove(self, spec: AgentSpec) -> None: ...
     def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]: ...
+    def open_console(self, host: str, container_name: str, argv: list[str]) -> socket.socket: ...
     def ping(self, host: str) -> None: ...
     def probe(self, host: str) -> dict: ...
     def close(self) -> None: ...
@@ -253,6 +260,20 @@ def hermes_console_command(text: str, generation: int = 0) -> list[str]:
 
 def _labels(spec: AgentSpec) -> dict[str, str]:
     return {LABEL_MANAGED: "true", LABEL_OWNER: spec.owner_id, LABEL_AGENT: spec.agent_id}
+
+
+def _read_http_head(sock: socket.socket, limit: int = 16 * 1024) -> bytes:
+    """The status line and headers of the response on ``sock``, read byte by byte so nothing of the
+    stream that follows is consumed."""
+    head = bytearray()
+    while not head.endswith(b"\r\n\r\n"):
+        chunk = sock.recv(1)
+        if not chunk:
+            raise OSError("Podman closed the connection before answering")
+        head += chunk
+        if len(head) > limit:
+            raise OSError("oversized response head from Podman")
+    return bytes(head)
 
 
 def _tunnel_dir() -> Path:
@@ -342,14 +363,18 @@ class PodmanRuntime:
         self._client_factory = client_factory or self._connect
 
     def _connect(self, host: HostConfig) -> PodmanClient:
+        return PodmanClient(base_url=f"unix://{self._socket_path(host)}", timeout=60)
+
+    def _socket_path(self, host: HostConfig) -> Path:
+        """The Podman API socket for ``host`` on this machine: its own, or the local end of its SSH tunnel."""
         url = host.podman_url
         if urlsplit(url).scheme == "ssh":
             with self._tunnels_lock:
                 tunnel = self._tunnels.get(host.name)
                 if tunnel is None:
                     tunnel = self._tunnels[host.name] = SshTunnel(host, _tunnel_dir())
-            url = f"unix://{tunnel.ensure()}"
-        return PodmanClient(base_url=url, timeout=60)
+            return tunnel.ensure()
+        return Path(urlsplit(url).path)
 
     def close(self) -> None:
         with self._tunnels_lock:
@@ -578,6 +603,12 @@ class PodmanRuntime:
                                              f"{host} (install the same version at the same path): {exc}") from None
                 lines = output.splitlines()
                 facts["hermes"] = next((line for line in lines if line.startswith("Hermes Agent")), lines[0] if lines else "")
+                try:
+                    self._run_helper(client, image, None, PROBE_ACP_SCRIPT, env, mounts=s.hermes_install.mounts(),
+                                     keep_id=True)
+                except RuntimeUnavailable as exc:
+                    raise RuntimeUnavailable(f"the Hermes install on host {host} lacks ACP support, which the web "
+                                             f"console needs; run there: {ACP_INSTALL_HINT} ({exc})") from None
         return facts
 
     def ping(self, host: str) -> None:
@@ -629,13 +660,59 @@ class PodmanRuntime:
             if container.status != "running":
                 container.start()
 
+    def _container_argv(self, argv: list[str]) -> list[str]:
+        if self._settings.hermes_install is not None and argv[:1] == ["hermes"]:
+            # Not the launcher file in the agent's volume: the user can change that one.
+            return ["sh", "-c", host_install.LAUNCHER, "hermes", *argv[1:]]
+        return argv
+
+    def open_console(self, host: str, container_name: str, argv: list[str]) -> socket.socket:
+        """Start ``argv`` in the container with stdin attached and return the connection carrying it.
+
+        Like ``podman exec -i``: the exec is created through the API, then started on a raw connection to
+        the Podman socket, which Podman takes over. From then on the socket carries the program's stdin
+        (raw bytes) one way and its stdout/stderr as multiplexed frames the other (``acp_console.ExecStream``).
+        Closing the socket closes the program's stdin. No shell is involved unless ``argv`` names one."""
+        config = self._hosts.get(host)
+        if config is None:
+            raise RuntimeUnavailable(f"agent host {host!r} is not configured (AGENT_HOSTS_FILE)")
+        with self._client(host) as client:
+            created = client.api.post(f"/containers/{container_name}/exec", data=json.dumps(
+                {"AttachStdin": True, "AttachStdout": True, "AttachStderr": True, "Tty": False,
+                 "Cmd": self._container_argv(argv)}))
+            created.raise_for_status()
+            exec_id = created.json()["Id"]
+        try:
+            path = self._socket_path(config)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except OSError as exc:
+            raise RuntimeUnavailable(f"cannot reach Podman on host {host}: {exc}") from exc
+        try:
+            sock.settimeout(15)
+            sock.connect(str(path))
+            body = json.dumps({"Detach": False, "Tty": False}).encode()
+            sock.sendall(
+                f"POST {LIBPOD_API}/exec/{exec_id}/start HTTP/1.1\r\nHost: podman\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                "Connection: Upgrade\r\nUpgrade: tcp\r\n\r\n".encode() + body)
+            head = _read_http_head(sock)
+            status = head.split(b" ", 2)[1:2]
+            if status not in ([b"101"], [b"200"]):
+                raise RuntimeUnavailable(f"Podman refused the console exec: {head.splitlines()[0].decode(errors='replace')}")
+            sock.settimeout(None)
+            return sock
+        except (OSError, IndexError) as exc:
+            sock.close()
+            raise RuntimeUnavailable(f"console exec on host {host} failed: {exc}") from exc
+        except RuntimeUnavailable:
+            sock.close()
+            raise
+
     def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]:
         """Run ``argv`` in the container, yielding output as it arrives, then one ``ExecExit``."""
         timeout = self._settings.agent_exec_timeout_seconds
         deadline = time.monotonic() + timeout
-        if self._settings.hermes_install is not None and argv[:1] == ["hermes"]:
-            # Not the launcher file in the agent's volume: the user can change that one.
-            argv = ["sh", "-c", host_install.LAUNCHER, "hermes", *argv[1:]]
+        argv = self._container_argv(argv)
         with self._client(host) as client:
             api = client.api
             created = api.post(f"/containers/{container_name}/exec", data=json.dumps(

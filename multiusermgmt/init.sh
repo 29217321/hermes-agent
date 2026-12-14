@@ -86,7 +86,8 @@ Commands (one per run)
   ./init.sh --set-hermes-dir DIR
       Host:     master.
       Does:     makes the agents use the Hermes install in DIR (default: ~/.hermes/hermes-agent), after
-                checking it is complete. Run it before ./init.sh when Hermes is installed elsewhere.
+                checking it is complete and has ACP support (installed with hermes pm install --extra acp
+                when missing; the web console needs it). Run it before ./init.sh when Hermes is installed elsewhere.
                 Every slave needs the same Hermes version at the same path.
       Changes:  HERMES_INSTALL_DIR in Server/.env (creates Server/.env if missing); restarts
                 hermes-mum.service if it runs. Existing agent containers keep the old path until they
@@ -571,6 +572,33 @@ check_hermes_install() {
     return 1
   fi
   ok "dependency environment recorded in $facts"
+  # The web console talks to each agent through `hermes acp` (Hermes' optional "acp" extra). Containers mount
+  # the install read-only, so it has to be present here, in the install's own environment.
+  if run_hermes_install "$dir" acp --check >/dev/null 2>&1; then
+    ok "ACP support (hermes acp) for the web console"
+  else
+    add_acp() { run_hermes_install "$dir" pm install --extra acp && run_hermes_install "$dir" acp --check >/dev/null; }
+    fix "install ACP support into $dir: hermes pm install --extra acp (the web console talks to each agent over ACP)" \
+      add_acp && ok "ACP support installed" || true
+  fi
+}
+
+# Runs the Hermes install in $1 with the arguments that follow, the way an agent container does
+# (Server/host_install.py: the committed environment's Python, the checkout first on sys.path).
+run_hermes_install() {
+  local dir="$1"; shift
+  local launch
+  launch="$(python3 - "$SERVER_DIR" "$dir" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+import host_install
+install = host_install.HostInstall(Path(sys.argv[2]), Path(sys.argv[2]).resolve().parent)
+print(install.environment() / "bin" / "python")
+print(host_install.BOOT_PY)
+PY
+  )" || return 1
+  MUM_HERMES_ROOT="$(cd "$dir" && pwd)" "${launch%%$'\n'*}" -I -c "${launch#*$'\n'}" "$@"
 }
 
 # The agents' base image, built from this machine's apt sources: a minimal Ubuntu of the same release
@@ -1259,12 +1287,12 @@ SQL
     apply_schema() { for f in "$SERVER_DIR"/sql/0[1-9]_*.sql; do psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f" >/dev/null 2>&1 || { info "failed: $(basename "$f")"; return 1; }; done; }
     schema_current() {
       [ "$(psql "$DB_URL" -qtAc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND
-            ((table_name = 'agents' AND column_name IN ('host', 'data_dir', 'paused_at', 'console_session'))
+            ((table_name = 'agents' AND column_name IN ('host', 'data_dir', 'paused_at', 'console_session', 'acp_session_id'))
              OR (table_name = 'agent_settings' AND column_name = 'soul')
-             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 6 ]
+             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 7 ]
     }
     if schema_current; then ok "schema up to date"
-    elif fix "create / upgrade the tables (sql/01..07, each safe to re-run)" apply_schema; then ok "schema applied"
+    elif fix "create / upgrade the tables (sql/01..08, each safe to re-run)" apply_schema; then ok "schema applied"
     elif [ "$CHECK_ONLY" = 1 ]; then DB_PENDING=1; fi
     if [ "$DB_PENDING" = 0 ]; then
       present="$(psql "$DB_URL" -qtAc "SELECT string_agg(table_name, ' ') FROM information_schema.tables WHERE table_schema = 'public'")"

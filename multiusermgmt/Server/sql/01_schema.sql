@@ -121,6 +121,8 @@ CREATE TABLE IF NOT EXISTS agents (
     paused_at      timestamptz,
     -- The web console continues Hermes session "web-console" (0) or "web-console-<n>"; bumped to start afresh.
     console_session integer    NOT NULL DEFAULT 0,
+    -- The Hermes session the live web console (ACP) continues; NULL until the first one is created.
+    acp_session_id text,
     created_at     timestamptz NOT NULL DEFAULT now(),
     updated_at     timestamptz NOT NULL DEFAULT now()
 );

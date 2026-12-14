@@ -26,14 +26,15 @@ FastAPI + uvicorn (Server/server.py)，内置 HTTPS 与 Let's Encrypt 自动证�
 | `Server/tls.py` | 内置 HTTPS：自动申请和续期 Let's Encrypt 证书（或加载自备证书），80 端口重定向与 ACME 验证 |
 | `Server/auth_routes.py` | 邮箱注册、验证码确认、密码登录、刷新登录状态、退出 |
 | `Server/sso.py` | 微信（网站扫码和公众号网页授权）与 QQ 互联的 OAuth 2.0 授权码流程，用于登录和账号绑定 |
-| `Server/agents_routes.py` | 创建 Agent、列出当前用户的容器、对话历史、流式执行命令 |
+| `Server/agents_routes.py` | 创建智能体、列出当前用户的容器、运行设置、旧版单条执行接口 |
+| `Server/acp_console.py`、`console_routes.py` | 交互窗口：浏览器经 WebSocket 与容器里的 `hermes acp` 以 ACP 协议对话；方法白名单、一次性连接凭证 |
 | `Server/agent_runtime.py` | Podman 操作：拉取镜像、创建 Agent 的数据目录和容器、暂停、恢复、删除、按标签查询、流式 `exec`；到远程主机的 SSH 隧道 |
 | `Server/host_install.py` | 宿主机安装模式：把服务用户已安装的 Hermes 只读挂载进容器运行（基础镜像由 `init.sh` 在本机构建） |
 | `Server/placement.py`、`hosts.py` | 多主机：为新 Agent 选择主机、定时检查各主机是否可达；`python hosts.py` 查看各主机状态 |
 | `Server/account_routes.py`、`billing.py` | 账户信息、登录方式的绑定与解绑、余额、账单流水（余额变动与账单记录在同一事务中写入） |
 | `Server/model_config.py`、`secretbox.py` | 每个 Agent 的后端大模型配置：读写数据库，访问 Token 用 AES-256-GCM 加密保存 |
 | `Server/agent_settings.py` | 每个 Agent 可调整的 Hermes 运行参数（白名单、类型校验）和身份设定 SOUL.md，以及交给容器的方式 |
-| `Server/sql/` | 建库脚本 `00_create_database.sql`，表结构 `01_schema.sql`，旧版本数据库的升级脚本 `02_agent_stop.sql`、`03_agent_model_config.sql`、`04_account_linking.sql`、`05_agent_hosts.sql`、`06_agent_lifecycle.sql`、`07_agent_settings.sql` |
+| `Server/sql/` | 建库脚本 `00_create_database.sql`，表结构 `01_schema.sql`，旧版本数据库的升级脚本 `02_agent_stop.sql`、`03_agent_model_config.sql`、`04_account_linking.sql`、`05_agent_hosts.sql`、`06_agent_lifecycle.sql`、`07_agent_settings.sql`、`08_agent_acp_session.sql` |
 | `Server/tests/` | 后端测试：使用真实 PostgreSQL，Podman、SMTP、微信和 QQ 接口用替身代替 |
 | `Client/` | 无需构建的 HTML5 + JavaScript 模块、样式、PWA 清单、Service Worker 和图标 |
 
@@ -74,14 +75,14 @@ cd ~/hermes-mum/multiusermgmt
 | Agent 基础镜像 | 在本机构建 `localhost/hermes-agent-base:24.04`（见第 3a 节），不从任何镜像仓库拉取，并写入 `AGENT_BASE_IMAGE` |
 | 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（新增委派后需重新登录，再运行一次脚本） |
 | Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器 |
-| Hermes | 使用宿主机安装模式：`Server/.env` 中的 `HERMES_INSTALL_DIR`，未设置时为 `~/.hermes/hermes-agent`（用 `./init.sh --set-hermes-dir DIR` 改为其他位置），并检查其依赖环境（`installs/<key>/facts.json`）。`init.sh` 不再配置镜像模式 |
+| Hermes | 使用宿主机安装模式：`Server/.env` 中的 `HERMES_INSTALL_DIR`，未设置时为 `~/.hermes/hermes-agent`（用 `./init.sh --set-hermes-dir DIR` 改为其他位置），并检查其依赖环境（`installs/<key>/facts.json`），以及交互窗口所需的 ACP 组件（`hermes acp --check`；缺少时以当前用户运行 `hermes pm install --extra acp` 安装，Slave 检查时同样要求）。`init.sh` 不再配置镜像模式 |
 | 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
 | Agent 数据目录 | 创建 `AGENT_DATA_ROOT`（默认 `~/multiusermgmt_data`，权限 700） |
 | HTTPS 证书 | 询问证书（完整证书链）和私钥的位置，默认与 BackendService 相同：`/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem` 和 `privkey.pem`（输入 `off` 则不用 HTTPS）；检查有效期、私钥与证书是否匹配；用 ACL 让服务用户能读取证书，并安装 certbot 续期 hook 保证续期后仍可读取；检查 certbot 是否已定时续期（没有时添加 cron）、`--standalone` 续期所需的 80 端口是否空闲；询问用户访问的地址（默认 `https://<证书域名>/AgentService`）。写入 `TLS_MODE=files`、`TLS_CERT_FILE`、`TLS_KEY_FILE`、`HTTP_PORT=0`、`PUBLIC_BASE_URL`，详见第 5 节 |
 | 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
 | 微信与 QQ 登录 | 打印需要到腾讯平台登记的回调域名（微信）和回调地址（QQ）；逐项询问微信网站应用、微信服务号（可选）、QQ 互联的 AppID 和密钥（密钥不回显，回车保留，`-` 关闭）；检查 AppID 格式，并用微信接口校验 AppID 与 AppSecret 是否匹配。写入 `WECHAT_*`、`QQ_*`，详见第 6 节 |
 | 端口与防火墙 | 服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；ufw 已启用时放行这些端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行放行 |
-| 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 11 张表；创建或更新角色和库（`DATABASE_URL` 在最后写入 `.env`），执行 `sql/01`–`07`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；标准输入不是终端时（如 `./init.sh </dev/null`）不提问，保留可用的数据库或使用默认值并随机生成密码 |
+| 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 11 张表；创建或更新角色和库（`DATABASE_URL` 在最后写入 `.env`），执行 `sql/01`–`08`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；标准输入不是终端时（如 `./init.sh </dev/null`）不提问，保留可用的数据库或使用默认值并随机生成密码 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
 | HTTPS 端口 | 仅当服务端口低于 1024 时（如 `TLS_MODE=acme` 的 80/443），允许普通用户绑定 |
 | 服务 | 写入用户级 systemd 单元 `hermes-mum.service`；所有检查（依赖、Podman 与基础镜像、Hermes、HTTPS 证书、数据库与表、端口、数据目录）都通过并写入 `.env` 后才启动（或重启），然后检查 `/api/health`，以及经 BackendService 访问的 `https://<域名>/AgentService/api/health`；成功后在结尾列出服务监听的地址和端口 |
@@ -409,7 +410,8 @@ PORT=8080
 | 刷新页面后保持登录、退出 | `POST /api/auth/refresh`，`POST /api/auth/logout` |
 | 创建新 Agent | `POST /api/agents` 返回 202，页面轮询 `GET /api/agents/{id}` 直到状态为 `running` |
 | 我的 Agent 列表 | `GET /api/agents`：数据库中的 Agent，加上 Podman 中按所有者标签查询到的实时容器状态 |
-| 与 Agent 对话 | `GET /api/agents/{id}/messages` 读取历史；`POST /api/agents/{id}/messages` 以 NDJSON 流式返回输出 |
+| 与智能体对话（交互窗口） | `POST /api/agents/{id}/console/ticket` 取一次性凭证，再连接 WebSocket `/api/agents/{id}/console/live?ticket=…`，以 ACP 协议对话（见下文） |
+| 旧版单条执行接口（保留给脚本使用，页面不再使用） | `GET /api/agents/{id}/messages` 读取历史；`POST /api/agents/{id}/messages` 以 NDJSON 流式返回输出 |
 | 暂停、恢复 Agent（详情页右上角“暂停”/“恢复”） | `POST /api/agents/{id}/pause`，`POST /api/agents/{id}/resume` |
 | 删除 Agent（详情页右上角“删除”，需两次确认，第二次输入 Agent 名称） | `DELETE /api/agents/{id}`，请求体 `{"confirm_name": "<Agent 名称>"}` |
 | 配置后端大模型（创建页可选；详情页右上角“模型配置”） | `POST /api/agents` 的 `model_config` 字段；`GET`、`PUT`、`DELETE /api/agents/{id}/model-config` |
@@ -420,7 +422,25 @@ PORT=8080
 
 服务启动后，可在 `/api/docs` 查看自动生成的接口文档。
 
-**对话的执行方式：** 每条输入通过 `podman exec` 在该 Agent 的容器里运行：
+**交互窗口：网页直接连接容器里的 Hermes（ACP）。** 容器的主进程 `hermes gateway run` 是这个智能体的“会话主体”：会话、模型调用和工具执行都在它里面进行。命令行、TUI、桌面应用都只是连接到它的“查看端”，关闭查看端不会停止它正在执行的任务。网页的交互窗口也是这样一个查看端：
+
+```text
+浏览器 ──WebSocket──▶ 本服务（凭证、来源检查、方法白名单、计费）──podman exec -i──▶ hermes acp ──▶ hermes gateway run
+```
+
+- **任务不随窗口关闭而中断：** 已提交的任务在容器里一直执行到结束；关闭页面、断网、切换设备都不影响。再次打开时，`session/load` 回放整段对话，重新显示尚未回答的确认请求，并继续显示仍在执行的任务的输出。服务端在 `agents.acp_session_id` 中记住这个会话；“新对话”按钮（`POST /api/agents/{id}/console/new-session`）会清空它，下次连接时新建会话。
+- **协议：** [ACP（Agent Client Protocol）](https://agentclientprotocol.com) 是编辑器与智能体之间的公开标准，Hermes 自带实现（`hermes acp`，需要 Hermes 的 `acp` 可选组件，`init.sh` 会检查并安装）。页面能看到流式输出的回答、思考过程、工具调用及其状态、计划和上下文占用；危险操作以确认卡片显示，由用户点选。“停止”按钮发送 `session/cancel`。
+- **没有命令行入口（`Server/acp_console.py` 的 `AcpGuard`）：**
+  - 浏览器只能使用对话所需的方法：`initialize`、`session/new`、`session/load`、`session/resume`、`session/prompt`、`session/cancel`，以及回答确认请求。切换模型、改配置、分叉会话等其他方法一律拒绝。
+  - 发往 Hermes 的参数全部由服务端重建：工作目录固定为 `/opt/data`；不接受浏览器提供的 MCP 服务器；提示只接受纯文本（最多 16000 字）；只能加载本智能体记录的会话。
+  - 服务端向 Hermes 声明本客户端不提供文件读写和终端（`fs`、`terminal` 均为 false），Hermes 的 `fs/*`、`terminal/*` 等请求一律由服务端拒绝，不会转给浏览器。
+  - `hermes acp` 由 `podman exec` 直接启动，不经过 shell；连接断开后它退出，不会留下可以输入命令的地方。
+  - 智能体自己的终端工具仍可在容器内执行命令（这是它完成任务的方式），受“危险命令审批”和“禁用的工具集”设置约束；容器本身是安全边界。
+- **鉴权：** 浏览器无法在 WebSocket 上发送 `Authorization` 请求头，所以先用登录令牌换取一个 30 秒内有效、只能用一次、只对这个智能体有效的凭证。连接时还检查 `Origin` 必须是 `PUBLIC_BASE_URL` 的来源。每个智能体最多同时打开 3 个窗口。
+- **计费：** 每次提交 `session/prompt` 按 `AGENT_MESSAGE_FEE_CENTS` 扣费（默认 0），余额不足时拒绝提交。
+- **断线重连：** 容器重启（修改模型配置或运行设置）、网络中断时，页面自动重连并回放对话。修改配置会重建容器，正在执行的任务会被中断。
+
+**旧版单条执行接口：** `POST /api/agents/{id}/messages` 仍然保留，每条输入通过 `podman exec` 运行一次：
 
 ```text
 hermes chat -Q --continue=web-console --create-if-missing --query=<用户输入>
@@ -525,6 +545,7 @@ python3 -m venv .venv-test && .venv-test/bin/pip install -r requirements-dev.txt
 - **Slave 的 SSH 限制：** 已用真实的 OpenSSH 服务端验证：带 `restrict,port-forwarding,command="/bin/false"` 的钥匙可以转发 Unix socket，但不能执行 shell 命令。`init.sh --role slave` 和 `--add-slave` 尚未在 Ubuntu 上实际运行。
 - **多主机：** 调度和 SSH 隧道已测试（隧道测试使用替身 `ssh`；`hosts.py` 已用真实的 OpenSSH 客户端确认连接失败时的报错），尚未连接过真实的远程 Podman 主机。
 - **模型配置在官方镜像中的实际效果：** 启动脚本已在本机 `sh` 上验证过调用的命令和参数，但 `hermes config set model.provider custom` 等命令尚未在官方镜像中实际运行，也未确认 Hermes 网关会用它们请求你的模型服务。部署后，建议创建一个配置了模型的 Agent，确认它能正常回答。
+- **交互窗口（ACP）：** 协议细节依据 Hermes 源码（`acp_adapter/`）和它锁定的 `agent-client-protocol==0.9.0` 编写，并用模拟的 `hermes acp` 测试了方法白名单、确认请求、会话回放和断线重连；`podman exec -i` 的连接接管（libpod `exec/{id}/start`）和真实的 `hermes acp` 尚未在 Podman 上实际运行过。
 - **Hermes 命令：** `hermes chat -Q --continue=<名称> --create-if-missing` 依据 Hermes 源码中的参数定义编写，未在官方镜像内实际执行。如果新会话需要先完成模型配置（`hermes setup`），第一条消息会返回相应提示。
 - **未实现：** 充值，合并两个都已存在的账户（可以改用账号绑定），修改已绑定的邮箱，在主机之间迁移 Agent，管理后台。
 - **中断执行：** 用户关闭页面时，容器中正在执行的命令不会被终止，会一直运行到结束或超时（`AGENT_EXEC_TIMEOUT_SECONDS`）。
