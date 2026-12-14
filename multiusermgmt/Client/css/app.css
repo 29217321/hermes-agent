@@ -191,8 +191,9 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 /* ---------- Console ---------- */
 .panel-console { height: 100%; display: flex; flex-direction: column; }
 .back-link { align-self: flex-start; text-decoration: none; font-weight: 600; }
-.console-heading { display: grid; gap: .25rem; min-width: 0; }
-.console-title { display: flex; align-items: center; gap: .75rem; }
+.console-heading { display: grid; gap: .25rem; min-width: 0; flex: 1; }
+.console-title { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+.console-model { margin-left: auto; }
 
 .confirm-dialog { width: min(440px, calc(100vw - 2rem)); padding: 1.5rem; border: 0; border-radius: var(--radius); box-shadow: 0 20px 60px rgba(0, 0, 0, .25); color: var(--ink); }
 .confirm-dialog::backdrop { background: rgba(11, 23, 22, .45); }

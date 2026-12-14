@@ -1539,6 +1539,30 @@ def test_data_helper_scripts_create_and_remove_one_users_directory(tmp_path):
     assert not (tmp_path / "users" / OWNER_UUID).exists()
 
 
+def test_listing_a_users_containers_sends_podman_every_label_filter():
+    from types import SimpleNamespace
+
+    from podman.api import prepare_filters
+
+    sent = []
+
+    class FakeClient:
+        class containers:
+            @staticmethod
+            def list(all, filters):
+                sent.append(json.loads(prepare_filters(filters)))  # what reaches the Podman API
+                return [SimpleNamespace(id="c1", name="hermes-x", status="running",
+                                        labels={"io.hermes.multiusermgmt.owner": OWNER_UUID})]
+
+        def close(self):
+            pass
+
+    settings = Settings(database_url="unused", jwt_secret="t" * 48)
+    runtime = PodmanRuntime(settings, client_factory=lambda host: FakeClient())
+    assert [c.name for c in runtime.list_containers("local", OWNER_UUID)] == ["hermes-x"]
+    assert sent == [{"label": ["io.hermes.multiusermgmt.managed=true", f"io.hermes.multiusermgmt.owner={OWNER_UUID}"]}]
+
+
 def test_ensure_and_remove_container_use_the_host_directory_through_a_helper_container(tmp_path):
     from agent_runtime import PREPARE_SCRIPT, REMOVE_SCRIPT, container_data_dir
 

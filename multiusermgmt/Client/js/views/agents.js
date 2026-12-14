@@ -10,11 +10,14 @@ import { modelSummaryText, openModelConfigDialog } from './model-config.js';
 
 const REFRESH_MS = 5000;
 
+// The user's container (shared by all of the user's agents) and this agent's Hermes profile in it.
+const agentIds = (agent) => `智能体运行环境：${agent.container_name} · 配置方案：${agent.profile}`;
+
 function agentCard(agent) {
   return h('li', {},
     h('a', { class: 'agent-card', href: `#/app/agents/${agent.id}` },
       h('div', { class: 'agent-card-head' }, h('strong', { class: 'agent-name' }, agent.name), statusBadge(agent)),
-      h('code', { class: 'agent-container' }, `${agent.container_name} · ${agent.profile}`),
+      h('code', { class: 'agent-container' }, agentIds(agent)),
       h('span', { class: 'agent-meta' }, modelSummaryText(agent.model)),
       h('span', { class: 'agent-meta' }, `创建于 ${formatTime(agent.created_at)}`),
       agent.error ? h('span', { class: 'agent-error' }, agent.error) : null));
@@ -30,7 +33,7 @@ export function renderAgentList(pane) {
     try {
       const result = await api('api/agents');
       if (disposed) return;
-      setStatus(status, result.runtime_available ? '' : '暂时无法连接 Podman，容器状态可能不是最新。',
+      setStatus(status, result.runtime_available ? '' : '暂时无法连接智能体运行环境，状态可能不是最新。',
         result.runtime_available ? 'info' : 'warning');
       if (result.items.length === 0) {
         list.replaceChildren(h('li', { class: 'empty' },
@@ -65,7 +68,7 @@ export function renderAgentConsole(pane, agentId) {
   const badgeSlot = h('span', {});
   const meta = h('code', { class: 'agent-container' });
   const body = h('div', { class: 'console-body' });
-  const modelLine = h('span', { class: 'agent-meta' });
+  const modelLine = h('span', { class: 'agent-meta console-model' });
   const pauseButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '暂停');
   const resumeButton = h('button', { class: 'btn btn-primary btn-small', type: 'button' }, '恢复');
   const deleteButton = h('button', { class: 'btn btn-danger btn-small', type: 'button' }, '删除');
@@ -76,7 +79,7 @@ export function renderAgentConsole(pane, agentId) {
   pane.replaceChildren(h('section', { class: 'panel panel-console' },
     h('a', { class: 'back-link', href: '#/app/agents' }, '← 我的智能体列表'),
     h('header', { class: 'panel-head' },
-      h('div', { class: 'console-heading' }, h('div', { class: 'console-title' }, heading, badgeSlot), meta, modelLine),
+      h('div', { class: 'console-heading' }, h('div', { class: 'console-title' }, heading, badgeSlot, modelLine), meta),
       h('div', { class: 'console-actions' }, modelButton, pauseButton, resumeButton, deleteButton)),
     status, body));
 
@@ -95,8 +98,9 @@ export function renderAgentConsole(pane, agentId) {
       if (!result || disposed) return;
       modelLine.textContent = modelSummaryText(result.config);
       if (result.applied) {
-        setStatus(status, result.configured ? '模型配置已保存，智能体已用新配置重新启动。'
-          : '模型配置已清除，智能体已恢复为镜像的默认配置并重新启动。', 'success');
+        setStatus(status, result.configured ? '模型配置已保存并写入智能体，交互窗口已开始使用新模型的新对话。'
+          : '模型配置已清除，智能体已恢复为默认配置，交互窗口已开始新的对话。', 'success');
+        await terminal?.startNewSession();
       } else {
         setStatus(status, result.apply_error, 'warning');
       }
@@ -115,7 +119,7 @@ export function renderAgentConsole(pane, agentId) {
     const confirmed = await confirmDialog({
       title: `暂停「${current.name}」？`,
       body: '这个智能体正在执行的命令会被中断，它的全部数据都会保留，之后可以随时恢复。'
-        + '你的全部智能体都暂停后，你的容器会停止。'
+        + '你的全部智能体都暂停后，你的智能体运行环境会停止。'
         + '暂停期间仍占用你的智能体数量名额。',
       confirmLabel: '暂停智能体',
     });
@@ -153,8 +157,8 @@ export function renderAgentConsole(pane, agentId) {
     const name = current.name;
     const first = await confirmDialog({
       title: `删除「${name}」？`,
-      body: '将永久删除这个智能体的全部数据：记忆、会话、技能、配置和对话记录（删除你的最后一个智能体时，同时删除你的容器）。此操作无法撤销。'
-        + '如果之后还想使用，请改用“暂停”。已扣除的费用不退还。',
+      body: '将永久删除这个智能体的全部数据：记忆、会话、技能、配置和对话记录，此操作无法撤销，且已扣除的费用不退还！！'
+        + '如果你之后还想使用，请改用“暂停”。',
       confirmLabel: '继续删除',
     });
     if (!first || disposed) return;
@@ -193,7 +197,7 @@ export function renderAgentConsole(pane, agentId) {
     current = agent;
     heading.textContent = agent.name;
     showActions(agent);
-    meta.textContent = `${agent.container_name} · ${agent.profile}`;
+    meta.textContent = agentIds(agent);
     modelLine.textContent = modelSummaryText(agent.model);
     if (agent.status === 'creating') {
       setStatus(status, '智能体正在创建，完成后会自动打开交互窗口…', 'info');

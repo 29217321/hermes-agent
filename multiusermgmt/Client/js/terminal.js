@@ -29,7 +29,6 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   let retries = 0;
   let retryTimer = null;
   let running = 0;
-  let restarting = false;  // "新对话": reconnect at once, without a disconnect notice
   const calls = new Map();
   const history = [];
   let historyIndex = 0;
@@ -37,7 +36,10 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   const output = h('div', { class: 'term-output', role: 'log', 'aria-live': 'polite', 'aria-label': '智能体输出' });
   const state = h('span', { class: 'term-state' }, '连接中…');
   const usage = h('span', { class: 'term-usage', hidden: true });
-  const newChat = h('button', { class: 'term-bar-btn', type: 'button', title: '开始一段新的对话' }, '新对话');
+  const newChat = h('button', {
+    class: 'term-bar-btn', type: 'button',
+    title: '开始一段新的对话：清空窗口，智能体从头开始这次对话。之前的对话仍保存在智能体的历史中，长期记忆不受影响。',
+  }, '新建对话');
   const input = h('textarea', {
     class: 'term-input', rows: 1, spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off',
     placeholder: '输入问题或指令，Enter 发送，Shift+Enter 换行', 'aria-label': '发送给智能体的内容',
@@ -188,7 +190,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     }
     if (!loaded) sessionId = (await call('session/new', {})).sessionId;
     if (!output.childElementCount) {
-      notice(`已连接到智能体「${agent.name}」（${agent.container_name} 中的 ${agent.profile}）。输入问题或指令开始对话；关闭页面后，已提交的任务会继续在云端执行。`);
+      notice(`已连接到智能体「${agent.name}」。输入问题或指令开始对话；关闭页面后，已提交的任务会继续在云端执行。`);
     }
     block = null;
     retries = 0;
@@ -202,6 +204,8 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     if (message.method === '_mum/ready') {
       onReady(message.params?.sessionId ?? null).catch((error) => notice(`连接失败：${error.message}`, 'term-error'));
     } else if (message.method === 'session/update') {
+      // A task of the previous session may still be streaming after "新建对话"; it is not this conversation.
+      if (message.params?.sessionId && sessionId && message.params.sessionId !== sessionId) return;
       UPDATES[message.params?.update?.sessionUpdate]?.(message.params.update);
     } else if (message.method === 'session/request_permission' && message.id !== undefined) {
       permissionCard(message);
@@ -225,11 +229,6 @@ export function createTerminal(agent, { readOnly = false } = {}) {
       return;
     }
     state.textContent = '重新连接中…';
-    if (restarting) {
-      restarting = false;
-      connect();
-      return;
-    }
     if (retries === 0) notice(CLOSE_REASONS[event.code] ?? '连接中断，正在重新连接…（已提交的任务仍在云端执行）');
     scheduleConnect();
   }
@@ -266,6 +265,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     state.textContent = busy ? '执行中…' : (ws ? '就绪' : state.textContent);
     state.classList.toggle('busy', busy);
     stop.hidden = !busy;
+    newChat.disabled = busy;
   }
 
   async function submit() {
@@ -306,16 +306,28 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     submit();
   });
   stop.addEventListener('click', () => { if (sessionId) notify('session/cancel', { sessionId }); });
+
+  // A fresh Hermes session on the open connection (the server's guard lets session/new switch to it and
+  // remembers it). Without a connection, the next one starts fresh: the server has forgotten the old one.
+  async function startNewSession() {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !sessionId) return;
+    sessionId = (await call('session/new', {})).sessionId;
+    output.replaceChildren();
+    userPre = null;
+    block = null;
+    notice('已开始新的对话。之前的对话仍保存在智能体的历史中，长期记忆不受影响。');
+    if (!form.hidden) input.focus();
+  }
+
   newChat.addEventListener('click', async () => {
     newChat.disabled = true;
     try {
       await api(`api/agents/${agent.id}/console/new-session`, { method: 'POST' });
-      restarting = true;
-      ws?.close(4000, 'new session');
+      await startNewSession();
     } catch (error) {
       notice(error.message, 'term-error');
     } finally {
-      newChat.disabled = false;
+      newChat.disabled = running > 0;
     }
   });
   input.addEventListener('input', autosize);
@@ -362,6 +374,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   return {
     element,
     lock,
+    startNewSession,
     focus: () => { if (!form.hidden) input.focus(); },
     dispose: () => {
       closed = true;

@@ -702,7 +702,8 @@ class PodmanRuntime:
 
     def _list(self, host: str, labels: list[str]) -> list[ContainerInfo]:
         with self._client(host) as client:
-            containers = client.containers.list(all=True, filters={"label": labels})
+            # A list, not {"label": labels}: podman-py stringifies a dict's list value into one bogus label.
+            containers = client.containers.list(all=True, filters=[f"label={label}" for label in labels])
             return [ContainerInfo(id=c.id, name=c.name, state=c.status, owner_id=c.labels.get(LABEL_OWNER))
                     for c in containers]
 

@@ -69,7 +69,7 @@ export const STATUS_LABELS = {
   deleting: '删除中',
   exited: '已停止',
   paused: '已暂停',
-  missing: '容器缺失',
+  missing: '智能体运行环境缺失',
 };
 
 export function statusBadge(agent) {

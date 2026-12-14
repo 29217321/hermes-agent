@@ -18,7 +18,7 @@ export function renderCreateAgent(pane) {
   const name = h('input', { type: 'text', name: 'agent-name', maxlength: 64, required: true,
     placeholder: '例如：代码助手', autocomplete: 'off' });
   const submit = h('button', { class: 'btn btn-primary', type: 'submit' }, '创建并启动');
-  const steps = [step('提交创建请求并扣费'), step('准备你的容器，创建智能体的独立配置'), step('启动智能体')];
+  const steps = [step('提交创建请求并扣费'), step('创建智能体安全隔离运行环境'), step('启动智能体')];
   const progress = h('ol', { class: 'steps', 'aria-label': '创建进度' }, steps);
   progress.hidden = true;
 
@@ -78,7 +78,7 @@ export function renderCreateAgent(pane) {
   pane.replaceChildren(h('section', { class: 'panel' },
     h('header', { class: 'panel-head' }, h('h1', {}, '创建新智能体')),
     h('p', { class: 'lead' },
-      '你的所有智能体运行在你专属的 Podman 容器中（第一次创建时建立），每个智能体有独立的模型、配置、记忆、技能和会话，数据持久保存。',
+      '你的所有智能体运行在你专属的智能体运行环境中（第一次创建时建立），每个智能体有独立的模型、配置、记忆、技能和会话，数据持久保存。',
       '创建会从账户余额中扣费，失败会自动退款。'),
     form, status, progress));
   name.focus();

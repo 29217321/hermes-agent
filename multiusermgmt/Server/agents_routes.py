@@ -384,7 +384,7 @@ async def pause_agent(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep, 
                     pass  # removed outside the platform; resuming recreates it on the same data
     except RuntimeUnavailable:
         logger.warning("pausing agent %s failed", agent_id, exc_info=True)
-        raise api_error(503, "runtime_unavailable", "容器运行时暂时不可用，智能体未暂停，请稍后重试") from None
+        raise api_error(503, "runtime_unavailable", "智能体运行环境暂时不可用，智能体未暂停，请稍后重试") from None
     if not marked:
         if agent["status"] == "paused":
             return _agent_out(agent)
@@ -423,7 +423,7 @@ async def resume_agent(agent_id: uuid.UUID, user: CurrentUserDep, settings: Sett
         raise api_error(503, "no_capacity", "该智能体所在主机的资源已满，请稍后再试或联系管理员") from None
     except RuntimeUnavailable:
         logger.warning("resuming %s failed", agent["container_name"], exc_info=True)
-        raise api_error(503, "runtime_unavailable", "容器运行时暂时不可用，智能体未恢复，请稍后重试") from None
+        raise api_error(503, "runtime_unavailable", "智能体运行环境暂时不可用，智能体未恢复，请稍后重试") from None
     if not marked:
         raise api_error(409, "agent_not_paused", "智能体状态已变化，请刷新后重试")
     return _agent_out(await _owned_agent(pool, user, agent_id))
@@ -483,7 +483,7 @@ async def delete_agent(agent_id: uuid.UUID, payload: AgentDeleteIn, user: Curren
         async with pool.connection() as conn:
             await conn.execute("UPDATE agents SET status = %s, updated_at = now() WHERE id = %s AND status = 'deleting'",
                                (agent["status"], agent_id))
-        raise api_error(503, "runtime_unavailable", "容器运行时暂时不可用，智能体未被删除，请稍后重试") from None
+        raise api_error(503, "runtime_unavailable", "智能体运行环境暂时不可用，智能体未被删除，请稍后重试") from None
     return Response(status_code=204)
 
 
@@ -529,7 +529,7 @@ async def _reconfigure(pool: AsyncConnectionPool, runtime: AgentRuntime, box: Se
         return f"配置已保存，但部分设置未能写入智能体：{str(exc)[-200:]}"
     except RuntimeUnavailable:
         logger.warning("configuring profile %s in %s failed", agent["profile"], agent["container_name"], exc_info=True)
-        return "配置已保存，但容器暂时不可用，配置尚未生效。请稍后重新保存。"
+        return "配置已保存，但智能体运行环境暂时不可用，配置尚未生效。请稍后重新保存。"
     return None
 
 
@@ -674,12 +674,12 @@ async def _run_console(pool: AsyncConnectionPool, runtime: AgentRuntime, agent: 
                 exit_code = event.exit_code
         yield _line({"type": "done", "exit_code": exit_code})
     except ContainerMissing:
-        output.append("[容器不存在，可能已被管理员删除]")
-        yield _line({"type": "error", "message": "该智能体的容器不存在"})
+        output.append("[智能体运行环境不存在，可能已被管理员删除]")
+        yield _line({"type": "error", "message": "智能体运行环境不存在"})
     except RuntimeUnavailable:
         logger.warning("console run in %s failed", agent["container_name"], exc_info=True)
-        output.append("[容器运行时不可用]")
-        yield _line({"type": "error", "message": "容器运行时暂时不可用，请稍后重试"})
+        output.append("[智能体运行环境暂时不可用]")
+        yield _line({"type": "error", "message": "智能体运行环境暂时不可用，请稍后重试"})
     finally:
         # Shielded: also runs when the browser disconnects mid-stream and this task is cancelled.
         with anyio.CancelScope(shield=True):
