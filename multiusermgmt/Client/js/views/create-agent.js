@@ -1,7 +1,7 @@
 // "创建新智能体": submit, then follow provisioning until the container runs, then open its console.
 
 import { api } from '../api.js';
-import { h, setStatus, sleep, statusLine } from '../dom.js';
+import { agentsChanged, h, setStatus, sleep, statusLine } from '../dom.js';
 import { navigate } from '../router.js';
 import { modelFields } from './model-config.js';
 
@@ -48,6 +48,7 @@ export function renderCreateAgent(pane) {
     mark(0, 'active');
     try {
       let agent = await api('api/agents', { method: 'POST', body: { name: name.value, model_config: modelConfig } });
+      agentsChanged();
       mark(0, 'done');
       mark(1, 'active');
       const started = Date.now();
@@ -56,6 +57,7 @@ export function renderCreateAgent(pane) {
         agent = await api(`api/agents/${agent.id}`);
       }
       if (disposed) return;
+      agentsChanged();
       if (agent.status === 'running') {
         mark(1, 'done');
         mark(2, 'done');

@@ -2,7 +2,7 @@
 
 import { api } from '../api.js';
 import {
-  confirmDialog, formatTime, h, setStatus, sleep, statusBadge, statusLine, typedConfirmDialog, withBusy,
+  agentsChanged, confirmDialog, formatTime, h, setStatus, sleep, statusBadge, statusLine, typedConfirmDialog, withBusy,
 } from '../dom.js';
 import { navigate } from '../router.js';
 import { createTerminal } from '../terminal.js';
@@ -127,6 +127,7 @@ export function renderAgentConsole(pane, agentId) {
     await withBusy(pauseButton, '正在暂停…', async () => {
       try {
         const agent = await api(`api/agents/${agentId}/pause`, { method: 'POST' });
+        agentsChanged();
         if (disposed) return;
         current = agent;
         showPaused(agent);
@@ -141,6 +142,7 @@ export function renderAgentConsole(pane, agentId) {
     await withBusy(resumeButton, '正在恢复…', async () => {
       try {
         await api(`api/agents/${agentId}/resume`, { method: 'POST' });
+        agentsChanged();
         if (disposed) return;
         terminal?.dispose();
         terminal = null;

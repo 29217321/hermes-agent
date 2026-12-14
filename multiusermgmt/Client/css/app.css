@@ -150,6 +150,20 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .menu-item.active { background: #fff; color: var(--brand); }
 .menu-icon { width: 1.4rem; text-align: center; font-size: 1.05rem; }
 .menu-short { display: none; }
+.sidebar .submenu {
+  gap: .1rem; margin: .25rem 0 .35rem 1.55rem; padding-left: .55rem; border-left: 1px solid rgba(255, 255, 255, .18);
+}
+.submenu-item {
+  display: flex; align-items: center; gap: .5rem; min-height: 34px; padding: .3rem .6rem; border-radius: 8px;
+  color: #b9d8cf; text-decoration: none; font-size: .92rem;
+}
+.submenu-item:hover { background: rgba(255, 255, 255, .08); color: #fff; }
+.submenu-item.active { background: rgba(255, 255, 255, .18); color: #fff; font-weight: 600; }
+.submenu-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.submenu-dot { flex: none; width: .5rem; height: .5rem; border-radius: 50%; background: #8aa79f; }
+.dot-running { background: #4ade80; }
+.dot-creating, .dot-deleting { background: #fbbf24; }
+.dot-failed { background: #f87171; }
 
 .content { grid-area: main; overflow-y: auto; padding: 1.75rem clamp(1rem, 3vw, 2.5rem) max(1.75rem, env(safe-area-inset-bottom)); }
 .content:focus { outline: none; }
@@ -300,6 +314,7 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
   .brand-sub { font-size: .74rem; font-weight: 600; color: var(--brand-2); }
   .sidebar { padding: .4rem; overflow-x: auto; }
   .sidebar ul { grid-auto-flow: column; grid-auto-columns: 1fr; }
+  .sidebar .submenu { display: none; }
   .menu-label { display: none; }
   .menu-short { display: inline; }
   .menu-item { justify-content: center; gap: .35rem; min-height: 42px; padding: .4rem .5rem; font-size: .88rem; white-space: nowrap; }

@@ -77,6 +77,10 @@ export function statusBadge(agent) {
   return h('span', { class: `badge badge-${state}` }, STATUS_LABELS[state] ?? state);
 }
 
+// Sent after the user's agents change (created, paused, resumed, failed…); the left menu lists them again.
+export const AGENTS_CHANGED = 'mum:agents-changed';
+export const agentsChanged = () => window.dispatchEvent(new Event(AGENTS_CHANGED));
+
 let dialogCount = 0;
 
 // Modal confirmation; resolves true only for the confirm button (Esc and "取消" resolve false).

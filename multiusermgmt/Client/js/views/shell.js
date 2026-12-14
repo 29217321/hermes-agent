@@ -1,7 +1,7 @@
 // Signed-in layout: top bar, the left menu and the right-hand business pane.
 
-import { auth, session } from '../api.js';
-import { h } from '../dom.js';
+import { api, auth, session } from '../api.js';
+import { AGENTS_CHANGED, h, STATUS_LABELS } from '../dom.js';
 import { installButton } from '../pwa.js';
 import { navigate } from '../router.js';
 import { renderAccount } from './account.js';
@@ -18,12 +18,32 @@ function pickView(route) {
   const [, section, id] = route.parts;
   if (section === 'new') return { menu: 'new', render: renderCreateAgent };
   if (section === 'account') return { menu: 'account', render: (pane) => renderAccount(pane, route.params) };
-  if (section === 'agents' && id) return { menu: 'agents', render: (pane) => renderAgentConsole(pane, id) };
+  if (section === 'agents' && id) return { menu: 'agents', agentId: id, render: (pane) => renderAgentConsole(pane, id) };
   return { menu: 'agents', render: renderAgentList };
+}
+
+// The user's agents by name under "我的智能体列表" (desktop only: on phones the menu is a tab bar).
+// Filled once the list arrives and refreshed on AGENTS_CHANGED; hidden when there are none or the request fails.
+function agentSubmenu(currentId) {
+  const list = h('ul', { class: 'submenu', 'aria-label': '我的智能体', hidden: true });
+  const load = () => api('api/agents').then(({ items }) => {
+    list.replaceChildren(...items.map((agent) => h('li', {},
+      h('a', {
+        href: `#/app/agents/${agent.id}`, class: `submenu-item${agent.id === currentId ? ' active' : ''}`,
+        'aria-current': agent.id === currentId ? 'page' : null,
+        title: `${agent.name}（${STATUS_LABELS[agent.status] ?? agent.status}）`,
+      }, h('span', { class: `submenu-dot dot-${agent.status}`, 'aria-hidden': 'true' }),
+        h('span', { class: 'submenu-name' }, agent.name)))));
+    list.hidden = !items.length;
+  }).catch(() => {});
+  load();
+  window.addEventListener(AGENTS_CHANGED, load);
+  return { element: list, dispose: () => window.removeEventListener(AGENTS_CHANGED, load) };
 }
 
 export function renderShell(root, route) {
   const view = pickView(route);
+  const submenu = agentSubmenu(view.agentId);
   const pane = h('main', { class: 'content', id: 'content', tabindex: '-1' });
   const logout = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '退出');
   logout.addEventListener('click', async () => {
@@ -36,9 +56,10 @@ export function renderShell(root, route) {
     h('ul', {}, MENU.map((item) => h('li', {},
       h('a', {
         href: `#/app/${item.key}`, class: `menu-item${view.menu === item.key ? ' active' : ''}`,
-        'aria-current': view.menu === item.key ? 'page' : null,
+        'aria-current': view.menu === item.key && !view.agentId ? 'page' : null,
       }, h('span', { class: 'menu-icon', 'aria-hidden': 'true' }, item.icon),
-        h('span', { class: 'menu-label' }, item.label), h('span', { class: 'menu-short' }, item.short))))));
+        h('span', { class: 'menu-label' }, item.label), h('span', { class: 'menu-short' }, item.short)),
+      item.key === 'agents' ? submenu.element : null))));
 
   root.replaceChildren(h('div', { class: 'shell' },
     h('header', { class: 'topbar' },
@@ -52,5 +73,9 @@ export function renderShell(root, route) {
         logout)),
     menu,
     pane));
-  return view.render(pane) ?? null;
+  const disposeView = view.render(pane);
+  return () => {
+    submenu.dispose();
+    disposeView?.();
+  };
 }
