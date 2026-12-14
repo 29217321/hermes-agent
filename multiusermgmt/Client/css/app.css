@@ -83,12 +83,16 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
   background: radial-gradient(circle at 15% 10%, #d7eee6 0, transparent 45%), radial-gradient(circle at 90% 90%, #dde9f2 0, transparent 40%), var(--paper);
 }
 .auth-card {
-  width: min(440px, 100%); display: grid; gap: 1.1rem; padding: 2rem;
+  width: min(560px, 100%); display: grid; gap: 1.1rem; padding: 2rem;
   background: var(--card); border-radius: 20px; box-shadow: var(--shadow);
 }
-.auth-brand { display: flex; flex-direction: column; gap: .5rem; align-items: center; text-align: center; }
+.auth-brand { display: flex; flex-direction: column; gap: .5rem; align-items: center; text-align: center; container-type: inline-size; }
 .auth-logo { width: min(280px, 85%); height: auto; }
 .auth-brand h1 { margin: 0; font-size: 1.35rem; text-wrap: balance; }
+/* One line at any width: as large as the card allows (the headline is ~19.8em wide), at most 1.5rem. */
+@supports (font-size: 1cqi) {
+  .auth-brand h1 { font-size: min(1.5rem, 4.95cqi); white-space: nowrap; letter-spacing: .01em; }
+}
 .auth-brand p { margin: .1rem 0 0; color: var(--muted); font-size: .9rem; }
 .auth-brand .auth-tagline { margin-top: .35rem; font-size: .88rem; line-height: 1.6; text-wrap: balance; }
 .auth-tagline strong { color: var(--brand-2); font-weight: 700; }
@@ -274,7 +278,8 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
   .menu-short { display: inline; }
   .menu-item { justify-content: center; gap: .35rem; min-height: 42px; padding: .4rem .5rem; font-size: .88rem; white-space: nowrap; }
   .content { padding: 1rem .85rem max(1rem, env(safe-area-inset-bottom)); }
-  .auth-card { padding: 1.4rem; }
+  .auth-page { padding-inline: .75rem; }
+  .auth-card { padding: 1.4rem 1.1rem; }
   .terminal { min-height: 0; border-radius: 10px; }
   .panel-console { gap: .7rem; }
   .term-user { grid-template-columns: 1fr; gap: .15rem; }
