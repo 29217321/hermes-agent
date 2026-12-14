@@ -79,6 +79,7 @@ cd ~/hermes-mum/multiusermgmt
 | Agent 数据目录 | 创建 `AGENT_DATA_ROOT`（默认 `~/multiusermgmt_data`，权限 700） |
 | HTTPS 证书 | 询问证书（完整证书链）和私钥的位置，默认与 BackendService 相同：`/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem` 和 `privkey.pem`（输入 `off` 则不用 HTTPS）；检查有效期、私钥与证书是否匹配；用 ACL 让服务用户能读取证书，并安装 certbot 续期 hook 保证续期后仍可读取；检查 certbot 是否已定时续期（没有时添加 cron）、`--standalone` 续期所需的 80 端口是否空闲；询问用户访问的地址（默认 `https://<证书域名>/AgentService`）。写入 `TLS_MODE=files`、`TLS_CERT_FILE`、`TLS_KEY_FILE`、`HTTP_PORT=0`、`PUBLIC_BASE_URL`，详见第 5 节 |
 | 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
+| 微信与 QQ 登录 | 打印需要到腾讯平台登记的回调域名（微信）和回调地址（QQ）；逐项询问微信网站应用、微信服务号（可选）、QQ 互联的 AppID 和密钥（密钥不回显，回车保留，`-` 关闭）；检查 AppID 格式，并用微信接口校验 AppID 与 AppSecret 是否匹配。写入 `WECHAT_*`、`QQ_*`，详见第 6 节 |
 | 端口与防火墙 | 服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；ufw 已启用时放行这些端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行放行 |
 | 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 11 张表；创建或更新角色和库（`DATABASE_URL` 在最后写入 `.env`），执行 `sql/01`–`07`（均可重复执行），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留；标准输入不是终端时（如 `./init.sh </dev/null`）不提问，保留可用的数据库或使用默认值并随机生成密码 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
@@ -309,13 +310,15 @@ PORT=8080
 
 ### 6. 微信与 QQ 登录
 
+`./init.sh` 会逐项询问下面的 AppID 和密钥（密钥不回显，回车保留已保存的值，AppID 输入 `-` 关闭该登录方式），打印需要到腾讯平台登记的回调域名和地址，并用微信接口实际校验 AppID 与 AppSecret 是否匹配。以下以 `PUBLIC_BASE_URL=https://cloudtools.ltd/AgentService` 为例：
+
 | 登录方式 | 在平台上的配置 | `.env` |
 |---|---|---|
-| 微信扫码（电脑浏览器） | 微信开放平台“网站应用”，授权回调域填写 `agents.example.com` | `WECHAT_APP_ID`、`WECHAT_APP_SECRET` |
-| 微信内打开页面（可选） | 已认证服务号的“网页授权域名”填写同一域名 | `WECHAT_MP_APP_ID`、`WECHAT_MP_APP_SECRET` |
-| QQ | QQ 互联网站应用，回调地址 `https://agents.example.com/api/auth/sso/qq/callback` | `QQ_APP_ID`、`QQ_APP_KEY` |
+| 微信扫码（电脑浏览器） | 微信开放平台（open.weixin.qq.com）“网站应用”，授权回调域填写 `cloudtools.ltd` | `WECHAT_APP_ID`、`WECHAT_APP_SECRET` |
+| 微信内打开页面（可选） | 已认证服务号（mp.weixin.qq.com）“网页授权域名”填写同一域名 | `WECHAT_MP_APP_ID`、`WECHAT_MP_APP_SECRET` |
+| QQ | QQ 互联（connect.qq.com）网站应用，回调地址 `https://cloudtools.ltd/AgentService/api/auth/sso/qq/callback` | `QQ_APP_ID`、`QQ_APP_KEY` |
 
-微信网站应用的回调地址是 `https://agents.example.com/api/auth/sso/wechat/callback`，服务号网页授权使用同一个地址。
+微信只校验回调的域名，实际回调地址是 `https://cloudtools.ltd/AgentService/api/auth/sso/wechat/callback`，服务号网页授权使用同一个地址。域名需已完成 ICP 备案，网站应用和 QQ 互联应用都要先通过腾讯的审核才能使用。
 
 未配置的登录方式，在登录页显示为不可点击。服务端在回调中用第三方访问令牌换取用户的 openid、unionid、昵称和头像，然后签发本系统自己的登录状态。**第三方访问令牌不会写入数据库**，用户在本系统中的权限只由本系统的会话决定。
 

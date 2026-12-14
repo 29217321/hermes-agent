@@ -38,6 +38,9 @@ Commands (one per run)
                 465, user and sender root@cloudtools.ltd, its password) and signs in once to check it;
                 SMTP_STARTTLS, VERIFICATION_CODE_TTL_MINUTES and VERIFICATION_RESEND_SECONDS keep their
                 defaults (true, 15, 60).
+                Asks for the WeChat (website app; optionally a service account) and QQ Connect app IDs and
+                secrets, prints the callback domain / address to register with Tencent and checks the
+                WeChat secret against WeChat's API ('-' turns a provider off).
                 Only when every check passes does it write Server/.env, as its last step, and then start
                 (or restart) the web service and print the addresses and ports it listens on; otherwise it
                 lists what to fix and changes neither.
@@ -55,7 +58,7 @@ Commands (one per run)
                 certificate yet, /etc/cron.d/hermes-mum-certbot-renew;
                 ~/.config/systemd/user/hermes-mum.service; last, once every check passed:
                 Server/.env (created from .env.example; only missing keys are added, DATABASE_URL,
-                AGENT_BASE_IMAGE, the TLS_* / HTTP_PORT / PUBLIC_BASE_URL and SMTP_* answers are set) and the
+                AGENT_BASE_IMAGE, the TLS_* / HTTP_PORT / PUBLIC_BASE_URL, SMTP_* and WECHAT_* / QQ_* answers are set) and the
                 service (enabled, started or restarted);
                 ~/.ssh/hermes_nodes (the master's SSH key for slaves).
 
@@ -842,6 +845,83 @@ PY
   fi
 }
 
+# Sign-in with WeChat and QQ (sso.py): asks for each app's ID and secret, prints the callback addresses to
+# register with Tencent, and checks what can be checked without a user (ID formats; a WeChat ID and secret are
+# tried against WeChat's token API with a dummy code, which tells a bad secret from a bad code).
+# An empty ID leaves that provider off: its button on the login page stays disabled.
+sso_check_wechat() {  # $1 label, $2 app id, $3 secret
+  local out code
+  out="$(WX_APPID="$2" WX_SECRET="$3" python3 - 2>&1 <<'PY'
+import json, os, urllib.parse, urllib.request
+query = urllib.parse.urlencode({"appid": os.environ["WX_APPID"], "secret": os.environ["WX_SECRET"],
+                                "code": "init-sh-check", "grant_type": "authorization_code"})
+try:
+    with urllib.request.urlopen("https://api.weixin.qq.com/sns/oauth2/access_token?" + query, timeout=10) as r:
+        data = json.load(r)
+except Exception as exc:
+    print(f"unreachable {type(exc).__name__}: {exc}")
+else:
+    print(data.get("errcode", 0), data.get("errmsg", ""))
+PY
+  )" || true
+  code="${out%% *}"
+  case "$code" in
+    40029|40163) ok "$1: WeChat accepts AppID $2 and its secret" ;;
+    40013) bad "$1: WeChat does not know AppID $2"; todo "$ME runs ./init.sh again with the AppID shown on open.weixin.qq.com / mp.weixin.qq.com" ;;
+    40125|40001|41004) bad "$1: WeChat rejects the AppSecret of $2"; todo "$ME resets the AppSecret on the WeChat platform and runs ./init.sh again" ;;
+    unreachable) warn "$1: could not reach api.weixin.qq.com to check the secret (${out#unreachable })" ;;
+    *) warn "$1: WeChat answered '$out'; the secret is checked again at the first sign-in" ;;
+  esac
+}
+
+sso_app() {  # kind label id_key secret_key id_pattern
+  local kind="$1" label="$2" id_key="$3" secret_key="$4" id_re="$5" id secret saved_secret answer
+  id="$(env_value "$id_key")"; saved_secret="$(env_value "$secret_key")"; secret="$saved_secret"
+  if [ "$CHECK_ONLY" = 0 ] && [ "$INTERACTIVE" = 1 ]; then
+    info "$label"
+    answer="$(ask "  $id_key (Enter keeps it, '-' = turn off)" "${id:--}")"
+    if [ "$answer" = "-" ]; then id=""; else id="$answer"; fi
+    if [ -n "$id" ]; then
+      answer=""
+      read -r -s -p "      $secret_key${saved_secret:+ (Enter keeps the saved one)}: " answer </dev/tty || true; echo
+      secret="${answer:-$saved_secret}"
+    else
+      secret=""
+    fi
+    [ "$(env_value "$id_key")" = "$id" ] || env_stage "$id_key" "$id"
+    [ "$(env_value "$secret_key")" = "$secret" ] || env_stage "$secret_key" "$secret"
+  fi
+  if [ -z "$id" ] && [ -z "$secret" ]; then info "$label: off (its login button stays disabled)"; return 0; fi
+  if [ -z "$id" ] || [ -z "$secret" ]; then
+    bad "$label: $id_key and $secret_key go together, but one is empty"
+    todo "$ME runs ./init.sh again and enters both (or '-' to turn it off)"; return 0
+  fi
+  if ! [[ "$id" =~ $id_re ]]; then
+    bad "$label: '$id' does not look like a $id_key"
+    todo "$ME runs ./init.sh again with the ID from the Tencent console"; return 0
+  fi
+  case "$kind" in
+    wechat) sso_check_wechat "$label" "$id" "$secret" ;;
+    qq) ok "$label: AppID $id (QQ checks the AppKey at the first sign-in)" ;;
+  esac
+}
+
+step_sso() {
+  section "WeChat and QQ sign-in"
+  local base host
+  base="$(env_value PUBLIC_BASE_URL)"; host="${base#*://}"; host="${host%%[:/]*}"
+  if [[ "$base" != https://* ]]; then
+    warn "PUBLIC_BASE_URL is $base: WeChat and QQ only call back to an https:// address with a registered domain"
+  fi
+  info "Register these with Tencent (the domain must have ICP filing):"
+  info "  WeChat (open platform website app and official account): authorization callback domain = $host"
+  info "  QQ Connect website app: callback = $base/api/auth/sso/qq/callback"
+  sso_app wechat "WeChat QR-code login (open.weixin.qq.com, website app)" WECHAT_APP_ID WECHAT_APP_SECRET '^wx[0-9a-f]{16}$'
+  sso_app wechat "WeChat login inside WeChat (mp.weixin.qq.com, verified service account; optional)" \
+    WECHAT_MP_APP_ID WECHAT_MP_APP_SECRET '^wx[0-9a-f]{16}$'
+  sso_app qq "QQ login (connect.qq.com, website app)" QQ_APP_ID QQ_APP_KEY '^[0-9]{6,12}$'
+}
+
 # The certbot deploy hook (TLS_HOOK): certbot runs it as root after every renewal. @USER@, @CERT@, @KEY@ and
 # @FRONT@ are filled in by tls_hook_script.
 # shellcheck disable=SC2016  # the $-expressions are the hook's own, expanded when certbot runs it
@@ -1455,6 +1535,7 @@ cmd_setup_master() {
   step_data_root
   step_tls
   step_smtp
+  step_sso
   step_ports
   step_database
   step_write_env
