@@ -86,16 +86,21 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
   width: min(560px, 100%); display: grid; gap: 1.1rem; padding: 2rem;
   background: var(--card); border-radius: 20px; box-shadow: var(--shadow);
 }
-.auth-brand { display: flex; flex-direction: column; gap: .5rem; align-items: center; text-align: center; container-type: inline-size; }
+.auth-brand { display: flex; flex-direction: column; gap: .5rem; align-items: center; text-align: center; }
 .auth-logo { width: min(280px, 85%); height: auto; }
-.auth-brand h1 { margin: 0; font-size: 1.35rem; text-wrap: balance; }
-/* One line at any width: as large as the card allows (the headline is ~19.8em wide), at most 1.5rem. */
-@supports (font-size: 1cqi) {
-  .auth-brand h1 { font-size: min(1.5rem, 4.95cqi); white-space: nowrap; letter-spacing: .01em; }
+/* Headline: always one line. On phones the card's text width is about 100vw - 60px and the headline is
+   ~19.8em wide, so dividing by 21.5 leaves ~8% for fonts that set it wider (e.g. iOS PingFang).
+   Viewport units only: no container queries, so older WebViews (WeChat, iOS < 16) get it right too. */
+.auth-brand h1 {
+  margin: 0; white-space: nowrap; font-weight: 600; letter-spacing: .01em; color: var(--brand);
+  font-size: min(1.375rem, calc((100vw - 64px) / 21.5));
 }
 .auth-brand p { margin: .1rem 0 0; color: var(--muted); font-size: .9rem; }
-.auth-brand .auth-tagline { margin-top: .35rem; font-size: .88rem; line-height: 1.6; text-wrap: balance; }
-.auth-tagline strong { color: var(--brand-2); font-weight: 700; }
+/* Supporting line: one even style under the headline, two balanced lines at most. */
+.auth-brand .auth-tagline {
+  margin: .45rem auto 0; max-width: 30em; line-height: 1.7; color: var(--muted); text-wrap: balance;
+  font-size: clamp(12px, calc((100vw - 64px) / 25), .9rem);  /* ~85% of the headline, so it stays secondary */
+}
 .auth-title { margin: 0; font-size: 1.2rem; }
 .auth-tabs { display: grid; grid-template-columns: 1fr 1fr; background: #edf2f0; border-radius: 12px; padding: 4px; }
 .auth-tab { text-align: center; padding: .55rem; border-radius: 9px; color: var(--muted); font-weight: 600; text-decoration: none; }
