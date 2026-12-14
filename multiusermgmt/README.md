@@ -421,7 +421,7 @@ PORT=8080
 | 删除 Agent（详情页右上角“删除”，需两次确认，第二次输入 Agent 名称） | `DELETE /api/agents/{id}`，请求体 `{"confirm_name": "<Agent 名称>"}` |
 | 配置后端大模型（创建页可选；详情页右上角“模型配置”） | `POST /api/agents` 的 `model_config` 字段；`GET`、`PUT`、`DELETE /api/agents/{id}/model-config` |
 | 调整 Hermes 运行参数与身份设定（SOUL.md） | 可设置项及其类型、范围：`GET /api/agents/settings-schema`；`POST /api/agents` 的 `settings`、`soul` 字段；`GET`、`PUT`、`DELETE /api/agents/{id}/settings` |
-| 开始新对话（让新的身份设定立即生效） | `POST /api/agents/{id}/console/new-session`；或 `PUT .../settings` 时带 `"new_session": true` |
+| 开始新话题（让新的身份设定立即生效） | `POST /api/agents/{id}/console/new-session`；或 `PUT .../settings` 时带 `"new_session": true` |
 | 平台容量 | 所有主机都已满、排空或不可达时，`POST /api/agents` 返回 503（`no_capacity`），不扣费 |
 | 账户信息 | `GET /api/account`（用户 ID、邮箱、余额、登录方式），`GET /api/account/billing`（账单分页） |
 
@@ -434,7 +434,7 @@ PORT=8080
        ──POST …/console/channels/{channel}──▶
 ```
 
-- **任务不随窗口关闭而中断：** 已提交的任务在容器里一直执行到结束；关闭页面、断网、切换设备都不影响。再次打开时，`session/load` 回放整段对话，重新显示尚未回答的确认请求，并继续显示仍在执行的任务的输出。服务端在 `agents.acp_session_id` 中记住这个会话；“新对话”按钮（`POST /api/agents/{id}/console/new-session`）会清空它，下次连接时新建会话。
+- **任务不随窗口关闭而中断：** 已提交的任务在容器里一直执行到结束；关闭页面、断网、切换设备都不影响。再次打开时，`session/load` 回放整段对话，重新显示尚未回答的确认请求，并继续显示仍在执行的任务的输出。服务端在 `agents.acp_session_id` 中记住这个会话；“开始新话题”按钮（`POST /api/agents/{id}/console/new-session`）在当前连接上新建一个会话并记住它；之前的会话仍保存在智能体的历史中。
 - **协议：** [ACP（Agent Client Protocol）](https://agentclientprotocol.com) 是编辑器与智能体之间的公开标准，Hermes 自带实现（`hermes acp`，需要 Hermes 的 `acp` 可选组件，`init.sh` 会检查并安装）。页面能看到流式输出的回答、思考过程、工具调用及其状态、计划和上下文占用；危险操作以确认卡片显示，由用户点选。“停止”按钮发送 `session/cancel`。
 - **没有命令行入口（`Server/acp_console.py` 的 `AcpGuard`）：**
   - 浏览器只能使用对话所需的方法：`initialize`、`session/new`、`session/load`、`session/resume`、`session/prompt`、`session/cancel`，以及回答确认请求。切换模型、改配置、分叉会话等其他方法一律拒绝。

@@ -31,8 +31,8 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   const usage = h('span', { class: 'term-usage', hidden: true });
   const newChat = h('button', {
     class: 'term-bar-btn', type: 'button',
-    title: '开始一段新的对话：清空窗口，智能体从头开始这次对话。之前的对话仍保存在智能体的历史中，长期记忆不受影响。',
-  }, '新建对话');
+    title: '开始新话题：清空窗口，智能体不再带着之前的对话上下文回答。之前的对话仍保存在智能体的历史中，长期记忆不受影响。',
+  }, '开始新话题');
   const input = h('textarea', {
     class: 'term-input', rows: 1, spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off',
     placeholder: '输入问题或指令，Enter 发送，Shift+Enter 换行', 'aria-label': '发送给智能体的内容',
@@ -206,7 +206,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
       if (link) link.channel = message.params?.channel ?? null;
       onReady(message.params?.sessionId ?? null).catch((error) => notice(`连接失败：${error.message}`, 'term-error'));
     } else if (message.method === 'session/update') {
-      // A task of the previous session may still be streaming after "新建对话"; it is not this conversation.
+      // A task of the previous session may still be streaming after "开始新话题"; it is not this conversation.
       if (message.params?.sessionId && sessionId && message.params.sessionId !== sessionId) return;
       UPDATES[message.params?.update?.sessionUpdate]?.(message.params.update);
     } else if (message.method === 'session/request_permission' && message.id !== undefined) {
@@ -312,7 +312,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     output.replaceChildren();
     userPre = null;
     block = null;
-    notice('已开始新的对话。之前的对话仍保存在智能体的历史中，长期记忆不受影响。');
+    notice('已开始新话题。之前的对话仍保存在智能体的历史中，长期记忆不受影响。');
     if (!form.hidden) input.focus();
   }
 
