@@ -90,6 +90,16 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .auth-logo { width: min(280px, 85%); height: auto; }
 .auth-brand h1 { margin: 0; font-size: 1.35rem; }
 .auth-brand p { margin: .1rem 0 0; color: var(--muted); font-size: .9rem; }
+.auth-tagline { display: flex; flex-direction: column; align-items: center; gap: .3rem; margin-top: .45rem; }
+.auth-brand .auth-tagline p { margin: 0; text-wrap: balance; }
+.auth-brand .tagline-lead { color: var(--brand); font-size: 1rem; font-weight: 600; letter-spacing: .02em; }
+.auth-brand .tagline-body { color: var(--muted); font-size: .88rem; line-height: 1.55; }
+.tagline-body span { display: inline-block; }  /* wraps only between the two clauses */
+.auth-brand .tagline-badge { margin-top: .2rem; }
+.tagline-badge span {
+  display: inline-block; padding: .22rem .8rem; border-radius: 999px; background: rgba(25, 165, 127, .12);
+  color: var(--brand-2); font-size: .82rem; font-weight: 700; letter-spacing: .08em;
+}
 .auth-title { margin: 0; font-size: 1.2rem; }
 .auth-tabs { display: grid; grid-template-columns: 1fr 1fr; background: #edf2f0; border-radius: 12px; padding: 4px; }
 .auth-tab { text-align: center; padding: .55rem; border-radius: 9px; color: var(--muted); font-weight: 600; text-decoration: none; }
