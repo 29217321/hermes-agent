@@ -46,6 +46,20 @@ _CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'
         "base-uri 'none'; form-action 'self'")
 
 
+async def _check_schema(pool: AsyncConnectionPool) -> None:
+    """Refuse to start on tables of an older layout (e.g. one container per agent): every agent request
+    would fail with a 500. CREATE TABLE IF NOT EXISTS in sql/01_schema.sql cannot change existing tables."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """SELECT count(*) AS n FROM information_schema.columns WHERE table_schema = 'public' AND
+                ((table_name = 'agents' AND column_name = 'profile') OR
+                 (table_name = 'user_containers' AND column_name = 'container_name'))""")
+        current = (await cur.fetchone())["n"] == 2
+    if not current:
+        raise RuntimeError("the database tables are missing or from an older version of multiusermgmt: "
+                           "run ./init.sh (it offers to recreate them)")
+
+
 def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None = None,
                http_client: httpx.AsyncClient | None = None, mailer: Mailer | None = None) -> FastAPI:
     settings = settings or load_settings()
@@ -55,6 +69,11 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
         pool = AsyncConnectionPool(settings.database_url, min_size=1, max_size=10, open=False,
                                    kwargs={"row_factory": dict_row}, name="multiusermgmt")
         await pool.open(wait=True, timeout=15)
+        try:
+            await _check_schema(pool)
+        except BaseException:
+            await pool.close()
+            raise
         app.state.pool = pool
         app.state.http = http_client or httpx.AsyncClient(timeout=10, follow_redirects=False)
         # In the background: stopping revived containers can take a while and must not delay start-up.

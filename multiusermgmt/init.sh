@@ -718,6 +718,17 @@ step_postgres_server() {
 # From /: the postgres user cannot enter this user's home directory.
 psql_su() { (cd / && sudo -u postgres psql -v ON_ERROR_STOP=1 -qtA "$@"); }
 
+# The agent containers on this host belong to the database whose agents are being deleted.
+remove_agent_containers() {
+  local old root
+  if command -v podman >/dev/null; then
+    mapfile -t old < <(podman ps -aq --filter label=io.hermes.multiusermgmt.managed=true 2>/dev/null)
+    if [ "${#old[@]}" -gt 0 ]; then podman rm -f -t 5 "${old[@]}" >/dev/null && info "removed ${#old[@]} agent container(s) on this host"; fi
+  fi
+  root="$(env_value AGENT_DATA_ROOT)"; root="${root:-$DATA_ROOT_DEFAULT}"
+  info "their data under $root/users/ is no longer used; delete it with: podman unshare rm -rf ${root/#\~/$HOME}/users"
+}
+
 SERVICE_MODULES="fastapi, uvicorn, psycopg, psycopg_pool, podman, jwt, cryptography, acme"
 modules_import() { (cd "$SERVER_DIR" && "$VENV/bin/python" -c "import $SERVICE_MODULES") >/dev/null 2>&1; }
 import_error() { (cd "$SERVER_DIR" && "$VENV/bin/python" -c "import $SERVICE_MODULES") 2>&1 | tail -n1 || true; }
@@ -1218,9 +1229,15 @@ step_database() {
 
   KEEP_DB=0
   DB_PENDING=0
+  RESET_DB=""
   if db_works "$DB_URL"; then
     ok "Server/.env connects: database '$(url_part db)' as user '$(url_part user)'"
-    if [ "$CHECK_ONLY" = 1 ] || [[ "$(ask "Keep this database? (y/n)" y)" =~ ^[Yy] ]]; then KEEP_DB=1; fi
+    if [ "$CHECK_ONLY" = 1 ] || [[ "$(ask "Keep this database and its data? (y/n)" y)" =~ ^[Yy] ]]; then
+      KEEP_DB=1
+    elif [[ "$(ask "Delete ALL data in '$(url_part db)' (users, agents, billing) and start empty? n: only configure the database again (y/n)" n)" =~ ^[Yy] ]]; then
+      RESET_DB="$(url_part db)"
+      info "'$RESET_DB' is deleted and created again empty if you keep its name below; its agent containers on this host are removed"
+    fi
   elif [ "$CHECK_ONLY" = 1 ] && [ "$SUDO_STATE" != no ]; then
     pending "create the database: it asks for its name, user and password (uses sudo for 'sudo -u postgres psql')"
     DB_PENDING=1
@@ -1257,6 +1274,14 @@ step_database() {
       owner="$(psql_su -v db="$DB_NAME" <<<"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :'db'" || true)"
       if [ -n "$owner" ] && [ "$owner" != "$DB_ROLE" ]; then
         bad "database $DB_NAME already exists and belongs to '$owner', not '$DB_ROLE': choose another name"; return 1
+      fi
+      if [ -n "$owner" ] && [ "$DB_NAME" = "$RESET_DB" ]; then
+        # WITH (FORCE): the running service's connections are closed first (PostgreSQL 13+).
+        psql_su -v db="$DB_NAME" <<<"SELECT format('DROP DATABASE %I WITH (FORCE)', :'db') \gexec" || return 1
+        remove_agent_containers
+        info "deleted database $DB_NAME and all its data"
+      elif [ -n "$owner" ]; then
+        info "database $DB_NAME exists: its tables and data are kept"
       fi
       if [ -n "$(psql_su -v role="$DB_ROLE" <<<"SELECT 1 FROM pg_roles WHERE rolname = :'role'" || true)" ]; then
         info "role $DB_ROLE exists: its password is set to the one given now"
@@ -1301,11 +1326,7 @@ SQL
     drop_legacy_agents() {
       psql "$DB_URL" -v ON_ERROR_STOP=1 -q -c "BEGIN; DROP TABLE IF EXISTS agent_messages, agent_settings,
             agent_model_configs, billing_records, agents, user_containers CASCADE; COMMIT;" >/dev/null || return 1
-      if command -v podman >/dev/null; then
-        mapfile -t old < <(podman ps -aq --filter label=io.hermes.multiusermgmt.managed=true 2>/dev/null)
-        if [ "${#old[@]}" -gt 0 ]; then podman rm -f -t 5 "${old[@]}" >/dev/null && info "removed ${#old[@]} old agent container(s) on this host"; fi
-      fi
-      info "old agent data under \$AGENT_DATA_ROOT/users/*/agents/ is no longer used; remove it with: podman unshare rm -rf <AGENT_DATA_ROOT>/users/*/agents"
+      remove_agent_containers
       apply_schema
     }
     if legacy_agents; then

@@ -265,6 +265,20 @@ def test_deleting_an_agent_removes_its_profile_and_the_last_one_the_container_af
     assert fresh["container_name"] != container  # a new container, not the removed one's name
 
 
+def test_the_service_does_not_start_on_tables_of_an_older_layout(env):
+    with psycopg.connect(env.database_url) as conn:
+        conn.execute("ALTER TABLE agents RENAME COLUMN profile TO container_name")  # one container per agent
+        conn.commit()
+    try:
+        with pytest.raises(RuntimeError, match="run ./init.sh"):
+            with TestClient(create_app(env.settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)):
+                pass
+    finally:
+        with psycopg.connect(env.database_url) as conn:
+            conn.execute("ALTER TABLE agents RENAME COLUMN container_name TO profile")
+            conn.commit()
+
+
 def test_pause_is_rolled_back_when_podman_is_unreachable(env):
     c, auth = env.client, register_and_verify(env)
     agent_id = c.post("/api/agents", json={"name": "a"}, headers=auth).json()["id"]
