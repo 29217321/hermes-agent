@@ -31,12 +31,9 @@ function field(label, input, hint) {
 function brand() {
   return h('header', { class: 'auth-brand' },
     h('img', { class: 'auth-logo', src: 'icons/icon_full.png', alt: '唐狗 Tang Gou', width: 960, height: 451 }),
-    h('div', {}, h('h1', {}, '您的云端智能体服务平台'),
-      h('div', { class: 'auth-tagline' },
-        h('p', { class: 'tagline-lead' }, '您的专属 AI 助理，常驻云端、安全隔离。'),
-        h('p', { class: 'tagline-body' }, h('span', {}, '随时随地用手机或任意设备交代一句，'),
-          h('span', {}, '它就开始在云端工作。')),
-        h('p', { class: 'tagline-badge' }, h('span', {}, '24 小时在线，从不下班')))));
+    h('div', {}, h('h1', {}, '您的专属 AI 智能体，常驻云端、安全隔离。'),
+      h('p', { class: 'auth-tagline' }, h('strong', {}, '24 小时在线，从不下班：'),
+        '随时随地用手机或任意设备交代一句，它就开始在云端工作。')));
 }
 
 function tabs(active) {

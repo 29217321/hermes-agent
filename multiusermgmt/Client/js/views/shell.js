@@ -42,8 +42,10 @@ export function renderShell(root, route) {
 
   root.replaceChildren(h('div', { class: 'shell' },
     h('header', { class: 'topbar' },
-      h('a', { class: 'topbar-brand', href: '#/app/agents', 'aria-label': 'Tang Gou（唐狗）智能体平台' },
-        h('img', { src: 'icons/icon-192.png', alt: '', width: 32, height: 32 }), h('span', {}, 'Tang Gou（唐狗）智能体平台')),
+      h('a', { class: 'topbar-brand', href: '#/app/agents', 'aria-label': 'Tang Gou（唐狗）您的云端智能体' },
+        h('img', { src: 'icons/icon-192.png', alt: '', width: 32, height: 32 }),
+        h('span', { class: 'brand-text' }, h('span', { class: 'brand-name' }, 'Tang Gou（唐狗）'),
+          h('span', { class: 'brand-sub' }, '您的云端智能体'))),
       h('div', { class: 'topbar-actions' },
         installButton(),
         h('span', { class: 'user-chip', title: session.user?.email ?? '' }, session.user?.display_name ?? ''),
