@@ -1586,9 +1586,8 @@ def test_data_helper_scripts_create_and_remove_one_users_directory(tmp_path):
 
 
 def test_listing_a_users_containers_sends_podman_every_label_filter():
-    from types import SimpleNamespace
-
     from podman.api import prepare_filters
+    from podman.domain.containers import Container
 
     sent = []
 
@@ -1597,15 +1596,16 @@ def test_listing_a_users_containers_sends_podman_every_label_filter():
             @staticmethod
             def list(all, filters):
                 sent.append(json.loads(prepare_filters(filters)))  # what reaches the Podman API
-                return [SimpleNamespace(id="c1", name="hermes-x", status="running",
-                                        labels={"io.hermes.multiusermgmt.owner": OWNER_UUID})]
+                # podman-py's own model, with what the libpod list endpoint returns (State is a string there).
+                return [Container(attrs={"Id": "c1", "Names": ["hermes-x"], "State": "running",
+                                         "Labels": {"io.hermes.multiusermgmt.owner": OWNER_UUID}})]
 
         def close(self):
             pass
 
     settings = Settings(database_url="unused", jwt_secret="t" * 48)
     runtime = PodmanRuntime(settings, client_factory=lambda host: FakeClient())
-    assert [c.name for c in runtime.list_containers("local", OWNER_UUID)] == ["hermes-x"]
+    assert [(c.name, c.state) for c in runtime.list_containers("local", OWNER_UUID)] == [("hermes-x", "running")]
     assert sent == [{"label": ["io.hermes.multiusermgmt.managed=true", f"io.hermes.multiusermgmt.owner={OWNER_UUID}"]}]
 
 

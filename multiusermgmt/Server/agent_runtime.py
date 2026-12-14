@@ -342,6 +342,15 @@ def acp_command(profile: str) -> list[str]:
     return ["hermes", "-p", profile, "acp"]
 
 
+def _listed_state(attrs: dict) -> str:
+    """A listed container's state. The libpod list gives ``State`` as a string ("running"), where an inspect
+    gives an object; podman-py's ``Container.status`` only reads the latter (and raises TypeError here)."""
+    state = attrs.get("State")
+    if isinstance(state, dict):
+        state = state.get("Status")
+    return state if isinstance(state, str) and state else "unknown"
+
+
 def _labels(spec: ContainerSpec) -> dict[str, str]:
     return {LABEL_MANAGED: "true", LABEL_OWNER: spec.owner_id}
 
@@ -704,7 +713,7 @@ class PodmanRuntime:
         with self._client(host) as client:
             # A list, not {"label": labels}: podman-py stringifies a dict's list value into one bogus label.
             containers = client.containers.list(all=True, filters=[f"label={label}" for label in labels])
-            return [ContainerInfo(id=c.id, name=c.name, state=c.status, owner_id=c.labels.get(LABEL_OWNER))
+            return [ContainerInfo(id=c.id, name=c.name, state=_listed_state(c.attrs), owner_id=c.labels.get(LABEL_OWNER))
                     for c in containers]
 
     def ensure_running(self, host: str, container_name: str) -> None:
