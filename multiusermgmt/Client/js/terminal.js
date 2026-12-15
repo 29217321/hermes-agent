@@ -49,9 +49,11 @@ export function createTerminal(agent, { readOnly = false, showKeys = false } = {
   const input = h('textarea', {
     class: 'term-input', rows: 1, spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off',
     placeholder: '输入问题或指令，Enter 发送，Shift+Enter 换行', 'aria-label': '发送给智能体的内容',
+    enterkeyhint: 'send',
   });
-  // Shown on touch screens only (CSS): there Enter on the soft keyboard may insert a line break.
-  const send = h('button', { class: 'term-send', type: 'submit', title: '发送', 'aria-label': '发送' }, '↵');
+  // Always shown: the obvious way to submit, also where Enter on a soft keyboard only adds a line break.
+  const send = h('button', { class: 'btn btn-primary btn-small term-send', type: 'submit',
+    title: '发送（Enter）；输入为空时相当于按回车，确认菜单中的当前选项' }, '发送');
   const form = h('form', { class: 'term-inputline' }, h('span', { class: 'term-prompt', 'aria-hidden': 'true' }, '❯'), input, send);
   // Optional (配置智能体 → 控制台窗口): moving through and answering Hermes' menus without a keyboard.
   const keyButton = (label, key, title) => h('button', {

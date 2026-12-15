@@ -295,12 +295,7 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 }
 .term-input:focus { outline: none; box-shadow: none; }
 .term-input::placeholder { color: #5d7d74; }
-/* Touch screens: a send button, since Enter on a soft keyboard may only insert a line break. */
-.term-send {
-  display: none; flex: none; width: 2.4rem; height: 2.4rem; border: 0; border-radius: 50%;
-  background: #1f6f57; color: #fff; font-size: 1.1rem; cursor: pointer;
-}
-@media (pointer: coarse) { .term-send { display: inline-grid; place-items: center; } }
+.term-send { flex: none; align-self: flex-end; min-width: 4.2rem; }
 
 /* ---------- Account ---------- */
 .info-grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
