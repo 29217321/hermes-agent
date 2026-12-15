@@ -1,0 +1,62 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    The one AgentConnector program: WinUI 3 desktop UI, plus command-line mode
+    when started with arguments (see Program.cs).
+    "dotnet publish" produces a single self-contained AgentConnector.exe that
+    embeds the .NET runtime, all managed dependencies (ReadyToRun-compiled),
+    the Windows App SDK / WinUI 3 runtime and MsQuic.
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>AgentConnector</RootNamespace>
+    <AssemblyName>AgentConnector</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+
+    <!-- dotnet publish: one self-contained executable -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <!-- Precompile only our assemblies; the framework already ships precompiled. -->
+    <PublishReadyToRunComposite>false</PublishReadyToRunComposite>
+    <WindowsAppSdkVersion>2.7.2</WindowsAppSdkVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Only the WinUI component (pulls Foundation, InteractiveExperiences, Base),
+         not the full metapackage with AI/ML/Search/Widgets. -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="$(WindowsAppSdkVersion)" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.3231" />
+    <AssemblyMetadata Include="WindowsAppSdk" Value="$(WindowsAppSdkVersion)" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AgentConnector.Core\AgentConnector.Core.csproj" />
+  </ItemGroup>
+
+  <!--
+    The .NET 8 runtime pack marks msquic.dll DropFromSingleFile="true", so a
+    single-file publish silently leaves QUIC out (QuicConnection.IsSupported is
+    then false). Put it back into the bundle; it is extracted with the other
+    native libraries and System.Net.Quic loads it from there.
+  -->
+  <Target Name="BundleMsQuic" AfterTargets="ComputeResolvedFilesToPublishList" Condition="'$(PublishSingleFile)' == 'true'">
+    <ItemGroup>
+      <_MsQuicAsset Include="@(RuntimePackAsset)" Condition="'%(Filename)%(Extension)' == 'msquic.dll'" />
+      <ResolvedFileToPublish Remove="@(_MsQuicAsset)" />
+      <ResolvedFileToPublish Include="@(_MsQuicAsset)" RelativePath="msquic.dll" AssetType="native"
+                             CopyToPublishDirectory="PreserveNewest" DropFromSingleFile="false" ExcludeFromSingleFile="false" />
+    </ItemGroup>
+    <Error Condition="'@(_MsQuicAsset)' == ''" Text="msquic.dll not found in the runtime pack" />
+    <Message Importance="high" Text="Bundling msquic.dll into the single-file executable: @(_MsQuicAsset)" />
+  </Target>
+</Project>

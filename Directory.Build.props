@@ -1,0 +1,22 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>12</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- System.Net.Quic (MsQuic) is a preview API in .NET 8; it is final from .NET 9 on. -->
+    <EnablePreviewFeatures>true</EnablePreviewFeatures>
+    <Version>0.3.0</Version>
+    <Company>DesktopConnector</Company>
+    <Product>AgentConnector</Product>
+    <Deterministic>true</Deterministic>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- No git checkout here: build.ps1 passes a content hash of the sources. -->
+    <SourceHash Condition="'$(SourceHash)' == ''">unknown</SourceHash>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="BuildTime" Value="$([System.DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))" />
+    <AssemblyMetadata Include="SourceHash" Value="$(SourceHash)" />
+  </ItemGroup>
+</Project>
