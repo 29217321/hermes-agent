@@ -1,0 +1,28 @@
+# Example systemd unit. Copy the binary to /usr/local/bin and the PKI material to
+# /etc/desktopconnector (ca.key does not belong on the server).
+[Unit]
+Description=DesktopConnector file access server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=desktopconnector
+Group=desktopconnector
+WorkingDirectory=/etc/desktopconnector
+ExecStart=/usr/local/bin/desktopconnector serve \
+    -listen :443 \
+    -cert pki/server.crt -key pki/server.key -client-ca pki/ca.crt \
+    -jwt-pubkey jwt/jwt-signing.pub -jwt-issuer desktopconnector -jwt-max-ttl 12h \
+    -internal-listen 10.0.0.5:8780 -internal-token-file internal.token \
+    -log-format json
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
