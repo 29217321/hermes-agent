@@ -180,18 +180,27 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     output.replaceChildren();
     userPre = null;
     block = null;
+    sessionId = null;
     await call('initialize', {});
-    let loaded = false;
     if (remembered) {
       try {
         await call('session/load', { sessionId: remembered });
         sessionId = remembered;
-        loaded = true;
-      } catch {
-        notice('之前的对话无法恢复，已开始新的对话。');
+      } catch (error) {
+        // Never replace the conversation because loading failed (the gateway may still be starting): a new
+        // session here would become the remembered one and the earlier conversation would stay out of reach.
+        notice(`暂时无法载入之前的对话（${error.message}），稍后自动重试。如果想放弃它，可以点击“开始新话题”。`,
+          'term-error');
+        const current = link;
+        const delay = RETRY_DELAYS[Math.min(retries, RETRY_DELAYS.length - 1)];
+        retries += 1;
+        retryTimer = setTimeout(() => { if (link === current) current.abort.abort(); }, delay);
+        setBusy(false);
+        return;
       }
+    } else {
+      sessionId = (await call('session/new', {})).sessionId;
     }
-    if (!loaded) sessionId = (await call('session/new', {})).sessionId;
     if (!output.childElementCount) {
       notice(`已连接到智能体「${agent.name}」。输入问题或指令开始对话；关闭页面后，已提交的任务会继续在云端执行。`);
     }
@@ -307,8 +316,10 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   // A fresh Hermes session on the open connection (the server's guard lets session/new switch to it and
   // remembers it). Without a connection, the next one starts fresh: the server has forgotten the old one.
   async function startNewSession() {
-    if (!link?.channel || !sessionId) return;
+    if (!link?.channel) return;
+    clearTimeout(retryTimer);  // a pending retry of a failed load: this replaces that conversation
     sessionId = (await call('session/new', {})).sessionId;
+    retries = 0;
     output.replaceChildren();
     userPre = null;
     block = null;

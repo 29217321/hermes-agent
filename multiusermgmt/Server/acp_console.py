@@ -202,6 +202,8 @@ class AcpGuard:
             if method_called is None:
                 return routed
             result = message.get("result")
+            if "error" in message:
+                logger.warning("hermes acp answered %s with an error: %s", method_called, message["error"])
             if method_called == "session/new" and isinstance(result, dict) and isinstance(result.get("sessionId"), str):
                 self.session_id = routed.new_session_id = result["sessionId"]
             routed.to_browser.append({k: message[k] for k in ("jsonrpc", "id", "result", "error") if k in message})
