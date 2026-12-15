@@ -24,6 +24,7 @@ from psycopg_pool import AsyncConnectionPool
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 import agent_settings
+import connectors
 from agent_runtime import (AgentRuntime, ContainerMissing, ContainerSpec, ExecExit, ExecOutput, ProfileError,
                            RuntimeUnavailable, container_data_dir, hermes_console_command, model_env, profile_name)
 from agent_settings import SettingsError, load_agent_settings, save_agent_settings, settings_env
@@ -46,7 +47,7 @@ PROVISION_INTERRUPTED = "服务重启导致创建中断"
 STALE_PROVISIONING = timedelta(minutes=30)
 # An agent row with its user's container (NULL columns while the user has none).
 AGENT_SELECT = """SELECT a.id, a.user_id, a.name, a.status, a.profile, a.error, a.busy_since, a.created_at,
-                         a.updated_at, a.paused_at, a.console_session,
+                         a.updated_at, a.paused_at, a.console_session, a.show_console_keys,
                          c.id AS container_row, c.host, c.container_name, c.container_id, c.image, c.data_dir
                     FROM agents a LEFT JOIN user_containers c ON c.user_id = a.user_id"""
 # Counted against MAX_AGENTS_PER_USER: a paused agent keeps its profile, so it holds its slot.
@@ -95,7 +96,8 @@ def _agent_out(row: dict, container_state: str | None = None, model: dict | None
                     container_name=row["container_name"] or "", container_id=row["container_id"],
                     image=row["image"] or "", error=row["error"], busy=row["busy_since"] is not None,
                     created_at=row["created_at"], updated_at=row["updated_at"], paused_at=row["paused_at"],
-                    console_session=row["console_session"], model=_model_summary(model),
+                    console_session=row["console_session"], show_console_keys=row["show_console_keys"],
+                    model=_model_summary(model),
                     container_state=container_state)
 
 
@@ -415,10 +417,13 @@ async def resume_agent(agent_id: uuid.UUID, user: CurrentUserDep, settings: Sett
             if marked:
                 env = await _profile_env(conn, box, agent_id)
                 await run_in_threadpool(runtime.ensure_container, container_spec(agent))
-                # Serves the parked profile again, with settings saved while the container was unreachable.
+                # Serves the parked profile again, with settings and connectors saved while it was paused.
+                stored = await connectors.load_all(conn, box, agent_id)
                 try:
                     await run_in_threadpool(runtime.configure_profile, agent["host"], agent["container_name"],
                                             agent["profile"], env)
+                    await run_in_threadpool(runtime.write_connectors, agent["host"], agent["container_name"],
+                                            agent["profile"], *connectors.profile_files(agent["profile"], stored), [])
                 except ProfileError:
                     logger.warning("re-applying the settings of %s in %s failed", agent["profile"],
                                    agent["container_name"], exc_info=True)

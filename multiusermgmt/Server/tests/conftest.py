@@ -76,6 +76,7 @@ class FakeRuntime:
         self.profile_error: str | None = None  # configure_profile raises ProfileError(created=True)
         self.terminals: list[FakeTerminalProgram] = []
         self.resizes: list[tuple[str, int, int]] = []
+        self.connector_files: dict[tuple[str, str], tuple[str, str, list[str]]] = {}  # last write_connectors
 
     def _reach(self, host):
         if host in self.down:
@@ -158,6 +159,10 @@ class FakeRuntime:
         exec_id = f"exec-{len(self.terminals)}"
         self.resizes.append((exec_id, cols, rows))
         return exec_id, ours
+
+    def write_connectors(self, host, container_name, profile, data, skill, reset_state):
+        self._reach(host)
+        self.connector_files[(container_name, profile)] = (data, skill, reset_state)
 
     def resize_terminal(self, host, exec_id, cols, rows):
         self._reach(host)

@@ -36,6 +36,8 @@ FastAPI + uvicorn (Server/server.py)，内置 HTTPS 与 Let's Encrypt 自动证�
 | `Server/account_routes.py`、`billing.py` | 账户信息、登录方式的绑定与解绑、余额、账单流水（余额变动与账单记录在同一事务中写入） |
 | `Server/model_config.py`、`secretbox.py` | 每个 Agent 的后端大模型配置：读写数据库，访问 Token 用 AES-256-GCM 加密保存 |
 | `Server/agent_settings.py` | 每个 Agent 可调整的 Hermes 运行参数（白名单、类型校验）和身份设定 SOUL.md，以及交给容器的方式 |
+| `Server/connectors.py`、`connector_routes.py` | 连接器（本地电脑、百度网盘、QQ邮箱）：表单定义、校验、加密保存，写入智能体的 profile；交互窗口偏好 |
+| `Client/js/views/agent-config.js` | “配置智能体”对话框：连接器、模型参数、控制台窗口三个标签页 |
 | `Server/sql/` | 建库脚本 `00_create_database.sql`，表结构 `01_schema.sql`（可重复执行；没有升级脚本：表结构变化后清空数据库重建） |
 | `Server/tests/` | 后端测试：使用真实 PostgreSQL，Podman、SMTP、微信和 QQ 接口用替身代替 |
 | `Client/` | 无需构建的 HTML5 + JavaScript 模块、样式、PWA 清单、Service Worker 和图标 |
@@ -421,7 +423,9 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 | 旧版单条执行接口（保留给脚本使用，页面不再使用） | `GET /api/agents/{id}/messages` 读取历史；`POST /api/agents/{id}/messages` 以 NDJSON 流式返回输出 |
 | 暂停、恢复 Agent（详情页右上角“暂停”/“恢复”） | `POST /api/agents/{id}/pause`，`POST /api/agents/{id}/resume` |
 | 删除 Agent（详情页右上角“删除”，需两次确认，第二次输入 Agent 名称） | `DELETE /api/agents/{id}`，请求体 `{"confirm_name": "<Agent 名称>"}` |
-| 配置后端大模型（创建页可选；详情页右上角“模型配置”） | `POST /api/agents` 的 `model_config` 字段；`GET`、`PUT`、`DELETE /api/agents/{id}/model-config` |
+| 配置后端大模型（创建页可选；详情页右上角“配置智能体 → 模型参数”） | `POST /api/agents` 的 `model_config` 字段；`GET`、`PUT`、`DELETE /api/agents/{id}/model-config` |
+| 连接器（配置智能体 → 连接器） | `GET /api/agents/connectors-schema`；`GET /api/agents/{id}/connectors`；`PUT`、`DELETE /api/agents/{id}/connectors/{kind}`（`kind`：`local_pc`、`baidu_netdisk`、`qq_mail`） |
+| 交互窗口偏好（配置智能体 → 控制台窗口） | `PUT /api/agents/{id}/console-prefs`，`{"show_console_keys": true}` |
 | 调整 Hermes 运行参数与身份设定（SOUL.md） | 可设置项及其类型、范围：`GET /api/agents/settings-schema`；`POST /api/agents` 的 `settings`、`soul` 字段；`GET`、`PUT`、`DELETE /api/agents/{id}/settings` |
 | 开始新话题（让新的身份设定立即生效） | `POST /api/agents/{id}/console/new-session`；或 `PUT .../settings` 时带 `"new_session": true` |
 | 平台容量 | 所有主机都已满、排空或不可达时，`POST /api/agents` 返回 503（`no_capacity`），不扣费 |
@@ -443,7 +447,9 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 - **输入受控，不是原始终端：**
   - 普通文字从页面下方的输入行发送（`{"type": "line"}`）。服务端去掉其中的控制字符，用"括号粘贴"整段交给 Hermes，再按回车，所以文字中的任何内容都不能当作按键。
   - 文字中任何一行以 `/`（Hermes 命令，如 `/config`、`/model`、`/mcp`、`/tools`）或 `!`（Hermes 的 shell 模式）开头都会被拒绝，页面显示原因（`rejected`）；检查时先去掉 Hermes 清理输入时可能去掉的所有前缀（`[200~`、`00~`、`<1;2;3M` 等）。文字中也不能出现 `./`（Hermes 输入时的路径补全会把 `./!x`、`a/../!x` 规范化成 `!x`）。因为可用的按键都不能删除文字，Hermes 收到的内容总是以某一段经过检查的文字开头，命令和 shell 模式都无法触发。开始新的对话用"开始新话题"按钮。
-  - 直接送进终端的按键只有回车、↑、↓、Esc、Ctrl+C（中断）和数字 1–9（`{"type": "key"}`），用来操作 Hermes 的确认菜单、问题选项和输入历史。在终端里直接打字或粘贴，内容会转到输入行。手机上用输入行上方的按键栏。
+  - 直接送进终端的按键只有回车、↑、↓、Esc、Ctrl+C 和数字 1–9（`{"type": "key"}`），用来操作 Hermes 的确认菜单、问题选项和输入历史。
+- **为什么保留输入行，而不是直接在终端里打字：** 服务端必须在 Hermes 看到之前检查整行文字（上面的规则），逐个按键转发就无法检查；手机的软键盘和中文输入法也只能可靠地输入到普通输入框。所以输入行做成终端的最后一行（同样的底色和 `❯` 提示符），桌面按回车发送，触屏设备多一个圆形发送按钮；点击终端或在终端里打字都会转到输入行。输入行为空时，键盘的 ↑ ↓、回车、Esc 直接操作 Hermes 的菜单；只发送一个数字（如 `1`）等于选择菜单的第几项。
+- **按键栏和“停止任务”：** 输入行上方的按键栏（↑ ↓ 确认 取消）默认不显示，可在“配置智能体 → 控制台窗口”中打开（保存在 `agents.show_console_keys`，换设备也有效）。“停止任务”在窗口标题栏，相当于 Ctrl+C，只停止智能体正在执行的这一个任务，智能体继续运行；页面上方的“暂停”则停止整个智能体。
   - 终端里的 `EDITOR`、`VISUAL` 为 `/bin/false`，编辑器（可以执行 shell 命令）打不开。程序退出后不会留下 shell。
   - 这些限制让交互窗口不能成为配置面板，但不是隔离边界：智能体自己的终端工具仍可在容器内执行命令（这是它完成任务的方式），受"危险命令审批"和"禁用的工具集"设置约束。真正的边界是每个用户自己的容器。
 - **鉴权：** 浏览器不能在 WebSocket 上发送 `Authorization` 请求头，所以先用登录令牌换取一个 30 秒内有效、只能用一次、只对这个智能体有效的凭证；连接时还检查 `Origin` 必须是 `PUBLIC_BASE_URL` 的来源。关闭码：4401 凭证无效、4403 来源不对、4409 智能体未在运行、4429 窗口过多、4503 运行环境不可用。
@@ -489,6 +495,18 @@ hermes -p <profile> chat -Q --continue=web-console --create-if-missing --query=<
 **同一用户的 Agent 之间不是安全边界。** profile 隔离的是配置、密钥、记忆和会话，但它们运行在同一个容器、同一个文件系统里：一个 Agent 用终端工具可以读到同一用户其他 Agent 的文件。不同用户之间仍由容器隔离。
 
 数据目录在宿主机上，不会随容器消失；平台不做自动备份，需要时请备份 `AGENT_DATA_ROOT`。
+
+**连接器（配置智能体 → 连接器）：** 让智能体使用用户的电脑、网盘和邮箱。每种连接器是一个表单（`Server/connectors.py` 的 `KINDS`）：
+
+| 连接器 | 填写 | 智能体如何使用 |
+|---|---|---|
+| 连接本地电脑 | 地址、SSH 端口、用户名、登录方式（私钥或密码）、默认工作目录、系统 | 容器里的 `ssh`/`scp`（私钥写入临时文件）或 `sshpass`。电脑需开启 SSH 并能从服务器访问（公网地址、端口映射或内网穿透） |
+| 连接百度网盘 | AppKey、SecretKey、Refresh Token、应用目录（`/apps/<应用名>`） | 百度网盘开放平台 xpan 接口；刷新令牌时新令牌写入 profile 中的 `baidu_netdisk_token.json`（重新填写 Refresh Token 时平台删除它） |
+| 连接QQ邮箱 | 邮箱地址、授权码（不是 QQ 密码）、发件人名称、是否允许发信 | Python `imaplib`（`imap.qq.com:993`，只读打开）和 `smtplib`（`smtp.qq.com:465`），发信前向用户确认 |
+
+- **保存：** 普通字段存为 JSON，密码、授权码、私钥、令牌等用 `MODEL_CONFIG_KEY` 加密（AES-256-GCM，与智能体和连接器种类绑定），接口只返回“已保存”，不返回内容；留空表示不修改。可以停用或删除。
+- **交给智能体：** 保存后立即写入智能体的 profile（不重启）：`connectors.json`（权限 600，含凭据）和技能 `skills/tanggou/tanggou-connectors/SKILL.md`。技能说明有哪些连接器、怎样用容器里的工具使用它们，以及规则：只在用户要求时使用，改变外部数据前先确认，不显示凭据。技能不含任何凭据。新话题开始时智能体会自动看到它；当前话题中也可以直接告诉它使用哪个连接器。暂停期间保存的连接器在恢复时写入。
+- **工具：** 宿主机安装模式的基础镜像包含 `openssh-client` 和 `sshpass`（`BASE_IMAGE_PACKAGES`）；已有的基础镜像需要 `./init.sh --build-base-image` 重建。
 
 **后端大模型配置：** 每个 Agent 可以单独指定一个兼容 OpenAI 接口的模型服务，例如 `https://api.example.com/v1`，加上模型名称和访问 Token，保存在 `agent_model_configs` 表中。
 

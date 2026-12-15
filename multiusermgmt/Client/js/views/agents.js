@@ -6,7 +6,8 @@ import {
 } from '../dom.js';
 import { navigate } from '../router.js';
 import { createTerminal } from '../terminal.js';
-import { modelSummaryText, openModelConfigDialog } from './model-config.js';
+import { openAgentConfigDialog } from './agent-config.js';
+import { modelSummaryText } from './model-config.js';
 
 const REFRESH_MS = 5000;
 
@@ -72,7 +73,7 @@ export function renderAgentConsole(pane, agentId) {
   const pauseButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '暂停');
   const resumeButton = h('button', { class: 'btn btn-primary btn-small', type: 'button' }, '恢复');
   const deleteButton = h('button', { class: 'btn btn-danger btn-small', type: 'button' }, '删除');
-  const modelButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '模型配置');
+  const modelButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '配置智能体');
   for (const button of [pauseButton, resumeButton, deleteButton, modelButton]) button.hidden = true;
   let current = null;
 
@@ -92,21 +93,15 @@ export function renderAgentConsole(pane, agentId) {
     deleteButton.hidden = !['running', 'paused', 'failed'].includes(agent.status);
   };
 
-  modelButton.addEventListener('click', async () => {
-    try {
-      const result = await openModelConfigDialog(current);
-      if (!result || disposed) return;
-      modelLine.textContent = modelSummaryText(result.config);
-      if (result.applied) {
-        // The server restarts the console's program on a new conversation, which uses the new model.
-        setStatus(status, result.configured ? '模型配置已保存并写入智能体，交互窗口已用新模型开始新话题。'
-          : '模型配置已清除，智能体已恢复为默认配置，交互窗口已开始新话题。', 'success');
-      } else {
-        setStatus(status, result.apply_error, 'warning');
-      }
-    } catch (error) {
-      if (!disposed) setStatus(status, error.message, 'error');
-    }
+  modelButton.addEventListener('click', () => {
+    openAgentConfigDialog(current, {
+      // The server restarts the console's program on a new conversation, which uses the new model.
+      onModel: (result) => { if (!disposed) modelLine.textContent = modelSummaryText(result.config); },
+      onConsolePrefs: (updated) => {
+        current.show_console_keys = updated.show_console_keys;
+        terminal?.setShowKeys(updated.show_console_keys);
+      },
+    }).catch((error) => { if (!disposed) setStatus(status, error.message, 'error'); });
   });
 
   const showPaused = (agent) => {
@@ -218,7 +213,7 @@ export function renderAgentConsole(pane, agentId) {
     const paused = agent.status === 'paused';
     if (paused) showPaused(agent);
     else setStatus(status, '');
-    terminal = createTerminal(agent, { readOnly: paused });
+    terminal = createTerminal(agent, { readOnly: paused, showKeys: agent.show_console_keys });
     body.replaceChildren(terminal.element);
     terminal.focus();
   };

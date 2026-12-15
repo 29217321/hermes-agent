@@ -514,6 +514,70 @@ def test_delete_profile_script_removes_only_that_profile(tmp_path):
     assert _run_profile_script(tmp_path, profile="agent-aaaaaaaaaaaa", script=DELETE_PROFILE_SCRIPT) == ([], 0)
 
 
+def test_connectors_script_writes_private_files_and_removes_them(tmp_path):
+    from agent_runtime import CONNECTORS_SCRIPT
+
+    p = "agent-0123456789ab"
+    home = tmp_path / "profiles" / p
+    home.mkdir(parents=True)
+    (home / "baidu_netdisk_token.json").write_text("{}")
+    tricky = '{"x": "$(touch pwned) `touch pwned`"}'
+    _, code = _run_profile_script(tmp_path, profile=p, script=CONNECTORS_SCRIPT, MUM_CONNECTORS=tricky,
+                                  MUM_SKILL="# skill", MUM_RESET="baidu_netdisk_token.json\n../escape")
+    assert code == 0 and (home / "connectors.json").read_text() == tricky + "\n"
+    assert (home / "skills/tanggou/tanggou-connectors/SKILL.md").read_text() == "# skill\n"
+    assert not (home / "baidu_netdisk_token.json").exists() and not (tmp_path / "pwned").exists()
+    if os.name == "posix":
+        assert oct((home / "connectors.json").stat().st_mode & 0o777) == "0o600"
+    _, code = _run_profile_script(tmp_path, profile=p, script=CONNECTORS_SCRIPT, MUM_CONNECTORS="", MUM_SKILL="")
+    assert code == 0 and not (home / "connectors.json").exists() and not (home / "skills/tanggou/tanggou-connectors").exists()
+
+
+def test_connectors_are_validated_encrypted_and_reach_the_profile_without_secrets_in_the_skill(env):
+    c, auth = env.client, register_and_verify(env)
+    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
+    url = f"/api/agents/{agent['id']}/connectors"
+    assert [k["kind"] for k in c.get("/api/agents/connectors-schema", headers=auth).json()] == [
+        "local_pc", "baidu_netdisk", "qq_mail"]
+
+    bad = c.put(f"{url}/qq_mail", json={"config": {"email": "me@gmail.com"}, "secrets": {"auth_code": "x"}}, headers=auth)
+    assert bad.status_code == 422 and bad.json()["detail"]["fields"] == ["email"]
+    assert c.put(f"{url}/qq_mail", json={"config": {"email": "123@qq.com"}}, headers=auth).json()["detail"][
+        "fields"] == ["auth_code"]
+    saved = c.put(f"{url}/qq_mail", json={"config": {"email": "123@qq.com", "allow_send": True},
+                                          "secrets": {"auth_code": "abcdabcdabcdabcd"}}, headers=auth)
+    assert saved.status_code == 200 and saved.json()["applied"], saved.text
+    item = next(i for i in saved.json()["items"] if i["kind"] == "qq_mail")
+    assert item["secrets_set"] == ["auth_code"] and "abcd" not in saved.text
+    data, skill, _ = env.runtime.connector_files[(agent["container_name"], agent["profile"])]
+    assert json.loads(data)["qq_mail"]["auth_code"] == "abcdabcdabcdabcd"
+    assert "abcd" not in skill and "imap.qq.com" in skill and "connectors.json" in skill
+    with psycopg.connect(env.database_url) as conn:
+        assert b"abcd" not in conn.execute("SELECT secrets FROM agent_connectors").fetchone()[0]
+
+    # Saving again without the secret keeps it; another user cannot touch these connectors.
+    c.put(f"{url}/qq_mail", json={"config": {"email": "123@qq.com"}}, headers=auth)
+    assert json.loads(env.runtime.connector_files[(agent["container_name"], agent["profile"])][0])["qq_mail"][
+        "auth_code"] == "abcdabcdabcdabcd"
+    assert c.get(url, headers=register_and_verify(env, "mallory@example.com")).status_code == 404
+
+    # A new Baidu refresh token resets the token state the agent keeps.
+    c.put(f"{url}/baidu_netdisk", json={"config": {"app_key": "AbCd1234", "app_dir": "/apps/tg"},
+                                        "secrets": {"secret_key": "s", "refresh_token": "r1"}}, headers=auth)
+    assert env.runtime.connector_files[(agent["container_name"], agent["profile"])][2] == ["baidu_netdisk_token.json"]
+    # Disabled and deleted connectors leave the profile.
+    c.put(f"{url}/baidu_netdisk", json={"enabled": False, "config": {"app_key": "AbCd1234", "app_dir": "/apps/tg"}},
+          headers=auth)
+    assert "baidu_netdisk" not in json.loads(env.runtime.connector_files[(agent["container_name"], agent["profile"])][0])
+    c.delete(f"{url}/qq_mail", headers=auth)
+    c.delete(f"{url}/baidu_netdisk", headers=auth)
+    assert env.runtime.connector_files[(agent["container_name"], agent["profile"])][:2] == ("", "")
+
+    shown = c.put(f"/api/agents/{agent['id']}/console-prefs", json={"show_console_keys": True}, headers=auth)
+    assert shown.json()["show_console_keys"] is True
+    assert c.get(f"/api/agents/{agent['id']}", headers=auth).json()["show_console_keys"] is True
+
+
 def test_park_script_parks_the_profile_and_configuring_it_serves_it_again(tmp_path):
     from agent_runtime import PARK_SCRIPT
 

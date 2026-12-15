@@ -1,8 +1,9 @@
 // Web console: xterm.js showing the agent's Hermes command-line chat, which runs on a pseudo-terminal kept by
 // the server (Server/terminal_sessions.py). This page only attaches to it over a WebSocket: closing the page,
 // reloading it or losing the network leaves the program and its task running; reattaching replays the
-// recent output, then follows live. Typed text goes through the input line (checked by the server); only a
-// few keys reach the terminal directly (Enter, ↑/↓, Esc, Ctrl-C, digits) for menus and interrupting.
+// recent output, then follows live. Typed text goes through the input line at the bottom of the terminal
+// (each line is checked by the server before Hermes sees it, so raw keystrokes never reach Hermes); only a few
+// keys pass directly (Enter, ↑/↓, Esc, Ctrl-C, digits) for Hermes' menus and for stopping a task.
 
 import { Terminal } from '../vendor/xterm/xterm.js';
 import { FitAddon } from '../vendor/xterm/addon-fit.js';
@@ -28,7 +29,7 @@ const THEME = {
   red: '#e2635a', blue: '#6fa8dc', cyan: '#7fd8b8', magenta: '#c391e6', white: '#d8ece5',
 };
 
-export function createTerminal(agent, { readOnly = false } = {}) {
+export function createTerminal(agent, { readOnly = false, showKeys = false } = {}) {
   let ws = null;
   let closed = false;
   let disposed = false;
@@ -49,16 +50,23 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     class: 'term-input', rows: 1, spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off',
     placeholder: '输入问题或指令，Enter 发送，Shift+Enter 换行', 'aria-label': '发送给智能体的内容',
   });
-  const send = h('button', { class: 'btn btn-primary btn-small term-send', type: 'submit' }, '发送');
+  // Shown on touch screens only (CSS): there Enter on the soft keyboard may insert a line break.
+  const send = h('button', { class: 'term-send', type: 'submit', title: '发送', 'aria-label': '发送' }, '↵');
   const form = h('form', { class: 'term-inputline' }, h('span', { class: 'term-prompt', 'aria-hidden': 'true' }, '❯'), input, send);
-  // For phones (no arrow keys) and for Hermes' menus: approval choices, questions, interrupting.
+  // Optional (配置智能体 → 控制台窗口): moving through and answering Hermes' menus without a keyboard.
   const keyButton = (label, key, title) => h('button', {
-    class: 'term-key', type: 'button', title, onClick: () => sendKey(key),
+    class: 'term-key', type: 'button', title, onClick: () => { sendKey(key); input.focus(); },
   }, label);
   const keys = h('div', { class: 'term-keys', role: 'toolbar', 'aria-label': '终端按键' },
-    keyButton('↑', 'up', '上一项 / 上一条输入'), keyButton('↓', 'down', '下一项 / 下一条输入'),
-    keyButton('回车', 'enter', '确认当前选项'), keyButton('Esc', 'esc', '取消'),
-    keyButton('中断', 'interrupt', '中断智能体正在执行的任务（Ctrl+C）'));
+    keyButton('↑', 'up', '上一个选项 / 上一条输入'), keyButton('↓', 'down', '下一个选项 / 下一条输入'),
+    keyButton('确认', 'enter', '选定当前选项（回车）'), keyButton('取消', 'esc', '取消当前选择（Esc）'));
+  keys.hidden = !showKeys;
+  // Ctrl+C for the current task only; the agent stays running (unlike 暂停, which stops the whole agent).
+  const stopTask = h('button', {
+    class: 'term-bar-btn', type: 'button',
+    title: '停止智能体正在执行的这一个任务（相当于 Ctrl+C）。智能体本身继续运行，可以接着交代新任务；“暂停”则会停止整个智能体。',
+    onClick: () => sendKey('interrupt'),
+  }, '停止任务');
 
   const term = new Terminal({
     cursorBlink: true, scrollback: 10000, convertEol: false, allowProposedApi: false, theme: THEME,
@@ -93,6 +101,11 @@ export function createTerminal(agent, { readOnly = false } = {}) {
       sendKey('enter');  // an empty line confirms the highlighted choice of a menu
       return;
     }
+    if (/^\s*[1-9]\s*$/.test(text)) {
+      // A menu choice by its number (phones have no key bar by default).
+      if (sendJson({ type: 'key', key: text.trim() })) { input.value = ''; autosize(); }
+      return;
+    }
     if (sendJson({ type: 'line', text })) {
       input.value = '';
       autosize();
@@ -114,6 +127,8 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     autosize();
     input.focus();
   });
+  // The input line is where typing goes: a click on the terminal (not a text selection) moves there.
+  screen.addEventListener('mouseup', () => { if (!term.hasSelection() && !form.hidden) input.focus(); });
 
   // ---------- size ----------
   function refit() {
@@ -247,6 +262,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     form.hidden = true;
     keys.hidden = true;
     newChat.hidden = true;
+    stopTask.hidden = true;
     state.textContent = label;
     if (message) showNotice(message, 'info');
   }
@@ -254,7 +270,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   const element = h('section', { class: 'terminal', 'aria-label': `${agent.name} 交互窗口` },
     h('div', { class: 'term-bar' },
       h('span', { class: 'term-dots', 'aria-hidden': 'true' }, h('i', {}), h('i', {}), h('i', {})),
-      h('span', { class: 'term-title' }, `${agent.profile}@${agent.container_name}`), newChat, state),
+      h('span', { class: 'term-title' }, `${agent.profile}@${agent.container_name}`), stopTask, newChat, state),
     screen, notice, keys, form);
 
   // xterm measures its cell size when opened: open once the element is in the page.
@@ -275,6 +291,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     element,
     lock,
     startNewSession,
+    setShowKeys: (show) => { keys.hidden = !show || form.hidden; refit(); },
     focus: () => { if (!form.hidden) input.focus(); },
     dispose: () => {
       closed = true;

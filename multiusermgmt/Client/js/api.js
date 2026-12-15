@@ -8,10 +8,11 @@ const signedOutListeners = new Set();
 const FETCH_HEADER = { 'X-Requested-With': 'fetch' };
 
 export class ApiError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, fields = []) {
     super(message);
     this.status = status;
     this.code = code;
+    this.fields = fields;  // the request fields that were refused (422)
   }
 }
 
@@ -43,7 +44,8 @@ async function toError(response) {
     // Not JSON (a proxy error page): fall back to the status code.
   }
   const message = typeof detail?.message === 'string' ? detail.message : `请求失败（HTTP ${response.status}）`;
-  return new ApiError(response.status, detail?.code ?? 'http_error', message);
+  return new ApiError(response.status, detail?.code ?? 'http_error', message,
+    Array.isArray(detail?.fields) ? detail.fields : []);
 }
 
 export function refreshSession() {

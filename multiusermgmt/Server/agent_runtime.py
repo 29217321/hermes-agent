@@ -187,6 +187,27 @@ hermes -p "$P" gateway stop --yes </dev/null >/dev/null 2>&1 || true
 [ -e "$home/gateway.parked" ]
 """
 
+# Writes an agent's connectors (connectors.profile_files) into its profile; values arrive as environment
+# variables only. MUM_RESET names state files (in the profile) to remove.
+CONNECTORS_SCRIPT = """\
+set -eu
+home="${HERMES_HOME:-/opt/data}/profiles/$MUM_PROFILE"
+[ -d "$home" ] || { echo "[multiusermgmt] profile $MUM_PROFILE missing" >&2; exit 1; }
+skill_dir="$home/skills/tanggou/tanggou-connectors"
+umask 077
+printf '%s\\n' "${MUM_RESET:-}" | while IFS= read -r f; do
+  case "$f" in ""|*/*|.*) ;; *) rm -f "$home/$f" ;; esac
+done
+if [ -n "${MUM_CONNECTORS:-}" ]; then
+  printf '%s\\n' "$MUM_CONNECTORS" > "$home/connectors.json.tmp" && mv "$home/connectors.json.tmp" "$home/connectors.json"
+  mkdir -p "$skill_dir"
+  printf '%s\\n' "$MUM_SKILL" > "$skill_dir/SKILL.md"
+else
+  rm -f "$home/connectors.json"
+  rm -rf "$skill_dir"
+fi
+"""
+
 
 class RuntimeUnavailable(RuntimeError):
     """The Podman service could not be reached or refused the request."""
@@ -312,6 +333,8 @@ class AgentRuntime(Protocol):
     def configure_profile(self, host: str, container_name: str, profile: str, env: dict[str, str]) -> None: ...
     def delete_profile(self, host: str, container_name: str, profile: str) -> None: ...
     def park_profile(self, host: str, container_name: str, profile: str) -> None: ...
+    def write_connectors(self, host: str, container_name: str, profile: str, data: str, skill: str,
+                         reset_state: list[str]) -> None: ...
     def remove_container(self, spec: ContainerSpec) -> None: ...
     def list_containers(self, host: str, owner_id: str) -> list[ContainerInfo]: ...
     def list_managed_containers(self, host: str) -> list[ContainerInfo]: ...
@@ -611,6 +634,15 @@ class PodmanRuntime:
     def park_profile(self, host: str, container_name: str, profile: str) -> None:
         """Stop serving a paused agent's profile (configure_profile serves it again)."""
         code, output = self._exec_script(host, container_name, PARK_SCRIPT, {"MUM_PROFILE": profile})
+        if code:
+            raise ProfileError(output[-500:] or f"exit code {code}", created=True)
+
+    def write_connectors(self, host: str, container_name: str, profile: str, data: str, skill: str,
+                         reset_state: list[str]) -> None:
+        """Writes the agent's connectors.json and connector skill (connectors.profile_files); empty removes them.
+        ``reset_state``: state files to drop, e.g. a Baidu token file after a new refresh token was entered."""
+        code, output = self._exec_script(host, container_name, CONNECTORS_SCRIPT, {
+            "MUM_PROFILE": profile, "MUM_CONNECTORS": data, "MUM_SKILL": skill, "MUM_RESET": "\n".join(reset_state)})
         if code:
             raise ProfileError(output[-500:] or f"exit code {code}", created=True)
 

@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS agents (
     paused_at      timestamptz,
     -- The web console continues Hermes session "web-console" (0) or "web-console-<n>"; bumped to start afresh.
     console_session integer    NOT NULL DEFAULT 0,
+    -- The web console shows its key bar (↑ ↓ 确认 取消), 配置智能体 → 控制台窗口.
+    show_console_keys boolean NOT NULL DEFAULT false,
     created_at     timestamptz NOT NULL DEFAULT now(),
     updated_at     timestamptz NOT NULL DEFAULT now(),
     UNIQUE (user_id, profile)
@@ -155,6 +157,19 @@ CREATE TABLE IF NOT EXISTS agent_settings (
     soul       text        CHECK (char_length(soul) BETWEEN 1 AND 20000),
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Accounts and machines the agent may use (connectors.KINDS), written into its profile as connectors.json
+-- and a skill. ``secrets`` is a JSON object encrypted with MODEL_CONFIG_KEY (context "<agent id>:<kind>").
+CREATE TABLE IF NOT EXISTS agent_connectors (
+    agent_id   uuid        NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
+    kind       text        NOT NULL CHECK (kind IN ('local_pc', 'baidu_netdisk', 'qq_mail')),
+    enabled    boolean     NOT NULL DEFAULT true,
+    config     jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(config) = 'object'),
+    secrets    bytea,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (agent_id, kind)
 );
 
 -- Append-only ledger; every balance change writes one row in the same transaction.

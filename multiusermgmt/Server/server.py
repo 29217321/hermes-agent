@@ -31,6 +31,7 @@ from psycopg_pool import AsyncConnectionPool
 import account_routes
 import agents_routes
 import auth_routes
+import connector_routes
 import console_routes
 import placement
 import sso
@@ -54,9 +55,10 @@ async def _check_schema(pool: AsyncConnectionPool) -> None:
     async with pool.connection() as conn:
         cur = await conn.execute(
             """SELECT count(*) AS n FROM information_schema.columns WHERE table_schema = 'public' AND
-                ((table_name = 'agents' AND column_name = 'profile') OR
+                ((table_name = 'agents' AND column_name IN ('profile', 'show_console_keys')) OR
+                 (table_name = 'agent_connectors' AND column_name = 'secrets') OR
                  (table_name = 'user_containers' AND column_name = 'container_name'))""")
-        current = (await cur.fetchone())["n"] == 2
+        current = (await cur.fetchone())["n"] == 4
     if not current:
         raise RuntimeError("the database tables are missing or do not match sql/01_schema.sql: "
                            "run ./init.sh (it offers to recreate them)")
@@ -136,7 +138,8 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    for module in (auth_routes, sso, agents_routes, console_routes, account_routes):
+    # connector_routes first: its /api/agents/connectors-schema would otherwise match /api/agents/{agent_id}.
+    for module in (auth_routes, sso, connector_routes, agents_routes, console_routes, account_routes):
         app.include_router(module.router)
 
     if settings.client_dir.is_dir():

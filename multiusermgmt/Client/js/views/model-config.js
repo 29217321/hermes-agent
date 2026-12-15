@@ -1,7 +1,6 @@
-// "模型配置" dialog: the agent's backend LLM endpoint, model name and access token.
+// The backend LLM fields (endpoint, model name, access token): the create form and 配置智能体 → 模型参数.
 
-import { api } from '../api.js';
-import { h, setStatus, statusLine } from '../dom.js';
+import { h } from '../dom.js';
 
 // required: false for the create form, where the whole section is optional.
 export function modelFields(current = null, { required = true } = {}) {
@@ -25,84 +24,6 @@ export function modelFields(current = null, { required = true } = {}) {
     },
     focus: () => baseUrl.focus(),
   };
-}
-
-// Resolves with the server's ModelConfigOut after a save or clear, or null when closed without changes.
-export async function openModelConfigDialog(agent) {
-  const current = (await api(`api/agents/${agent.id}/model-config`)).config;
-  const fields = modelFields(current);
-  const status = statusLine();
-  const save = h('button', { class: 'btn btn-primary', type: 'submit' }, '保存并重启智能体');
-  const clear = h('button', { class: 'btn btn-ghost btn-danger-text', type: 'button' }, '清除配置');
-  clear.hidden = !current;
-  const close = h('button', { class: 'btn btn-ghost', type: 'button' }, '取消');
-  const form = h('form', { class: 'model-form' },
-    h('h2', { id: 'model-dialog-title' }, `模型配置 · ${agent.name}`),
-    h('p', { class: 'dialog-note' },
-      '保存后，新配置直接写入这个智能体，不重启智能体运行环境，你的其他智能体不受影响。记忆和对话记录都会保留；交互窗口从新的会话开始使用新模型。'),
-    fields.element, status,
-    h('div', { class: 'dialog-actions' }, clear, close, save));
-  const dialog = h('dialog', { class: 'confirm-dialog model-dialog', 'aria-labelledby': 'model-dialog-title' }, form);
-  document.body.append(dialog);
-
-  let result = null;
-  const finish = () => dialog.close();
-  close.addEventListener('click', finish);
-  dialog.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      finish();
-    }
-  });
-
-  const apply = async (button, busyLabel, request) => {
-    const label = button.textContent;
-    for (const b of [save, clear, close]) b.disabled = true;
-    button.textContent = busyLabel;
-    try {
-      result = await request();
-      if (result.applied) {
-        finish();
-        return;
-      }
-      setStatus(status, result.apply_error, 'warning');
-      close.textContent = '关闭';
-    } catch (error) {
-      setStatus(status, error.message, 'error');
-    } finally {
-      for (const b of [save, clear, close]) b.disabled = false;
-      button.textContent = label;
-    }
-  };
-
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const value = fields.value();
-    if (!value?.base_url || !value.model) {
-      setStatus(status, '请填写 API 地址和模型名称。', 'error');
-      return;
-    }
-    apply(save, '正在保存并重启…', () => api(`api/agents/${agent.id}/model-config`, { method: 'PUT', body: value }));
-  });
-
-  let confirmClear = false;
-  clear.addEventListener('click', () => {
-    if (!confirmClear) {
-      confirmClear = true;
-      clear.textContent = '确认清除？';
-      return;
-    }
-    apply(clear, '正在清除…', () => api(`api/agents/${agent.id}/model-config`, { method: 'DELETE' }));
-  });
-
-  dialog.showModal();
-  fields.focus();
-  return new Promise((resolve) => {
-    dialog.addEventListener('close', () => {
-      dialog.remove();
-      resolve(result);
-    }, { once: true });
-  });
 }
 
 export function modelSummaryText(model) {

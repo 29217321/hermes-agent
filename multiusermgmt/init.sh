@@ -135,7 +135,8 @@ DATA_ROOT_DEFAULT="$HOME/multiusermgmt_data"
 HERMES_DIR_DEFAULT="$HOME/.hermes/hermes-agent"
 BASE_IMAGE="localhost/hermes-agent-base:24.04"   # the agents' image, built on every host (no registry needed)
 # Everyday tools for the agent's terminal; Hermes itself comes from the mounted host install.
-BASE_IMAGE_PACKAGES="ca-certificates,curl,git,less,procps,ripgrep,tzdata,unzip,xz-utils"
+# openssh-client, sshpass: the "连接本地电脑" connector (connectors.py).
+BASE_IMAGE_PACKAGES="ca-certificates,curl,git,less,openssh-client,procps,ripgrep,sshpass,tzdata,unzip,xz-utils"
 
 APT_PACKAGES=(
   systemd dbus-user-session                       # user systemd instance + user D-Bus (systemctl --user)
@@ -1333,10 +1334,11 @@ SQL
     apply_schema() { psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$SERVER_DIR/sql/01_schema.sql" >/dev/null 2>&1 || { info "failed: sql/01_schema.sql"; return 1; }; }
     schema_current() {
       [ "$(psql "$DB_URL" -qtAc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND
-            ((table_name = 'agents' AND column_name IN ('profile', 'paused_at', 'console_session'))
+            ((table_name = 'agents' AND column_name IN ('profile', 'paused_at', 'console_session', 'show_console_keys'))
+             OR (table_name = 'agent_connectors' AND column_name = 'secrets')
              OR (table_name = 'user_containers' AND column_name IN ('host', 'container_name', 'data_dir'))
              OR (table_name = 'agent_settings' AND column_name = 'soul')
-             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 8 ]
+             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 10 ]
     }
     if schema_current; then ok "schema up to date"
     elif fix "create the tables (sql/01_schema.sql, safe to re-run)" apply_schema; then
