@@ -30,6 +30,13 @@ class ResendCodeIn(BaseModel):
 class LoginIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
+    # "desktop": the refresh token comes in the response body (no cookie); the web page keeps the cookie.
+    client: Literal["web", "desktop"] = "web"
+
+
+class RefreshIn(BaseModel):
+    """A desktop client's refresh token (from a "desktop" login); the web page sends the cookie instead."""
+    refresh_token: str = Field(min_length=1, max_length=200)
 
 
 class UserOut(BaseModel):
@@ -43,6 +50,9 @@ class TokenOut(BaseModel):
     token_type: Literal["bearer"]
     expires_in: int
     user: UserOut
+    # Only for a "desktop" login: keep it in the OS credential store; valid REFRESH_TOKEN_TTL_DAYS.
+    refresh_token: str | None = None
+    refresh_expires_in: int | None = None
 
 
 class IdentityOut(BaseModel):

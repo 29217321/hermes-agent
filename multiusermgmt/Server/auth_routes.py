@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 import psycopg
-from fastapi import APIRouter, BackgroundTasks, Cookie, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Body, Cookie, Request, Response
 from fastapi.responses import JSONResponse
 from psycopg import AsyncConnection
 from starlette.concurrency import run_in_threadpool
@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from billing import grant_signup_bonus, open_account
 from config import Settings
 from deps import MailerDep, PoolDep, SettingsDep, api_error
-from schemas import LoginIn, RegisterIn, ResendCodeIn, TokenOut, VerifyEmailIn
+from schemas import LoginIn, RefreshIn, RegisterIn, ResendCodeIn, TokenOut, VerifyEmailIn
 from security import (DUMMY_PASSWORD_HASH, create_access_token, hash_password, new_verification_code,
                       token_digest, verification_code_digest, verify_password)
 from sessions import REFRESH_COOKIE, clear_refresh_cookie, issue_session, set_refresh_cookie, token_body
@@ -120,7 +120,7 @@ async def resend_code(payload: ResendCodeIn, background: BackgroundTasks, settin
     return {"resend_after_seconds": settings.verification_resend_seconds}
 
 
-@router.post("/verify-email")
+@router.post("/verify-email", response_model=TokenOut, response_model_exclude_unset=True)
 async def verify_email(payload: VerifyEmailIn, request: Request, response: Response,
                        settings: SettingsDep, pool: PoolDep) -> TokenOut:
     email = payload.email.lower()
@@ -162,7 +162,7 @@ async def verify_email(payload: VerifyEmailIn, request: Request, response: Respo
     return TokenOut.model_validate(result[0])
 
 
-@router.post("/login")
+@router.post("/login", response_model=TokenOut, response_model_exclude_unset=True)
 async def login(payload: LoginIn, request: Request, response: Response,
                 settings: SettingsDep, pool: PoolDep) -> TokenOut:
     email = payload.email.lower()
@@ -195,14 +195,28 @@ async def login(payload: LoginIn, request: Request, response: Response,
             result = (token_body(settings, access, user), refresh)
     if result is None:
         raise failure
+    if payload.client == "desktop":
+        return TokenOut.model_validate({**result[0], "refresh_token": result[1],
+                                        "refresh_expires_in": settings.refresh_token_ttl_days * 86400})
     set_refresh_cookie(response, settings, result[1])
     return TokenOut.model_validate(result[0])
 
 
-@router.post("/refresh", response_model=TokenOut)
-async def refresh(request: Request, settings: SettingsDep, pool: PoolDep, refresh_token: RefreshCookie = None):
-    """A new access token for the session in the HttpOnly cookie (page reload, expiry, SSO return)."""
+def _refresh_token(request: Request, body: RefreshIn | None, cookie: str | None) -> str | None:
+    """A desktop client's token from the body, else the web page's cookie. Only the cookie, which the
+    browser attaches by itself, needs the anti-CSRF header."""
+    if body is not None:
+        return body.refresh_token
     _require_fetch_header(request)
+    return cookie
+
+
+@router.post("/refresh", response_model=TokenOut, response_model_exclude_unset=True)
+async def refresh(request: Request, settings: SettingsDep, pool: PoolDep, refresh_token: RefreshCookie = None,
+                  body: Annotated[RefreshIn | None, Body()] = None):
+    """A new access token for the session of the refresh token: the HttpOnly cookie (web page: reload, expiry,
+    SSO return) or ``{"refresh_token"}`` in the body (desktop client). The refresh token itself stays valid."""
+    refresh_token = _refresh_token(request, body, refresh_token)
     row = None
     if refresh_token:
         async with pool.connection() as conn:
@@ -219,12 +233,14 @@ async def refresh(request: Request, settings: SettingsDep, pool: PoolDep, refres
         clear_refresh_cookie(failure, settings)
         return failure
     access = create_access_token(settings.jwt_secret, row["id"], row["session_id"], settings.access_token_ttl_minutes)
-    return token_body(settings, access, row)
+    return TokenOut.model_validate(token_body(settings, access, row))
 
 
 @router.post("/logout", status_code=204)
-async def logout(request: Request, settings: SettingsDep, pool: PoolDep, refresh_token: RefreshCookie = None) -> Response:
-    _require_fetch_header(request)
+async def logout(request: Request, settings: SettingsDep, pool: PoolDep, refresh_token: RefreshCookie = None,
+                 body: Annotated[RefreshIn | None, Body()] = None) -> Response:
+    """Ends the session of the refresh token (cookie or desktop body); its access tokens stop working."""
+    refresh_token = _refresh_token(request, body, refresh_token)
     if refresh_token:
         async with pool.connection() as conn:
             await conn.execute(

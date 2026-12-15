@@ -39,6 +39,32 @@ def register_and_verify(env, email="alice@example.com", password="correct-horse-
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
+def test_a_desktop_client_gets_the_refresh_token_in_the_body_and_the_web_page_keeps_the_cookie(env):
+    c = env.client
+    register_and_verify(env, "desk@example.com")
+    c.cookies.clear()
+    web = c.post("/api/auth/login", json={"email": "desk@example.com", "password": "correct-horse-1"})
+    assert "refresh_token" not in web.json() and "mum_refresh" in web.cookies
+    c.cookies.clear()
+
+    desk = c.post("/api/auth/login", json={"email": "desk@example.com", "password": "correct-horse-1", "client": "desktop"})
+    body = desk.json()
+    assert desk.status_code == 200 and "mum_refresh" not in desk.cookies
+    assert body["refresh_token"] and body["refresh_expires_in"] == 30 * 86400 and body["user"]["email"] == "desk@example.com"
+    # No cookie, so no anti-CSRF header is needed; the refresh token itself stays valid.
+    renewed = c.post("/api/auth/refresh", json={"refresh_token": body["refresh_token"]})
+    assert renewed.status_code == 200 and "refresh_token" not in renewed.json()
+    bearer = {"Authorization": f"Bearer {renewed.json()['access_token']}"}
+    assert c.get("/api/account", headers=bearer).status_code == 200
+    assert c.post("/api/auth/refresh", json={"refresh_token": "forged"}).status_code == 401
+    # The cookie path still needs the header.
+    assert c.post("/api/auth/refresh").status_code == 403
+
+    assert c.post("/api/auth/logout", json={"refresh_token": body["refresh_token"]}).status_code == 204
+    assert c.post("/api/auth/refresh", json={"refresh_token": body["refresh_token"]}).status_code == 401
+    assert c.get("/api/account", headers=bearer).status_code == 401  # the session's access tokens end too
+
+
 def test_email_registration_login_refresh_and_logout(env):
     c = env.client
     c.post("/api/auth/register", json={"email": "Bob@Example.com", "password": "s3cret-pass"})

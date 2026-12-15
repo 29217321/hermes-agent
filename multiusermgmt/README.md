@@ -417,6 +417,7 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 | 绑定微信 / QQ、解绑 | `POST /api/account/identities/{wechat\|qq}/link` 返回授权地址 → 第三方授权 → 回调后返回账户页；`DELETE /api/account/identities/{id}` |
 | 微信 / QQ 账户绑定邮箱和密码 | `POST /api/account/email` 发送验证码，`POST /api/account/email/verify` 确认 |
 | 刷新页面后保持登录、退出 | `POST /api/auth/refresh`，`POST /api/auth/logout` |
+| 桌面客户端登录 | `POST /api/auth/login` 带 `"client": "desktop"`：刷新令牌放在响应体的 `refresh_token`（不设 Cookie）；`POST /api/auth/refresh`、`/logout` 的请求体 `{"refresh_token": "…"}`（不需要 `X-Requested-With` 头）。网页端不变 |
 | 创建新 Agent | `POST /api/agents` 返回 202，页面轮询 `GET /api/agents/{id}` 直到状态为 `running` |
 | 我的 Agent 列表 | `GET /api/agents`：数据库中的 Agent，加上 Podman 中按所有者标签查询到的实时容器状态 |
 | 与智能体对话（交互窗口） | `POST /api/agents/{id}/console/ticket` 取一次性凭证，再连接 WebSocket `/api/agents/{id}/console/terminal?ticket=…&cols=…&rows=…`（见下文） |
