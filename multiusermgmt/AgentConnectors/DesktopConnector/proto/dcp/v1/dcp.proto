@@ -1,0 +1,305 @@
+// DesktopConnector Protocol (DCP) version 1.
+//
+// Transport
+//   QUIC (RFC 9000) on UDP, ALPN "dcp/1", TLS 1.3 with mutual authentication:
+//   the server presents its server certificate, the agent (Windows client)
+//   presents its device certificate. Both are issued by the deployment CA.
+//
+// Framing
+//   Every message on a stream is one frame:
+//     4-byte big-endian unsigned length N, then N bytes of a serialized Envelope.
+//   N must not exceed 1 MiB + 64 KiB (largest chunk plus headroom).
+//
+// Streams
+//   * Control stream: the first bidirectional stream opened by the agent.
+//       agent -> Hello, server -> HelloAck (or Error, then the connection closes).
+//       Later: agent -> Reauth / Ping, server -> ReauthAck / Pong / Error,
+//       server -> Goodbye before it closes the connection on purpose.
+//       agent -> InfoRequest, server -> ServerInfo (version and build details).
+//       agent -> UserAuth (after sign-in and after each access-token refresh),
+//                server -> UserBinding | Error;
+//       agent -> UserLogout, server -> UserBinding (tmp_user).
+//   * RPC streams: every other server-opened bidirectional stream carries
+//     exactly one RPC. The server writes the request frame(s) and, for all RPCs
+//     except the push transfer stream, closes its send side. The agent answers
+//     with response frame(s) and closes its send side.
+//   * Speed-test streams: further agent-opened bidirectional streams, used only
+//     for the connectivity test (limited in number and duration by the server):
+//       download: agent -> SpeedTestRequest{DOWNLOAD} + FIN;
+//                 server -> DataChunk* (for the test duration) SpeedTestResult + FIN
+//       upload:   agent -> SpeedTestRequest{UPLOAD} DataChunk* + FIN;
+//                 server -> SpeedTestResult (bytes received, elapsed) + FIN
+//
+// RPCs (server -> agent)
+//   ListDirectory  ListDirectoryRequest           -> ListDirectoryResponse | Error
+//   StatFile       StatFileRequest                -> StatFileResponse | Error
+//   PullFile       PullFileRequest                -> DataChunk* PullFileEnd | Error
+//   PushFile (small file, single stream)
+//                  PushFileBegin{single=true} DataChunk* PushFileCommit
+//                                                 -> PushFileResult | Error
+//   PushFile (large file, parallel)
+//     transfer stream:  PushFileBegin{single=false} -> PushFileAccepted | Error
+//     N chunk streams:  PushChunk                   -> ChunkAck | Error
+//     transfer stream:  PushFileCommit (then FIN)   -> PushFileResult | Error
+//     Resetting the transfer stream aborts the transfer; the agent deletes the
+//     partial file.
+//
+// Paths on the wire are absolute and use forward slashes:
+//   Windows "C:/Users/alice/Share/a.txt", POSIX "/srv/share/a.txt".
+syntax = "proto3";
+
+package dcp.v1;
+
+option go_package = "desktopconnector/internal/pb;pb";
+option csharp_namespace = "AgentConnector.Protocol";
+
+message Envelope {
+  oneof msg {
+    Hello hello = 1;
+    HelloAck hello_ack = 2;
+    Reauth reauth = 3;
+    ReauthAck reauth_ack = 4;
+    Ping ping = 5;
+    Pong pong = 6;
+    Goodbye goodbye = 7;
+    Error error = 8;
+    InfoRequest info_request = 9;
+    ServerInfo server_info = 10;
+    UserAuth user_auth = 11;
+    UserLogout user_logout = 12;
+    UserBinding user_binding = 13;
+
+    ListDirectoryRequest list_directory = 20;
+    ListDirectoryResponse list_directory_result = 21;
+    StatFileRequest stat_file = 22;
+    StatFileResponse stat_file_result = 23;
+    PullFileRequest pull_file = 24;
+    DataChunk data = 25;
+    PullFileEnd pull_file_end = 26;
+    PushFileBegin push_file = 27;
+    PushFileAccepted push_file_accepted = 28;
+    PushChunk push_chunk = 29;
+    ChunkAck chunk_ack = 30;
+    PushFileCommit push_file_commit = 31;
+    PushFileResult push_file_result = 32;
+
+    SpeedTestRequest speed_test = 40;
+    SpeedTestResult speed_test_result = 41;
+  }
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_NOT_FOUND = 1;
+  ERROR_CODE_PERMISSION_DENIED = 2;
+  ERROR_CODE_INVALID_ARGUMENT = 3;
+  ERROR_CODE_ALREADY_EXISTS = 4;
+  ERROR_CODE_IS_DIRECTORY = 5;
+  ERROR_CODE_NOT_DIRECTORY = 6;
+  ERROR_CODE_CHECKSUM_MISMATCH = 7;
+  ERROR_CODE_FILE_CHANGED = 8;
+  ERROR_CODE_IO = 9;
+  ERROR_CODE_UNAUTHENTICATED = 10;
+  ERROR_CODE_UNSUPPORTED_VERSION = 11;
+  ERROR_CODE_RESOURCE_EXHAUSTED = 12;
+  ERROR_CODE_INTERNAL = 13;
+}
+
+message Error {
+  ErrorCode code = 1;
+  string message = 2;
+}
+
+// A directory the agent allows the server to access.
+message Root {
+  string path = 1;
+  bool writable = 2;
+}
+
+message Hello {
+  uint32 protocol_version = 1;  // 1
+  string agent_version = 2;
+  string hostname = 3;
+  string os = 4;
+  string token = 5;             // optional DCP JWT (required only if the server is configured with a signing key)
+  repeated Root roots = 6;
+  PlatformAuth platform = 7;    // signed-in platform user, absent = not signed in (tmp_user)
+}
+
+// Credentials of the user signed in to the agent platform (AgentService).
+// The server verifies the access token with the platform before it uses the
+// user id; it never stores or logs the token.
+message PlatformAuth {
+  string user_id = 1;           // platform user id (UUID)
+  string access_token = 2;      // platform access token (Bearer)
+  string email = 3;
+  string display_name = 4;
+}
+
+message UserAuth {
+  PlatformAuth platform = 1;
+}
+
+message UserLogout {
+}
+
+// The platform user a session is bound to, and where the server keeps its data.
+message UserBinding {
+  string user_id = 1;           // UUID, or "tmp_user" when not signed in
+  bool verified = 2;            // confirmed by the platform
+  string email = 3;
+  string display_name = 4;
+  string data_dir = 5;          // server directory for this client's data
+  string note = 6;              // e.g. why verification was not possible
+}
+
+message HelloAck {
+  string session_id = 1;
+  string client_id = 2;         // device id from the client certificate
+  string user = 3;              // DCP JWT subject (empty without a DCP token)
+  int64 token_expires_unix = 4; // DCP JWT expiry (0 without a DCP token)
+  repeated Root roots = 5;      // roots accepted by the server, normalized
+  repeated string rejected_roots = 6;
+  uint32 max_frame_size = 7;
+  ServerInfo server = 8;
+  UserBinding binding = 9;
+}
+
+message InfoRequest {
+}
+
+// Version and build details of the server.
+message ServerInfo {
+  string version = 1;           // e.g. "0.2.0"
+  string commit = 2;
+  string build_time = 3;        // RFC 3339, UTC
+  string go_version = 4;
+  string quic_version = 5;      // quic-go module version
+  string os_arch = 6;           // e.g. "linux/amd64"
+  uint32 protocol_version = 7;
+  int64 started_unix = 8;       // server process start
+  int64 server_time_unix_nano = 9;
+  uint32 speed_test_max_ms = 10;      // 0 = speed test disabled
+  uint32 speed_test_max_streams = 11; // per session
+}
+
+message Reauth {
+  string token = 1;
+}
+
+message ReauthAck {
+  int64 token_expires_unix = 1;
+}
+
+message Ping {
+  int64 unix_nano = 1;
+}
+
+message Pong {
+  int64 unix_nano = 1;
+}
+
+message Goodbye {
+  string reason = 1;
+}
+
+message FileInfo {
+  string name = 1;
+  string path = 2;
+  bool is_dir = 3;
+  uint64 size = 4;
+  int64 mtime_unix_nano = 5;
+  bool read_only = 6;
+  bool hidden = 7;
+  bool is_link = 8;             // symlink / junction / other reparse point
+}
+
+message ListDirectoryRequest {
+  string path = 1;
+  uint32 max_entries = 2;       // 0 = agent default
+}
+
+message ListDirectoryResponse {
+  FileInfo dir = 1;
+  repeated FileInfo entries = 2;
+  bool truncated = 3;
+}
+
+message StatFileRequest {
+  string path = 1;
+}
+
+message StatFileResponse {
+  FileInfo info = 1;
+}
+
+message PullFileRequest {
+  string path = 1;
+  uint64 offset = 2;
+  uint64 length = 3;            // 0 = to end of file
+  // Precondition, used when expect_mtime_unix_nano != 0: the agent answers
+  // FILE_CHANGED if the file's size or modification time differ.
+  uint64 expect_size = 4;
+  int64 expect_mtime_unix_nano = 5;
+}
+
+// File data. In PullFile it flows agent -> server, in single-stream PushFile
+// server -> agent. Each DataChunk carries at most 1 MiB.
+message DataChunk {
+  uint64 offset = 1;
+  bytes data = 2;
+}
+
+message PullFileEnd {
+  uint64 bytes = 1;
+  bool eof = 2;
+}
+
+message PushFileBegin {
+  string path = 1;
+  uint64 total_size = 2;
+  bytes sha256 = 3;             // optional here; PushFileCommit carries it
+  bool overwrite = 4;
+  bool single = 5;              // whole file follows on this stream
+}
+
+message PushFileAccepted {
+  string transfer_id = 1;
+}
+
+message PushChunk {
+  string transfer_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+message ChunkAck {
+  uint64 offset = 1;
+  uint32 length = 2;
+}
+
+message PushFileCommit {
+  bytes sha256 = 1;             // SHA-256 of the whole file, required
+}
+
+message PushFileResult {
+  FileInfo info = 1;
+  bytes sha256 = 2;
+}
+
+enum SpeedTestDirection {
+  SPEED_TEST_DIRECTION_DOWNLOAD = 0;  // server -> agent
+  SPEED_TEST_DIRECTION_UPLOAD = 1;    // agent -> server
+}
+
+message SpeedTestRequest {
+  SpeedTestDirection direction = 1;
+  uint32 duration_ms = 2;       // clamped by the server
+}
+
+// Measured by the server: bytes it sent (download) or received (upload) on
+// this stream, and the time from the request to the end of the data.
+message SpeedTestResult {
+  uint64 bytes = 1;
+  int64 elapsed_ns = 2;
+}

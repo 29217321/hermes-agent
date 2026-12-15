@@ -1,0 +1,6 @@
+/.toolchain/
+/bin/
+/test-deploy/
+*.key
+*.token
+*.jwt
