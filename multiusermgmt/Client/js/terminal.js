@@ -1,252 +1,175 @@
-// Live console: the browser is an ACP (Agent Client Protocol) client of the agent's Hermes, through the
-// server's guard (Server/acp_console.py), over plain HTTP: one streamed response brings the agent's messages
-// (Server/console_routes.py), every message of ours is a POST to that stream's channel. The task the user submitted runs in the container's Hermes gateway,
-// so it finishes even when this page is closed; reopening the page replays the conversation and follows
-// a task that is still running.
+// Web console: xterm.js showing the agent's Hermes command-line chat, which runs on a pseudo-terminal kept by
+// the server (Server/terminal_sessions.py). This page only attaches to it over a WebSocket: closing the page,
+// reloading it or losing the network leaves the program and its task running; reattaching replays the
+// recent output, then follows live. Typed text goes through the input line (checked by the server); only a
+// few keys reach the terminal directly (Enter, ↑/↓, Esc, Ctrl-C, digits) for menus and interrupting.
 
-import { api, streamGet } from './api.js';
-import { h, stripAnsi } from './dom.js';
+import { Terminal } from '../vendor/xterm/xterm.js';
+import { FitAddon } from '../vendor/xterm/addon-fit.js';
+import { api } from './api.js';
+import { h } from './dom.js';
 
 const RETRY_DELAYS = [1000, 2000, 5000, 10000, 20000];
-const STOP_REASONS = {
-  cancelled: '已停止', max_tokens: '已达到输出长度上限', max_turn_requests: '已达到单次任务轮数上限', refusal: '模型拒绝了此请求',
+const CLOSE_REASONS = {
+  4401: '连接凭证已过期，正在重新连接…',
+  4403: '当前网址不被允许连接，请从平台首页进入。',
+  4409: '智能体未在运行。',
+  4429: '该智能体打开的窗口过多（刚断开的连接可能尚未释放），稍后自动重试…',
+  4503: '与智能体的连接中断，正在重新连接…',
 };
-const TOOL_STATUS = { pending: '等待', in_progress: '执行中', completed: '完成', failed: '失败' };
+const FINAL_CLOSE = new Set([4403, 4409]);
+// What a key typed in the terminal sends; everything else typed there moves to the input line.
+const TERMINAL_KEYS = {
+  '\r': 'enter', '\x1b[A': 'up', '\x1bOA': 'up', '\x1b[B': 'down', '\x1bOB': 'down', '\x1b': 'esc', '\x03': 'interrupt',
+};
+const THEME = {
+  background: '#0b1716', foreground: '#d8ece5', cursor: '#7fd8b8', selectionBackground: '#2d4a43',
+  black: '#0b1716', brightBlack: '#5d7d74', green: '#4fc49a', brightGreen: '#8ee6c4', yellow: '#e9b949',
+  red: '#e2635a', blue: '#6fa8dc', cyan: '#7fd8b8', magenta: '#c391e6', white: '#d8ece5',
+};
 
 export function createTerminal(agent, { readOnly = false } = {}) {
-  let link = null;  // the open stream: { channel, abort }
-  let sendChain = Promise.resolve();  // our messages reach the server in order
+  let ws = null;
   let closed = false;
-  let sessionId = null;
-  let nextId = 1;
+  let disposed = false;
+  let connecting = false;
   let retries = 0;
   let retryTimer = null;
-  let running = 0;
-  const calls = new Map();
-  const history = [];
-  let historyIndex = 0;
+  let fitTimer = null;
+  let sentSize = '';
 
-  const output = h('div', { class: 'term-output', role: 'log', 'aria-live': 'polite', 'aria-label': '智能体输出' });
+  const screen = h('div', { class: 'term-screen' });
   const state = h('span', { class: 'term-state' }, '连接中…');
-  const usage = h('span', { class: 'term-usage', hidden: true });
+  const notice = h('p', { class: 'term-notice', role: 'status', hidden: true });
   const newChat = h('button', {
     class: 'term-bar-btn', type: 'button',
-    title: '开始新话题：清空窗口，智能体不再带着之前的对话上下文回答。之前的对话仍保存在智能体的历史中，长期记忆不受影响。',
+    title: '开始新话题：智能体在新的会话中回答，不再带着之前的对话上下文。之前的对话仍保存在智能体的历史中，长期记忆不受影响。',
   }, '开始新话题');
   const input = h('textarea', {
     class: 'term-input', rows: 1, spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off',
     placeholder: '输入问题或指令，Enter 发送，Shift+Enter 换行', 'aria-label': '发送给智能体的内容',
   });
   const send = h('button', { class: 'btn btn-primary btn-small term-send', type: 'submit' }, '发送');
-  const stop = h('button', { class: 'btn btn-ghost btn-small term-stop', type: 'button', hidden: true }, '停止');
-  const form = h('form', { class: 'term-inputline' }, h('span', { class: 'term-prompt', 'aria-hidden': 'true' }, '❯'),
-    input, stop, send);
+  const form = h('form', { class: 'term-inputline' }, h('span', { class: 'term-prompt', 'aria-hidden': 'true' }, '❯'), input, send);
+  // For phones (no arrow keys) and for Hermes' menus: approval choices, questions, interrupting.
+  const keyButton = (label, key, title) => h('button', {
+    class: 'term-key', type: 'button', title, onClick: () => sendKey(key),
+  }, label);
+  const keys = h('div', { class: 'term-keys', role: 'toolbar', 'aria-label': '终端按键' },
+    keyButton('↑', 'up', '上一项 / 上一条输入'), keyButton('↓', 'down', '下一项 / 下一条输入'),
+    keyButton('回车', 'enter', '确认当前选项'), keyButton('Esc', 'esc', '取消'),
+    keyButton('中断', 'interrupt', '中断智能体正在执行的任务（Ctrl+C）'));
 
-  // ---------- rendering ----------
-  const nearBottom = () => output.scrollHeight - output.scrollTop - output.clientHeight < 48;
-  const keepBottom = (stick) => { if (stick) output.scrollTop = output.scrollHeight; };
-  const append = (node) => {
-    const stick = nearBottom();
-    output.append(node);
-    keepBottom(stick);
-    return node;
+  const term = new Terminal({
+    cursorBlink: true, scrollback: 10000, convertEol: false, allowProposedApi: false, theme: THEME,
+    fontSize: window.matchMedia('(max-width: 760px)').matches ? 13 : 14,
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", "Microsoft YaHei Mono", monospace',
+  });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+
+  const showNotice = (text, tone = 'info') => {
+    notice.textContent = text;
+    notice.dataset.tone = tone;
+    notice.hidden = !text;
   };
-  const notice = (text, cls = 'term-muted') => append(h('div', { class: `term-entry ${cls}` }, text));
+  const local = (text) => term.write(`\r\n\x1b[2m${text}\x1b[0m\r\n`);  // shown here only, never sent
 
-  let userPre = null;   // the user message being replayed chunk by chunk
-  let block = null;     // the agent's current reply
-  function userLine(text) {
-    userPre = h('pre', {}, text);
-    append(h('div', { class: 'term-entry term-user' }, h('span', { class: 'term-who' }, `you@${agent.name} ❯`), userPre));
-    block = null;
-  }
-  function agentBlock() {
-    if (block) return block;
-    const pre = h('pre', {});
-    const el = append(h('div', { class: 'term-entry term-agent' }, pre));
-    let run = null;
-    let runKind = null;
-    const tools = new Map();
-    let plan = null;
-    block = {
-      text(kind, text) {
-        const stick = nearBottom();
-        if (runKind !== kind) {
-          run = h('span', { class: kind === 'thought' ? 'term-thought' : 'term-stdout' });
-          runKind = kind;
-          pre.append(run);
-        }
-        run.append(stripAnsi(text));
-        keepBottom(stick);
-      },
-      tool(update) {
-        const stick = nearBottom();
-        let tool = tools.get(update.toolCallId);
-        if (!tool) {
-          const title = h('span', { class: 'term-tool-title' });
-          const status = h('span', { class: 'term-tool-status' });
-          tool = { el: h('div', { class: 'term-tool' }, h('span', { 'aria-hidden': 'true' }, '⚙ '), title, ' ', status), title, status };
-          tools.set(update.toolCallId, tool);
-          pre.append(tool.el);
-          runKind = null;
-        }
-        if (update.title) tool.title.textContent = update.title;
-        if (update.status) {
-          tool.status.textContent = `[${TOOL_STATUS[update.status] ?? update.status}]`;
-          tool.el.dataset.status = update.status;
-        }
-        keepBottom(stick);
-      },
-      plan(entries) {
-        plan ??= pre.appendChild(h('div', { class: 'term-plan' }));
-        plan.replaceChildren(h('div', { class: 'term-muted' }, '计划：'),
-          ...entries.map((e) => h('div', { 'data-status': e.status }, `${e.status === 'completed' ? '✓' : '·'} ${e.content}`)));
-        runKind = null;
-      },
-      finish(reason) {
-        if (!pre.textContent.trim()) pre.append(h('span', { class: 'term-muted' }, '（没有输出）'));
-        if (reason && reason !== 'end_turn') el.append(h('div', { class: 'term-exit' }, STOP_REASONS[reason] ?? reason));
-      },
-      // In the flow of the reply: what the agent writes after it follows below.
-      insert(node) {
-        const stick = nearBottom();
-        pre.append(node);
-        runKind = null;
-        keepBottom(stick);
-      },
-      fail(message) { el.append(h('div', { class: 'term-error', role: 'alert' }, message)); },
-    };
-    return block;
-  }
-
-  const textOf = (content) => (content?.type === 'text' ? content.text : '');
-  const UPDATES = {
-    user_message_chunk(update) {
-      if (userPre && !block) userPre.append(textOf(update.content));
-      else userLine(textOf(update.content));
-    },
-    agent_message_chunk(update) { agentBlock().text('message', textOf(update.content)); },
-    agent_thought_chunk(update) { agentBlock().text('thought', textOf(update.content)); },
-    tool_call(update) { agentBlock().tool(update); },
-    tool_call_update(update) { agentBlock().tool(update); },
-    plan(update) { agentBlock().plan(update.entries ?? []); },
-    usage_update(update) {
-      if (!update.size) return;
-      usage.hidden = false;
-      usage.textContent = `上下文 ${Math.round((update.used / update.size) * 100)}%`;
-    },
+  // ---------- sending ----------
+  const sendJson = (message) => {
+    if (ws?.readyState !== WebSocket.OPEN) {
+      showNotice('尚未连接到智能体，请稍候再发送。', 'warning');
+      return false;
+    }
+    ws.send(JSON.stringify(message));
+    return true;
   };
-
-  function permissionCard(message) {
-    const params = message.params ?? {};
-    const card = h('div', { class: 'term-permission', role: 'group', 'aria-label': '需要你的确认' },
-      h('div', { class: 'term-permission-title' }, `需要你的确认：${params.toolCall?.title ?? '智能体请求执行一项操作'}`));
-    const buttons = (params.options ?? []).map((option) => h('button', {
-      class: `btn btn-small ${option.kind?.startsWith('reject') ? 'btn-ghost' : 'btn-primary'}`, type: 'button',
-      onClick: () => {
-        reply(message.id, { outcome: { outcome: 'selected', optionId: option.optionId } });
-        buttons.forEach((b) => { b.disabled = true; });
-        card.append(h('div', { class: 'term-muted' }, `已选择：${option.name}`));
-      },
-    }, option.name));
-    card.append(h('div', { class: 'term-permission-actions' }, buttons));
-    agentBlock().insert(card);
+  function sendKey(key) {
+    sendJson({ type: 'key', key });
+  }
+  function submit() {
+    const text = input.value;
+    if (!text.trim()) {
+      sendKey('enter');  // an empty line confirms the highlighted choice of a menu
+      return;
+    }
+    if (sendJson({ type: 'line', text })) {
+      input.value = '';
+      autosize();
+      showNotice('');
+    }
   }
 
-  // ---------- protocol ----------
-  function post(message) {
-    const current = link;
-    if (!current?.channel) return Promise.reject(new Error('连接已断开'));
-    const sent = sendChain.then(() => api(`api/agents/${agent.id}/console/channels/${current.channel}`,
-      { method: 'POST', body: message }));
-    sendChain = sent.catch(() => {});
-    // The server no longer knows the channel: drop the stream, which reconnects.
-    sent.catch((error) => { if (error.status === 404 && link === current) current.abort.abort(); });
-    return sent;
-  }
-  function call(method, params) {
-    const id = nextId++;
-    return new Promise((resolve, reject) => {
-      calls.set(id, { resolve, reject });
-      post({ jsonrpc: '2.0', id, method, params }).catch((error) => {
-        if (calls.delete(id)) reject(error);
-      });
-    });
-  }
-  const notify = (method, params) => { post({ jsonrpc: '2.0', method, params }).catch(() => {}); };
-  const reply = (id, result) => { post({ jsonrpc: '2.0', id, result }).catch(() => {}); };
+  term.onData((data) => {
+    const key = TERMINAL_KEYS[data] ?? (/^[1-9]$/.test(data) ? data : null);
+    if (key) {
+      sendJson({ type: 'key', key });
+      return;
+    }
+    if (data.startsWith('\x1b')) return;  // other keys (←, →, F1, …) are not passed on
+    // Text typed or pasted in the terminal goes to the input line, where it is sent as a checked line.
+    const text = data.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, '');
+    if (!text || form.hidden) return;
+    input.value += text;
+    autosize();
+    input.focus();
+  });
 
-  async function onReady(remembered) {
-    output.replaceChildren();
-    userPre = null;
-    block = null;
-    sessionId = null;
-    await call('initialize', {});
-    if (remembered) {
-      try {
-        await call('session/load', { sessionId: remembered });
-        sessionId = remembered;
-      } catch (error) {
-        // Never replace the conversation because loading failed (the gateway may still be starting): a new
-        // session here would become the remembered one and the earlier conversation would stay out of reach.
-        notice(`暂时无法载入之前的对话（${error.message}），稍后自动重试。如果想放弃它，可以点击“开始新话题”。`,
-          'term-error');
-        const current = link;
-        const delay = RETRY_DELAYS[Math.min(retries, RETRY_DELAYS.length - 1)];
-        retries += 1;
-        retryTimer = setTimeout(() => { if (link === current) current.abort.abort(); }, delay);
-        setBusy(false);
-        return;
+  // ---------- size ----------
+  function refit() {
+    clearTimeout(fitTimer);
+    fitTimer = setTimeout(() => {
+      if (!screen.isConnected || !screen.clientWidth || !screen.clientHeight) return;
+      fit.fit();
+      const size = `${term.cols}x${term.rows}`;
+      if (size !== sentSize && ws?.readyState === WebSocket.OPEN) {
+        sentSize = size;
+        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
       }
-    } else {
-      sessionId = (await call('session/new', {})).sessionId;
+    }, 120);
+  }
+  const resizeObserver = new ResizeObserver(refit);
+  const onViewport = () => refit();
+  const onVisible = () => { if (document.visibilityState === 'visible') { refit(); if (!ws && !closed) connect(); } };
+
+  // ---------- connection ----------
+  function onMessage(event) {
+    if (typeof event.data !== 'string') {
+      term.write(new Uint8Array(event.data));
+      return;
     }
-    if (!output.childElementCount) {
-      notice(`已连接到智能体「${agent.name}」。输入问题或指令开始对话；关闭页面后，已提交的任务会继续在云端执行。`);
+    let message;
+    try { message = JSON.parse(event.data); } catch { return; }
+    if (message.type === 'attached') {
+      // The output that follows starts with the server's scrollback: a fresh screen avoids showing it twice.
+      term.reset();
+      retries = 0;
+      state.textContent = '就绪';
+      showNotice('');
+      sentSize = `${message.cols}x${message.rows}`;
+      refit();
+    } else if (message.type === 'reset') {
+      term.reset();
+      showNotice('已开始新话题。之前的对话仍保存在智能体的历史中，长期记忆不受影响。', 'success');
+    } else if (message.type === 'exited') {
+      state.textContent = '已退出';
+      local('[智能体程序已退出，按回车或发送内容即可重新启动，对话会接着之前的继续]');
+    } else if (message.type === 'rejected') {
+      showNotice(message.message, 'warning');
+    } else if (message.type === 'closed') {
+      showNotice(message.reason, 'warning');
     }
-    block = null;
-    retries = 0;
-    setBusy(false);
-    if (!form.hidden) input.focus();
   }
 
-  function onMessage(message) {
-    if (message.method === '_mum/ready') {
-      if (link) link.channel = message.params?.channel ?? null;
-      onReady(message.params?.sessionId ?? null).catch((error) => notice(`连接失败：${error.message}`, 'term-error'));
-    } else if (message.method === 'session/update') {
-      // A task of the previous session may still be streaming after "开始新话题"; it is not this conversation.
-      if (message.params?.sessionId && sessionId && message.params.sessionId !== sessionId) return;
-      UPDATES[message.params?.update?.sessionUpdate]?.(message.params.update);
-    } else if (message.method === 'session/request_permission' && message.id !== undefined) {
-      permissionCard(message);
-    } else if (message.id !== undefined && calls.has(message.id)) {
-      const { resolve, reject } = calls.get(message.id);
-      calls.delete(message.id);
-      if (message.error) reject(new Error(message.error.message ?? '请求失败'));
-      else resolve(message.result ?? {});
-    }
-  }
-
-  function onClosed(error) {
-    link = null;
-    for (const { reject } of calls.values()) reject(new Error('连接已断开'));
-    calls.clear();
-    running = 0;
-    setBusy(false);
+  function onClose(event) {
+    ws = null;
     if (closed) return;
-    if ([401, 404, 409].includes(error?.status)) {
-      lock(error.message, '已断开');
+    if (FINAL_CLOSE.has(event.code)) {
+      lock(CLOSE_REASONS[event.code], '已断开');
       return;
     }
     state.textContent = '重新连接中…';
-    if (retries === 0) {
-      notice(error?.status === 429 ? error.message : '连接中断，正在重新连接…（已提交的任务仍在云端执行）');
-    }
-    scheduleConnect();
-  }
-
-  function scheduleConnect() {
+    if (retries === 0) showNotice(CLOSE_REASONS[event.code] ?? '连接中断，正在重新连接…（已提交的任务仍在云端执行）', 'warning');
     const delay = RETRY_DELAYS[Math.min(retries, RETRY_DELAYS.length - 1)];
     retries += 1;
     retryTimer = setTimeout(connect, delay);
@@ -254,89 +177,40 @@ export function createTerminal(agent, { readOnly = false } = {}) {
 
   async function connect() {
     retryTimer = null;
-    if (closed) return;
-    const current = { channel: null, abort: new AbortController() };
-    link = current;
-    let failure = null;
+    if (closed || ws || connecting) return;
+    connecting = true;
+    let ticket;
     try {
-      await streamGet(`api/agents/${agent.id}/console/stream`, onMessage, current.abort.signal);
+      ticket = (await api(`api/agents/${agent.id}/console/ticket`, { method: 'POST' })).ticket;
     } catch (error) {
-      failure = error;
-    }
-    if (link === current) onClosed(failure);
-  }
-
-  // ---------- input ----------
-  function setBusy(busy) {
-    state.textContent = busy ? '执行中…' : (link?.channel ? '就绪' : state.textContent);
-    state.classList.toggle('busy', busy);
-    stop.hidden = !busy;
-    newChat.disabled = busy;
-  }
-
-  async function submit() {
-    const text = input.value;
-    if (!text.trim()) return;
-    if (!link?.channel || !sessionId) {
-      notice('尚未连接到智能体，请稍候再发送。');
+      if (closed) return;
+      if (error.status === 409 || error.status === 404) { lock(error.message, '已断开'); return; }
+      onClose({ code: 0 });
       return;
-    }
-    history.push(text);
-    historyIndex = history.length;
-    input.value = '';
-    autosize();
-    userLine(text);
-    const answer = agentBlock();
-    running += 1;
-    setBusy(true);
-    try {
-      const result = await call('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
-      answer.finish(result.stopReason);
-    } catch (error) {
-      answer.fail(error.message === '连接已断开'
-        ? '连接已断开：任务仍在云端继续执行，重新连接后可以看到结果。' : error.message);
     } finally {
-      running = Math.max(0, running - 1);
-      if (!running) setBusy(false);
-      if (block === answer) block = null;
+      connecting = false;
     }
+    if (closed || ws) return;
+    if (screen.clientWidth && screen.clientHeight) fit.fit();
+    const url = new URL(`api/agents/${agent.id}/console/terminal`, location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.searchParams.set('ticket', ticket);
+    url.searchParams.set('cols', term.cols);
+    url.searchParams.set('rows', term.rows);
+    ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    ws.addEventListener('message', onMessage);
+    ws.addEventListener('close', onClose);
   }
 
+  // ---------- input line ----------
   function autosize() {
     input.style.height = 'auto';
-    input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
+    input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
   }
-
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     submit();
-  });
-  stop.addEventListener('click', () => { if (sessionId) notify('session/cancel', { sessionId }); });
-
-  // A fresh Hermes session on the open connection (the server's guard lets session/new switch to it and
-  // remembers it). Without a connection, the next one starts fresh: the server has forgotten the old one.
-  async function startNewSession() {
-    if (!link?.channel) return;
-    clearTimeout(retryTimer);  // a pending retry of a failed load: this replaces that conversation
-    sessionId = (await call('session/new', {})).sessionId;
-    retries = 0;
-    output.replaceChildren();
-    userPre = null;
-    block = null;
-    notice('已开始新话题。之前的对话仍保存在智能体的历史中，长期记忆不受影响。');
-    if (!form.hidden) input.focus();
-  }
-
-  newChat.addEventListener('click', async () => {
-    newChat.disabled = true;
-    try {
-      await api(`api/agents/${agent.id}/console/new-session`, { method: 'POST' });
-      await startNewSession();
-    } catch (error) {
-      notice(error.message, 'term-error');
-    } finally {
-      newChat.disabled = running > 0;
-    }
   });
   input.addEventListener('input', autosize);
   input.addEventListener('keydown', (event) => {
@@ -344,41 +218,58 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       submit();
-      return;
-    }
-    const singleLine = !input.value.includes('\n');
-    if (event.key === 'ArrowUp' && singleLine && historyIndex > 0) {
+    } else if (!input.value && ['ArrowUp', 'ArrowDown', 'Escape'].includes(event.key)) {
+      // On an empty input line the arrows and Esc work Hermes' menus and input history.
       event.preventDefault();
-      historyIndex -= 1;
-      input.value = history[historyIndex];
-    } else if (event.key === 'ArrowDown' && singleLine && historyIndex < history.length) {
-      event.preventDefault();
-      historyIndex += 1;
-      input.value = history[historyIndex] ?? '';
+      sendKey({ ArrowUp: 'up', ArrowDown: 'down', Escape: 'esc' }[event.key]);
+      input.focus();
     }
   });
+  newChat.addEventListener('click', startNewSession);
+
+  async function startNewSession() {
+    newChat.disabled = true;
+    try {
+      await api(`api/agents/${agent.id}/console/new-session`, { method: 'POST' });  // the server restarts the program
+    } catch (error) {
+      showNotice(error.message, 'error');
+    } finally {
+      newChat.disabled = false;
+    }
+  }
 
   // Read-only: no connection, the input line goes away.
   function lock(message, label = '已暂停') {
     closed = true;
     clearTimeout(retryTimer);
-    link?.abort.abort();
-    link = null;
+    ws?.close(1000, 'locked');
+    ws = null;
     form.hidden = true;
+    keys.hidden = true;
     newChat.hidden = true;
     state.textContent = label;
-    state.classList.remove('busy');
-    if (message) notice(message);
+    if (message) showNotice(message, 'info');
   }
 
   const element = h('section', { class: 'terminal', 'aria-label': `${agent.name} 交互窗口` },
     h('div', { class: 'term-bar' },
       h('span', { class: 'term-dots', 'aria-hidden': 'true' }, h('i', {}), h('i', {}), h('i', {})),
-      h('span', { class: 'term-title' }, `${agent.profile}@${agent.container_name}`), usage, newChat, state),
-    output, form);
+      h('span', { class: 'term-title' }, `${agent.profile}@${agent.container_name}`), newChat, state),
+    screen, notice, keys, form);
 
-  if (readOnly) lock('智能体已暂停，恢复后可以继续对话并查看之前的记录。');
-  else connect();
+  // xterm measures its cell size when opened: open once the element is in the page.
+  requestAnimationFrame(() => {
+    if (disposed) return;
+    term.open(screen);
+    refit();
+    resizeObserver.observe(screen);
+    window.visualViewport?.addEventListener('resize', onViewport);
+    window.addEventListener('orientationchange', onViewport);
+    document.addEventListener('visibilitychange', onVisible);
+    document.fonts?.ready.then(refit);
+    if (readOnly) lock('智能体已暂停，恢复后可以继续对话并查看之前的记录。');
+    else connect();
+  });
 
   return {
     element,
@@ -387,9 +278,16 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     focus: () => { if (!form.hidden) input.focus(); },
     dispose: () => {
       closed = true;
+      disposed = true;
       clearTimeout(retryTimer);
-      link?.abort.abort();
-      link = null;
+      clearTimeout(fitTimer);
+      resizeObserver.disconnect();
+      window.visualViewport?.removeEventListener('resize', onViewport);
+      window.removeEventListener('orientationchange', onViewport);
+      document.removeEventListener('visibilitychange', onVisible);
+      ws?.close(1000, 'left');
+      ws = null;
+      term.dispose();
     },
   };
 }

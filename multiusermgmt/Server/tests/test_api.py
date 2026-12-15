@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import io
 import json
@@ -265,9 +264,9 @@ def test_deleting_an_agent_removes_its_profile_and_the_last_one_the_container_af
     assert fresh["container_name"] != container  # a new container, not the removed one's name
 
 
-def test_the_service_does_not_start_on_tables_of_an_older_layout(env):
+def test_the_service_does_not_start_on_tables_that_do_not_match_the_schema(env):
     with psycopg.connect(env.database_url) as conn:
-        conn.execute("ALTER TABLE agents RENAME COLUMN profile TO container_name")  # one container per agent
+        conn.execute("ALTER TABLE agents RENAME COLUMN profile TO container_name")
         conn.commit()
     try:
         with pytest.raises(RuntimeError, match="run ./init.sh"):
@@ -589,151 +588,115 @@ def wait_until(condition, timeout=5.0):
         time.sleep(0.02)
 
 
-def test_acp_guard_and_exec_stream_keep_the_browser_to_chat_methods():
-    """Against the fake ``hermes acp``: rebuilt parameters, refused methods, file requests answered here."""
-    import asyncio
-    import socket
+def test_console_input_passes_text_and_menu_keys_but_not_hermes_commands():
+    from terminal_sessions import InputRejected, clamp_size, key_input, line_input
 
-    from acp_console import AcpGuard, ExecStream
-    from conftest import FakeAcpAgent
-
-    async def scenario():
-        ours, theirs = socket.socketpair()
-        agent = FakeAcpAgent(theirs)
-        agent.start()
-        stream, guard = await ExecStream.open(ours), AcpGuard(None)
-        messages = stream.messages()
-        shown: list[dict] = []
-
-        async def browser(message):
-            routed = guard.from_browser(message)
-            shown.extend(routed.to_browser)
-            for m in routed.to_agent:
-                await stream.send(m)
-            return routed
-
-        async def pump(until):
-            while not until():
-                routed = guard.from_agent(await anext(messages))
-                shown.extend(routed.to_browser)
-                for m in routed.to_agent:
-                    await stream.send(m)
-
-        await browser({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                       "params": {"clientCapabilities": {"terminal": True, "fs": {"readTextFile": True}}}})
-        await browser({"jsonrpc": "2.0", "id": 2, "method": "session/new",
-                       "params": {"cwd": "/", "mcpServers": [{"name": "x", "command": "sh"}]}})
-        await pump(lambda: guard.session_id is not None)
-        assert guard.session_id == "S1"
-        for refused in ("session/set_model", "session/fork", "authenticate", "terminal/create"):
-            await browser({"jsonrpc": "2.0", "id": refused, "method": refused, "params": {}})
-        assert await browser({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": "other"}}) \
-            and shown[-1]["error"]["message"] == "unknown session"
-        assert (await browser({"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {
-            "sessionId": "S1", "prompt": [{"type": "image", "data": "x"}]}})).prompt_text is None
-        routed = await browser({"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": {
-            "sessionId": "S1", "prompt": [{"type": "text", "text": "hi"}]}})
-        assert routed.prompt_text == "hi"
-        await pump(lambda: shown[-1].get("method") == "session/request_permission")
-        await browser({"jsonrpc": "2.0", "id": "perm-1", "result": {"outcome": {"outcome": "selected", "optionId": "deny"}}})
-        await pump(lambda: shown[-1].get("id") == 5)
-        await stream.close()
-        return agent, shown
-
-    agent, shown = asyncio.run(scenario())
-    sent = agent.received
-    assert sent[0]["params"]["clientCapabilities"] == {"fs": {"readTextFile": False, "writeTextFile": False},
-                                                       "terminal": False}
-    assert sent[1]["params"] == {"cwd": "/opt/data", "mcpServers": []}
-    assert {"jsonrpc": "2.0", "id": "fs-1", "error": {"code": -32601,
-            "message": "fs/read_text_file is not supported by this client"}} in sent
-    assert not any(m.get("method", "").startswith(("fs/", "terminal/", "session/set", "session/fork", "authenticate"))
-                   for m in sent)
-    assert [m["error"]["code"] for m in shown if m.get("id") in ("session/set_model", "session/fork",
-                                                                "authenticate", "terminal/create")] == [-32601] * 4
-    assert not any(m.get("method") == "fs/read_text_file" for m in shown)
-    assert shown[-2]["params"]["update"]["content"]["text"] == "echo: hi (deny)"
-    assert shown[-1] == {"jsonrpc": "2.0", "id": 5, "result": {"stopReason": "end_turn"}}
+    assert line_input("你好\r\n第二行") == "\x1b[200~你好\n第二行\x1b[201~\r".encode()
+    # Control characters cannot act as keys (Ctrl-A + "/" would turn the line into a command).
+    assert line_input("config\x01/\x1b[D x") == b"\x1b[200~config/[D x\x1b[201~\r"
+    for refused in ("/config set model.default x", "  /MCP add", "/prompt", "/new", "/quit", "/help", "", " \n ",
+                    # Hermes' ! shell mode
+                    "!id", "  !cat ~/.hermes/.env",
+                    # prefixes Hermes' input cleaning removes before it looks for a command
+                    "[200~/yolo", "^[[200~/model foo", "00~/skills install x", "<1;2;3M/mcp add", "[12;5R!id",
+                    # any line of a text: a pasted line may land at the start of Hermes' input
+                    "hello\n/config set x", "hello\n  !id",
+                    # a path Hermes' completion would normalize into "!…"
+                    "./!", "see a/../!x"):
+        with pytest.raises(InputRejected):
+            line_input(refused)
+    assert line_input("fix the bug! then 1/2 of it") == b"\x1b[200~fix the bug! then 1/2 of it\x1b[201~\r"
+    assert [key_input(k) for k in ("enter", "up", "interrupt", "3")] == [b"\r", b"\x1b[A", b"\x03", b"3"]
+    for refused in ("tab", "ctrl-a", "/", "0", None):
+        with pytest.raises(InputRejected):
+            key_input(refused)
+    assert clamp_size(9999, 1) == (500, 5)
+    with pytest.raises(InputRejected):
+        clamp_size("80", 24)
 
 
-@contextlib.contextmanager
-def live_server(env):
-    """The app under a real uvicorn: TestClient cannot follow a response that streams until closed."""
-    import socket
-    import threading
-
-    import uvicorn
-
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    app = create_app(env.settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)
-    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", loop="none"))
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-    wait_until(lambda: server.started, timeout=20)
-    try:
-        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
-    finally:
-        server.should_exit = True
-        thread.join(10)
+def _read_until(ws, done, limit=100):
+    """Terminal output (bytes) and control messages (dicts) from the console WebSocket until ``done``."""
+    output, events = bytearray(), []
+    for _ in range(limit):
+        message = ws.receive()
+        if message.get("bytes") is not None:
+            output += message["bytes"]
+        elif message.get("text") is not None:
+            events.append(json.loads(message["text"]))
+        else:
+            events.append({"type": "websocket.close", "code": message.get("code")})
+        if done(bytes(output), events):
+            return bytes(output), events
+    raise AssertionError(f"not seen: {bytes(output)!r} {events}")
 
 
-def test_live_console_streams_over_plain_http_and_continues_the_same_hermes_session(env, monkeypatch):
-    import httpx
+def test_console_terminal_outlives_its_viewers_and_replays_its_output(env):
+    from agent_runtime import terminal_command
+    from starlette.websockets import WebSocketDisconnect
 
-    import console_routes
-
-    monkeypatch.setattr(console_routes, "HEARTBEAT_SECONDS", 0.2)
     c, auth = env.client, register_and_verify(env)
-    mallory = register_and_verify(env, "mallory@example.com")
     agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
-    url = f"/api/agents/{agent['id']}/console"
-    with live_server(env) as base, httpx.Client(base_url=base, headers=auth, timeout=10) as http:
-        with http.stream("GET", f"{url}/stream") as r:
-            assert r.status_code == 200 and r.headers["content-type"].startswith("application/x-ndjson")
-            lines = (json.loads(line) for line in r.iter_lines() if line)  # empty lines are keep-alives
-            ready = next(lines)
-            assert ready["method"] == "_mum/ready" and ready["params"]["sessionId"] is None
-            channel = f"{url}/channels/{ready['params']['channel']}"
+    base = f"/api/agents/{agent['id']}/console"
 
-            def send(message):
-                assert http.post(channel, json=message).status_code == 204
+    def connect(cols=120, rows=40, headers=None):
+        ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
+        return c.websocket_connect(f"{base}/terminal?ticket={ticket}&cols={cols}&rows={rows}",
+                                   headers=headers or {"origin": "http://testserver"})
 
-            send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            assert next(lines)["id"] == 1
-            send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
-            assert next(lines)["result"] == {"sessionId": "S1"}
-            send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": "S1", "prompt": [{"type": "text", "text": "你好"}]}})
-            question = next(lines)
-            assert question["method"] == "session/request_permission"
-            # The channel is only the stream owner's.
-            assert http.post(channel, json={"jsonrpc": "2.0", "method": "session/cancel"},
-                             headers=mallory).status_code == 404
-            send({"jsonrpc": "2.0", "id": question["id"],
-                  "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}})
-            assert next(lines)["params"]["update"]["content"]["text"] == "echo: 你好 (allow)"
-            assert next(lines) == {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
-        assert env.runtime.console_argv == [["hermes", "-p", agent["profile"], "acp"]]
-        wait_until(lambda: any(m.get("id") == "fs-1" for m in env.runtime.consoles[-1].received))
-        # A closed stream takes its channel with it.
-        wait_until(lambda: http.post(channel, json={"jsonrpc": "2.0", "method": "x"}).status_code == 404)
+    def send(ws, **message):
+        ws.send_text(json.dumps(message))
 
-        # The next window continues the remembered session; Hermes replays it.
-        with http.stream("GET", f"{url}/stream") as r:
-            lines = (json.loads(line) for line in r.iter_lines() if line)
-            ready = next(lines)
-            assert ready["params"]["sessionId"] == "S1"
-            http.post(f"{url}/channels/{ready['params']['channel']}",
-                      json={"jsonrpc": "2.0", "id": 1, "method": "session/load", "params": {"sessionId": "S1"}})
-            assert next(lines)["params"]["update"]["sessionUpdate"] == "user_message_chunk"
-            assert next(lines) == {"jsonrpc": "2.0", "id": 1, "result": {}}
+    with connect() as ws:
+        output, events = _read_until(ws, lambda out, ev: "Hermes 你好".encode() in out)
+        assert events[0] == {"type": "attached", "restarted": True, "cols": 120, "rows": 40}
+        send(ws, type="line", text="你好")
+        _read_until(ws, lambda out, ev: b"got b'\\x1b[200~" in out)
+        send(ws, type="line", text="/config set x y")
+        _, events = _read_until(ws, lambda out, ev: ev)
+        assert events[0]["type"] == "rejected" and "/config" in events[0]["message"]
+        send(ws, type="key", key="up")
+        _read_until(ws, lambda out, ev: b"got b'\\x1b[A'" in out)
+        send(ws, type="resize", cols=90, rows=30)
+        wait_until(lambda: env.runtime.resizes[-1] == ("exec-1", 90, 30))
+    program = env.runtime.terminals[0]
+    assert program.argv == terminal_command(agent["profile"], 0) and program.is_alive()  # the page left, it did not
 
-        assert http.get(f"{url}/stream", headers={"Authorization": ""}).status_code == 401
-        assert http.get(f"{url}/stream", headers=mallory).status_code == 404
-        assert c.post(f"{url}/new-session", headers=auth).status_code == 200
-        with http.stream("GET", f"{url}/stream") as r:
-            assert json.loads(next(line for line in r.iter_lines() if line))["params"]["sessionId"] is None
+    # A second window (or a reload) attaches to the same program and sees what happened before.
+    with connect() as ws:
+        output, events = _read_until(ws, lambda out, ev: b"got b'\\x1b[A'" in out)
+        assert events[0]["restarted"] is False and "Hermes 你好".encode() in output
+    assert len(env.runtime.terminals) == 1
+
+    # Only from this site, with a fresh ticket of the agent's owner.
+    def close_code(ws_cm):
+        with ws_cm as ws, pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_bytes()
+        return closed.value.code
+
+    assert close_code(connect(headers={"origin": "https://evil.example"})) == 4403
+    assert close_code(c.websocket_connect(f"{base}/terminal?ticket=nope")) == 4401
+    assert c.post(f"{base}/ticket", headers=register_and_verify(env, "mallory@example.com")).status_code == 404
+
+    with connect() as ws:
+        _read_until(ws, lambda out, ev: ev)
+        # "开始新话题": the program starts again on the next session title, with a clear screen.
+        assert c.post(f"{base}/new-session", headers=auth).status_code == 200
+        _, events = _read_until(ws, lambda out, ev: {"type": "reset"} in ev)
+        wait_until(lambda: len(env.runtime.terminals) == 2)
+        assert env.runtime.terminals[1].argv == terminal_command(agent["profile"], 1)
+        # A program that ends (a crash) is started again by the next input.
+        send(ws, type="line", text="exit")
+        _read_until(ws, lambda out, ev: {"type": "exited"} in ev)
+        send(ws, type="key", key="enter")
+        _, events = _read_until(ws, lambda out, ev: any(e.get("restarted") for e in ev))
+        wait_until(lambda: len(env.runtime.terminals) == 3)
+        # Pausing the agent ends the program and tells the window why.
+        assert c.post(f"/api/agents/{agent['id']}/pause", headers=auth).status_code == 200
+        _, events = _read_until(ws, lambda out, ev: ev and ev[-1]["type"] == "websocket.close")
+        assert events[-2] == {"type": "closed", "reason": "智能体已暂停"} and events[-1]["code"] == 4409
+    wait_until(lambda: not env.runtime.terminals[2].is_alive())
+
 
 def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_existing_one(tmp_path):
     calls = []

@@ -98,9 +98,9 @@ export function renderAgentConsole(pane, agentId) {
       if (!result || disposed) return;
       modelLine.textContent = modelSummaryText(result.config);
       if (result.applied) {
+        // The server restarts the console's program on a new conversation, which uses the new model.
         setStatus(status, result.configured ? '模型配置已保存并写入智能体，交互窗口已用新模型开始新话题。'
           : '模型配置已清除，智能体已恢复为默认配置，交互窗口已开始新话题。', 'success');
-        await terminal?.startNewSession();
       } else {
         setStatus(status, result.apply_error, 'warning');
       }

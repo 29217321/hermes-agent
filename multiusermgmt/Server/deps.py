@@ -18,6 +18,7 @@ from mailer import Mailer
 from placement import HostHealth
 from secretbox import SecretBox
 from security import decode_access_token
+from terminal_sessions import TerminalManager
 
 
 def api_error(status_code: int, code: str, message: str, *, headers: dict[str, str] | None = None) -> HTTPException:
@@ -53,6 +54,10 @@ def get_host_health(request: Request) -> HostHealth:
     return request.app.state.host_health
 
 
+def get_terminals(request: Request) -> TerminalManager:
+    return request.app.state.terminals
+
+
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 PoolDep = Annotated[AsyncConnectionPool, Depends(get_pool)]
 RuntimeDep = Annotated[AgentRuntime, Depends(get_runtime)]
@@ -60,6 +65,7 @@ HttpDep = Annotated[httpx.AsyncClient, Depends(get_http)]
 MailerDep = Annotated[Mailer, Depends(get_mailer)]
 SecretBoxDep = Annotated[SecretBox, Depends(get_secret_box)]
 HostHealthDep = Annotated[HostHealth, Depends(get_host_health)]
+TerminalsDep = Annotated[TerminalManager, Depends(get_terminals)]
 
 
 @dataclass(frozen=True)

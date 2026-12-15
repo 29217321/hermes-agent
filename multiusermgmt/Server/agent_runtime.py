@@ -10,7 +10,8 @@ different users are isolated by their containers.
 
 A profile is created and configured inside the running container (``PROFILE_SCRIPT`` through ``podman
 exec``): changing an agent's model or settings never restarts the container or touches the user's other
-agents. The web console attaches with ``hermes -p <profile> acp`` (acp_console.py).
+agents. The web console is Hermes' own command-line chat on a pseudo-terminal (``podman exec -t``), kept by
+the server across browser reconnects (terminal_sessions.py).
 
 Containers can be spread over several machines (``Settings.hosts()``); every call names the host the
 container lives on. Remote hosts are reached through one long-lived SSH tunnel each (``SshTunnel``),
@@ -252,9 +253,6 @@ if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$dir/hermes-home"; 
 """
 # ``hermes --version`` through the host-install launcher (which execs with "$@").
 PROBE_HERMES_SCRIPT = "set -- --version\n" + host_install.LAUNCHER
-# The web console talks ACP to each agent (acp_console.py); ``hermes acp`` needs Hermes' optional ``acp`` extra.
-PROBE_ACP_SCRIPT = "set -- acp --check\n" + host_install.LAUNCHER
-ACP_INSTALL_HINT = "hermes pm install --extra acp"
 # Libpod API version used for the raw exec attach; Podman >= 4.4 (init.sh's minimum) serves it.
 LIBPOD_API = "/v4.0.0/libpod"
 REMOVE_SCRIPT = """\
@@ -321,7 +319,9 @@ class AgentRuntime(Protocol):
     def pause(self, host: str, container_name: str) -> None: ...
     def resume(self, host: str, container_name: str) -> None: ...
     def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]: ...
-    def open_console(self, host: str, container_name: str, argv: list[str]) -> socket.socket: ...
+    def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
+                      rows: int) -> tuple[str, socket.socket]: ...
+    def resize_terminal(self, host: str, exec_id: str, cols: int, rows: int) -> None: ...
     def ping(self, host: str) -> None: ...
     def probe(self, host: str) -> dict: ...
     def close(self) -> None: ...
@@ -338,8 +338,16 @@ def hermes_console_command(profile: str, text: str, generation: int = 0) -> list
             "--create-if-missing", f"--query={text}"]
 
 
-def acp_command(profile: str) -> list[str]:
-    return ["hermes", "-p", profile, "acp"]
+def terminal_command(profile: str, generation: int = 0) -> list[str]:
+    """The web console's program: Hermes' classic command-line chat (``--cli``: no Node TUI), continuing the
+    console's session by title, so a restarted program shows the same conversation."""
+    return ["hermes", "-p", profile, "chat", "--cli", f"--continue={console_session_title(generation)}",
+            "--create-if-missing"]
+
+
+# The console's pseudo-terminal. EDITOR/VISUAL: Hermes' /prompt opens an editor, and editors run shell commands.
+TERMINAL_ENV = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                "EDITOR": "/bin/false", "VISUAL": "/bin/false"}
 
 
 def _listed_state(attrs: dict) -> str:
@@ -696,12 +704,6 @@ class PodmanRuntime:
                                              f"{host} (install the same version at the same path): {exc}") from None
                 lines = output.splitlines()
                 facts["hermes"] = next((line for line in lines if line.startswith("Hermes Agent")), lines[0] if lines else "")
-                try:
-                    self._run_helper(client, image, None, PROBE_ACP_SCRIPT, env, mounts=s.hermes_install.mounts(),
-                                     keep_id=True)
-                except RuntimeUnavailable as exc:
-                    raise RuntimeUnavailable(f"the Hermes install on host {host} lacks ACP support, which the web "
-                                             f"console needs; run there: {ACP_INSTALL_HINT} ({exc})") from None
         return facts
 
     def ping(self, host: str) -> None:
@@ -761,20 +763,21 @@ class PodmanRuntime:
             return ["sh", "-c", host_install.LAUNCHER, "hermes", *argv[1:]]
         return argv
 
-    def open_console(self, host: str, container_name: str, argv: list[str]) -> socket.socket:
-        """Start ``argv`` in the container with stdin attached and return the connection carrying it.
+    def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
+                      rows: int) -> tuple[str, socket.socket]:
+        """Start ``argv`` in the container on a pseudo-terminal and return (exec id, the connection carrying it).
 
-        Like ``podman exec -i``: the exec is created through the API, then started on a raw connection to
-        the Podman socket, which Podman takes over. From then on the socket carries the program's stdin
-        (raw bytes) one way and its stdout/stderr as multiplexed frames the other (``acp_console.ExecStream``).
-        Closing the socket closes the program's stdin. No shell is involved unless ``argv`` names one."""
+        Like ``podman exec -it``: the exec is created through the API, then started on a raw connection to the
+        Podman socket, which Podman takes over. From then on the socket carries the terminal's input one way
+        and its output the other, both raw bytes. Closing the socket hangs the terminal up. No shell is
+        involved unless ``argv`` names one."""
         config = self._hosts.get(host)
         if config is None:
             raise RuntimeUnavailable(f"agent host {host!r} is not configured (AGENT_HOSTS_FILE)")
         with self._client(host) as client:
             created = client.api.post(f"/containers/{container_name}/exec", data=json.dumps(
-                {"AttachStdin": True, "AttachStdout": True, "AttachStderr": True, "Tty": False,
-                 "Cmd": self._container_argv(argv)}))
+                {"AttachStdin": True, "AttachStdout": True, "AttachStderr": True, "Tty": True,
+                 "Env": [f"{k}={v}" for k, v in TERMINAL_ENV.items()], "Cmd": self._container_argv(argv)}))
             created.raise_for_status()
             exec_id = created.json()["Id"]
         try:
@@ -785,7 +788,7 @@ class PodmanRuntime:
         try:
             sock.settimeout(15)
             sock.connect(str(path))
-            body = json.dumps({"Detach": False, "Tty": False}).encode()
+            body = json.dumps({"Detach": False, "Tty": True, "h": rows, "w": cols}).encode()
             sock.sendall(
                 f"POST {LIBPOD_API}/exec/{exec_id}/start HTTP/1.1\r\nHost: podman\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
@@ -795,13 +798,24 @@ class PodmanRuntime:
             if status not in ([b"101"], [b"200"]):
                 raise RuntimeUnavailable(f"Podman refused the console exec: {head.splitlines()[0].decode(errors='replace')}")
             sock.settimeout(None)
-            return sock
         except (OSError, IndexError) as exc:
             sock.close()
             raise RuntimeUnavailable(f"console exec on host {host} failed: {exc}") from exc
         except RuntimeUnavailable:
             sock.close()
             raise
+        try:
+            self.resize_terminal(host, exec_id, cols, rows)
+        except RuntimeUnavailable:
+            logger.debug("initial resize of exec %s failed", exec_id, exc_info=True)  # the next resize retries
+        return exec_id, sock
+
+    def resize_terminal(self, host: str, exec_id: str, cols: int, rows: int) -> None:
+        """Set the terminal size of a running exec; the program gets SIGWINCH and redraws."""
+        with self._client(host) as client:
+            response = client.api.post(f"/exec/{exec_id}/resize", params={"h": rows, "w": cols})
+            if response.status_code not in (200, 201, 204):
+                logger.debug("resizing exec %s: HTTP %s", exec_id, response.status_code)
 
     def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]:
         """Run ``argv`` in the container, yielding output as it arrives, then one ``ExecExit``."""

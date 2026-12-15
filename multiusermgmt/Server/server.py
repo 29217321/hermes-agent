@@ -17,6 +17,7 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
@@ -37,18 +38,19 @@ import tls
 from agent_runtime import AgentRuntime, PodmanRuntime
 from config import Settings, load_settings
 from mailer import Mailer
+from terminal_sessions import TerminalManager
 from secretbox import SecretBox
 
 logger = logging.getLogger("multiusermgmt")
 
-_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; "
+# style-src 'unsafe-inline': xterm.js sizes its cells with <style> elements; user data is never inserted as HTML.
+_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
         "connect-src 'self' {ws_origin}; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; "
         "base-uri 'none'; form-action 'self'")
 
 
 async def _check_schema(pool: AsyncConnectionPool) -> None:
-    """Refuse to start on tables of an older layout (e.g. one container per agent): every agent request
-    would fail with a 500. CREATE TABLE IF NOT EXISTS in sql/01_schema.sql cannot change existing tables."""
+    """Refuse to start on tables that do not match sql/01_schema.sql: every agent request would fail with a 500. CREATE TABLE IF NOT EXISTS in sql/01_schema.sql cannot change existing tables."""
     async with pool.connection() as conn:
         cur = await conn.execute(
             """SELECT count(*) AS n FROM information_schema.columns WHERE table_schema = 'public' AND
@@ -56,7 +58,7 @@ async def _check_schema(pool: AsyncConnectionPool) -> None:
                  (table_name = 'user_containers' AND column_name = 'container_name'))""")
         current = (await cur.fetchone())["n"] == 2
     if not current:
-        raise RuntimeError("the database tables are missing or from an older version of multiusermgmt: "
+        raise RuntimeError("the database tables are missing or do not match sql/01_schema.sql: "
                            "run ./init.sh (it offers to recreate them)")
 
 
@@ -82,8 +84,10 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
                       asyncio.create_task(placement.watch_hosts(app.state.runtime, settings, app.state.host_health))]
         try:
             await agents_routes.fail_interrupted_provisioning(pool)
+            app.state.terminals.start(pool)
             yield
         finally:
+            await app.state.terminals.close()
             for task in background:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -100,7 +104,11 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
     app.state.mailer = mailer or Mailer(settings)
     app.state.secret_box = SecretBox(settings.model_config_key)
     app.state.host_health = placement.HostHealth()
-    app.state.console_channels = console_routes.ConsoleChannels()
+    app.state.console_tickets = console_routes.ConsoleTickets()
+    app.state.terminals = TerminalManager(app.state.runtime)
+    # The console WebSocket (older Safari does not count ws(s) of the own origin as 'self').
+    public = urlsplit(settings.public_base_url)
+    csp = _CSP.format(ws_origin=f"{'wss' if public.scheme == 'https' else 'ws'}://{public.netloc}")
 
     @app.exception_handler(RequestValidationError)
     async def _invalid_request(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -119,7 +127,7 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
             return response
-        response.headers.setdefault("Content-Security-Policy", _CSP)
+        response.headers.setdefault("Content-Security-Policy", csp)
         # Revalidated (ETag → 304) on every load, so a deploy never mixes old and new ES modules.
         response.headers["Cache-Control"] = "no-cache"
         return response

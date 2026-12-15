@@ -30,6 +30,7 @@ from agent_settings import SettingsError, load_agent_settings, save_agent_settin
 from billing import InsufficientBalance, apply_ledger_entry
 from config import Settings
 from deps import (CurrentUser, CurrentUserDep, HostHealthDep, PoolDep, RuntimeDep, SecretBoxDep, SettingsDep,
+                  TerminalsDep,
                   api_error)
 from model_config import KEEP_TOKEN, delete_model_config, load_model_config, model_summaries, save_model_config
 from placement import ACTIVE_STATUSES, NoCapacity, check_host_room, choose_host
@@ -45,7 +46,7 @@ PROVISION_INTERRUPTED = "服务重启导致创建中断"
 STALE_PROVISIONING = timedelta(minutes=30)
 # An agent row with its user's container (NULL columns while the user has none).
 AGENT_SELECT = """SELECT a.id, a.user_id, a.name, a.status, a.profile, a.error, a.busy_since, a.created_at,
-                         a.updated_at, a.paused_at, a.console_session, a.acp_session_id,
+                         a.updated_at, a.paused_at, a.console_session,
                          c.id AS container_row, c.host, c.container_name, c.container_id, c.image, c.data_dir
                     FROM agents a LEFT JOIN user_containers c ON c.user_id = a.user_id"""
 # Counted against MAX_AGENTS_PER_USER: a paused agent keeps its profile, so it holds its slot.
@@ -359,7 +360,8 @@ async def list_messages(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep
 
 
 @router.post("/{agent_id}/pause")
-async def pause_agent(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep, runtime: RuntimeDep) -> AgentOut:
+async def pause_agent(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep, runtime: RuntimeDep,
+                      terminals: TerminalsDep) -> AgentOut:
     """Pause the agent: its console closes, the gateway stops serving its profile (its running turn and cron
     jobs stop) and the profile is kept as it is. The user's container stops when none of the user's agents is
     running any more."""
@@ -389,6 +391,7 @@ async def pause_agent(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep, 
         if agent["status"] == "paused":
             return _agent_out(agent)
         raise api_error(409, "agent_not_ready", "只有运行中的智能体可以暂停")
+    await terminals.stop(agent_id, "智能体已暂停")
     return _agent_out(agent)
 
 
@@ -462,7 +465,7 @@ async def _remove_agent(pool: AsyncConnectionPool, runtime: AgentRuntime, agent:
 
 @router.delete("/{agent_id}", status_code=204)
 async def delete_agent(agent_id: uuid.UUID, payload: AgentDeleteIn, user: CurrentUserDep, pool: PoolDep,
-                       runtime: RuntimeDep) -> Response:
+                       runtime: RuntimeDep, terminals: TerminalsDep) -> Response:
     """Delete the agent with its Hermes profile (memories, skills, sessions, settings) and its transcript.
     Deleting the user's last agent also removes the user's container and data directory. Irreversible: the
     body must repeat the agent's name. Charges already made are not refunded; billing records stay."""
@@ -476,6 +479,7 @@ async def delete_agent(agent_id: uuid.UUID, payload: AgentDeleteIn, user: Curren
         marked = await cur.fetchone() is not None
     if not marked:
         raise api_error(409, "agent_not_ready", "智能体正在创建或删除中，请稍后再试")
+    await terminals.stop(agent_id, "智能体已删除")
     try:
         await _remove_agent(pool, runtime, agent)
     except RuntimeUnavailable:
@@ -502,9 +506,9 @@ async def get_model_config(agent_id: uuid.UUID, user: CurrentUserDep, pool: Pool
 
 
 async def _next_console_session(conn: AsyncConnection, agent_id: uuid.UUID) -> None:
-    # Both consoles start afresh: the live (ACP) one creates a new Hermes session on its next connection.
-    await conn.execute("""UPDATE agents SET console_session = console_session + 1, acp_session_id = NULL,
-                                 updated_at = now() WHERE id = %s""", (agent_id,))
+    # The console continues its Hermes session by title (agent_runtime.console_session_title): a new title, a new session.
+    await conn.execute("UPDATE agents SET console_session = console_session + 1, updated_at = now() WHERE id = %s",
+                       (agent_id,))
 
 
 async def _reconfigure(pool: AsyncConnectionPool, runtime: AgentRuntime, box: SecretBox, user: CurrentUser,
@@ -535,7 +539,7 @@ async def _reconfigure(pool: AsyncConnectionPool, runtime: AgentRuntime, box: Se
 
 @router.put("/{agent_id}/model-config")
 async def put_model_config(agent_id: uuid.UUID, payload: ModelConfigIn, user: CurrentUserDep, pool: PoolDep,
-                           runtime: RuntimeDep, box: SecretBoxDep) -> ModelConfigOut:
+                           runtime: RuntimeDep, box: SecretBoxDep, terminals: TerminalsDep) -> ModelConfigOut:
     """Save the endpoint, model and (optionally) token and write them into the agent's profile. An omitted
     ``api_token`` keeps the stored one. Memory and earlier sessions are kept; the console starts a new
     session, which uses the new model."""
@@ -546,18 +550,20 @@ async def put_model_config(agent_id: uuid.UUID, payload: ModelConfigIn, user: Cu
         await _next_console_session(conn, agent_id)
 
     apply_error = await _reconfigure(pool, runtime, box, user, agent_id, change)
+    await terminals.stop(agent_id, "模型配置已更改", restart=True)
     return await _model_config_out(pool, agent_id, applied=apply_error is None, apply_error=apply_error)
 
 
 @router.delete("/{agent_id}/model-config")
 async def delete_model_config_route(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep,
-                                    runtime: RuntimeDep, box: SecretBoxDep) -> ModelConfigOut:
+                                    runtime: RuntimeDep, box: SecretBoxDep, terminals: TerminalsDep) -> ModelConfigOut:
     """Remove the configuration from the database and from the agent's profile."""
     async def change(conn) -> None:
         await delete_model_config(conn, agent_id)
         await _next_console_session(conn, agent_id)
 
     apply_error = await _reconfigure(pool, runtime, box, user, agent_id, change)
+    await terminals.stop(agent_id, "模型配置已更改", restart=True)
     return await _model_config_out(pool, agent_id, applied=apply_error is None, apply_error=apply_error)
 
 
@@ -581,7 +587,7 @@ async def get_agent_settings(agent_id: uuid.UUID, user: CurrentUserDep, pool: Po
 
 @router.put("/{agent_id}/settings")
 async def put_agent_settings(agent_id: uuid.UUID, payload: AgentSettingsIn, user: CurrentUserDep, pool: PoolDep,
-                             runtime: RuntimeDep, box: SecretBoxDep) -> AgentSettingsOut:
+                             runtime: RuntimeDep, box: SecretBoxDep, terminals: TerminalsDep) -> AgentSettingsOut:
     """Replace the agent's settings and identity and write them into its profile. Hermes keeps a session's
     system prompt, so the web console sees a new identity or personality from its next session:
     ``new_session`` starts one now."""
@@ -593,6 +599,8 @@ async def put_agent_settings(agent_id: uuid.UUID, payload: AgentSettingsIn, user
             await _next_console_session(conn, agent_id)
 
     apply_error = await _reconfigure(pool, runtime, box, user, agent_id, change)
+    if payload.new_session:
+        await terminals.stop(agent_id, "已开始新话题", restart=True)
     return await _settings_out(pool, agent_id, apply_error)
 
 
@@ -608,14 +616,16 @@ async def delete_agent_settings(agent_id: uuid.UUID, user: CurrentUserDep, pool:
 
 
 @router.post("/{agent_id}/console/new-session")
-async def new_console_session(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep) -> AgentOut:
-    """The web console's next message starts a fresh Hermes session (current identity, settings and memory).
-    The transcript shown in the browser is kept; the earlier session stays in the agent's own history."""
+async def new_console_session(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep,
+                              terminals: TerminalsDep) -> AgentOut:
+    """"开始新话题": the console's program starts again on a fresh Hermes session (current identity, settings
+    and memory); the earlier session stays in the agent's own history."""
     agent = await _owned_agent(pool, user, agent_id)
     if agent["status"] not in ("running", "paused"):
         raise api_error(409, "agent_not_ready", "智能体尚未就绪")
     async with pool.connection() as conn:
         await _next_console_session(conn, agent_id)
+    await terminals.stop(agent_id, "已开始新话题", restart=True)
     return _agent_out(await _owned_agent(pool, user, agent_id))
 
 

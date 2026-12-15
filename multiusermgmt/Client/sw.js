@@ -3,7 +3,7 @@
 // Paths are relative to this script, so the app works at the site root or under a prefix such as
 // /AgentService/ (behind BackendService).
 const CACHE_PREFIX = 'hermes-mum-shell-';
-const CACHE = `${CACHE_PREFIX}v5`;
+const CACHE = `${CACHE_PREFIX}v6`;
 const API_PREFIX = new URL('api/', self.location).pathname;
 const SHELL = [
   './',
@@ -22,6 +22,9 @@ const SHELL = [
   'js/views/create-agent.js',
   'js/views/model-config.js',
   'js/views/shell.js',
+  'vendor/xterm/xterm.js',
+  'vendor/xterm/addon-fit.js',
+  'vendor/xterm/xterm.css',
   'icons/favicon.ico',
   'icons/favicon-32.png',
   'icons/icon-192.png',

@@ -91,13 +91,6 @@ export async function streamApi(path, body, onEvent, signal) {
   await readLines(response, onEvent);
 }
 
-// GET of a long-lived NDJSON stream (the live console); returns when the server ends it.
-export async function streamGet(path, onEvent, signal) {
-  const response = await send(path, { signal });
-  if (!response.ok) throw await toError(response);
-  await readLines(response, onEvent);
-}
-
 // Empty lines are keep-alives.
 async function readLines(response, onEvent) {
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();

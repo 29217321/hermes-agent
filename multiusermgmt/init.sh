@@ -86,8 +86,7 @@ Commands (one per run)
   ./init.sh --set-hermes-dir DIR
       Host:     master.
       Does:     makes the agents use the Hermes install in DIR (default: ~/.hermes/hermes-agent), after
-                checking it is complete and has ACP support (installed with hermes pm install --extra acp
-                when missing; the web console needs it). Run it before ./init.sh when Hermes is installed elsewhere.
+                checking it is complete. Run it before ./init.sh when Hermes is installed elsewhere.
                 Every slave needs the same Hermes version at the same path.
       Changes:  HERMES_INSTALL_DIR in Server/.env (creates Server/.env if missing); restarts
                 hermes-mum.service if it runs. Existing agent containers keep the old path until they
@@ -572,33 +571,6 @@ check_hermes_install() {
     return 1
   fi
   ok "dependency environment recorded in $facts"
-  # The web console talks to each agent through `hermes acp` (Hermes' optional "acp" extra). Containers mount
-  # the install read-only, so it has to be present here, in the install's own environment.
-  if run_hermes_install "$dir" acp --check >/dev/null 2>&1; then
-    ok "ACP support (hermes acp) for the web console"
-  else
-    add_acp() { run_hermes_install "$dir" pm install --extra acp && run_hermes_install "$dir" acp --check >/dev/null; }
-    fix "install ACP support into $dir: hermes pm install --extra acp (the web console talks to each agent over ACP)" \
-      add_acp && ok "ACP support installed" || true
-  fi
-}
-
-# Runs the Hermes install in $1 with the arguments that follow, the way an agent container does
-# (Server/host_install.py: the committed environment's Python, the checkout first on sys.path).
-run_hermes_install() {
-  local dir="$1"; shift
-  local launch
-  launch="$(python3 - "$SERVER_DIR" "$dir" <<'PY'
-import json, sys
-sys.path.insert(0, sys.argv[1])
-from pathlib import Path
-import host_install
-install = host_install.HostInstall(Path(sys.argv[2]), Path(sys.argv[2]).resolve().parent)
-print(install.environment() / "bin" / "python")
-print(host_install.BOOT_PY)
-PY
-  )" || return 1
-  MUM_HERMES_ROOT="$(cd "$dir" && pwd)" "${launch%%$'\n'*}" -I -c "${launch#*$'\n'}" "$@"
 }
 
 # The agents' base image, built from this machine's apt sources: a minimal Ubuntu of the same release
@@ -1143,6 +1115,10 @@ step_tls() {
       info "it must start with https://"; [ "$INTERACTIVE" = 1 ] || die "invalid PUBLIC_BASE_URL $url"
     done
     [ "$(env_value PUBLIC_BASE_URL)" = "$url" ] || env_stage PUBLIC_BASE_URL "$url"
+    # Behind BackendService only it talks to this service: nothing outside this host reaches the port.
+    if [ "$front" = 1 ] && [[ "$url" == *"$FRONT_PREFIX" ]] && [ "$(env_value HOST)" != 127.0.0.1 ]; then
+      env_stage HOST 127.0.0.1
+    fi
     ok "HTTPS on port $port with $cert; users open $url/ (written to Server/.env at the end)"
   else
     ok "HTTPS on port ${port:-443} with $cert; users open $(env_value PUBLIC_BASE_URL)/"
@@ -1194,7 +1170,12 @@ step_ports() {
     fi
   done
 
-  if ! command -v ufw >/dev/null; then
+  host="$(env_value HOST)"
+  if [ "$host" = 127.0.0.1 ] || [ "$host" = ::1 ] || [ "$host" = localhost ]; then
+    ok "the service listens on $host only: other machines reach it through BackendService ($FRONT_PREFIX on 443)"
+    firewall_front_only
+    return 0
+  elif ! command -v ufw >/dev/null; then
     warn "ufw not installed: make sure no other firewall blocks ${PORTS[*]}/tcp"
   else
     CURRENT_STEP="sudo ufw status"
@@ -1217,6 +1198,46 @@ step_ports() {
     fi
   fi
   info "Cloud or corporate firewalls (security groups) are outside this host: their administrator opens ${PORTS[*]}/tcp there too."
+}
+
+# Behind BackendService: the host firewall admits SSH, 80 and 443 only (8080 stays on 127.0.0.1 anyway).
+# The SSH ports come from sshd and from this session, so the rule set never locks the administrator out.
+firewall_front_only() {
+  local ssh_ports=() want=() status verbose missing=() port stale=0
+  if ! command -v ufw >/dev/null; then
+    warn "ufw not installed: make sure the host firewall only admits SSH, 80/tcp and 443/tcp"
+    return 0
+  fi
+  CURRENT_STEP="sudo ufw status"
+  need_sudo || { warn "could not read the ufw status (needs sudo)"; todo "an administrator allows only SSH, 80 and 443 in ufw"; return 0; }
+  mapfile -t ssh_ports < <({ sudo sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'; [ -z "${SSH_CONNECTION:-}" ] || echo "${SSH_CONNECTION##* }"; } | sort -un)
+  [ "${#ssh_ports[@]}" -gt 0 ] || ssh_ports=(22)
+  want=("${ssh_ports[@]}" 80 443)
+  verbose="$(sudo ufw status verbose 2>/dev/null || true)"
+  status="$(sudo ufw status 2>/dev/null || true)"
+  for port in "${want[@]}"; do
+    grep -qE "^$port(/tcp)?[[:space:]]+ALLOW" <<<"$status" || missing+=("$port")
+  done
+  if grep -qE "^$PORT(/tcp)?[[:space:]]+ALLOW" <<<"$status"; then stale=1; fi
+  if grep -q 'Status: active' <<<"$verbose" && grep -q 'deny (incoming)' <<<"$verbose" \
+     && [ "${#missing[@]}" -eq 0 ] && [ "$stale" = 0 ]; then
+    ok "ufw admits only SSH (${ssh_ports[*]}), 80 and 443; port $PORT is closed to other machines"
+    return 0
+  fi
+  if [ "$CHECK_ONLY" = 0 ] && ! [[ "$(ask "Set ufw to admit only SSH (${ssh_ports[*]}), 80 and 443 and deny all other incoming traffic? (y/n)" y)" =~ ^[Yy] ]]; then
+    warn "ufw left as it is: make sure only SSH, 80 and 443 are open"
+    return 0
+  fi
+  front_firewall() {
+    need_sudo || return 1
+    local p
+    for p in "${want[@]}"; do sudo ufw allow "$p/tcp" comment 'hermes-mum: ssh / web' >/dev/null || return 1; done
+    while sudo ufw status | grep -qE "^$PORT(/tcp)?[[:space:]]+ALLOW"; do sudo ufw --force delete allow "$PORT/tcp" >/dev/null || break; done
+    sudo ufw default deny incoming >/dev/null && sudo ufw default allow outgoing >/dev/null && sudo ufw --force enable >/dev/null
+  }
+  fix --root "ufw: allow SSH (${ssh_ports[*]}), 80 and 443, deny other incoming, remove the rule for $PORT/tcp, enable" front_firewall \
+    && ok "ufw admits only SSH (${ssh_ports[*]}), 80 and 443" || true
+  info "Cloud firewalls (security groups) are outside this host: open only SSH, 80 and 443 there too."
 }
 
 # Database: name, user, password → role, database, tables.
@@ -1312,33 +1333,18 @@ SQL
     apply_schema() { psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$SERVER_DIR/sql/01_schema.sql" >/dev/null 2>&1 || { info "failed: sql/01_schema.sql"; return 1; }; }
     schema_current() {
       [ "$(psql "$DB_URL" -qtAc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND
-            ((table_name = 'agents' AND column_name IN ('profile', 'paused_at', 'console_session', 'acp_session_id'))
+            ((table_name = 'agents' AND column_name IN ('profile', 'paused_at', 'console_session'))
              OR (table_name = 'user_containers' AND column_name IN ('host', 'container_name', 'data_dir'))
              OR (table_name = 'agent_settings' AND column_name = 'soul')
-             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 9 ]
+             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 8 ]
     }
-    # Before one container per user, every agent had its own container (agents.container_name). Those
-    # agents cannot be carried over: their tables are dropped (users, accounts and balances stay).
-    legacy_agents() {
-      [ "$(psql "$DB_URL" -qtAc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public'
-            AND table_name = 'agents' AND column_name = 'container_name'")" = 1 ]
-    }
-    drop_legacy_agents() {
-      psql "$DB_URL" -v ON_ERROR_STOP=1 -q -c "BEGIN; DROP TABLE IF EXISTS agent_messages, agent_settings,
-            agent_model_configs, billing_records, agents, user_containers CASCADE; COMMIT;" >/dev/null || return 1
-      remove_agent_containers
-      apply_schema
-    }
-    if legacy_agents; then
-      warn "this database has agents from the old one-container-per-agent layout; they cannot be carried over"
-      if [ "$CHECK_ONLY" = 1 ]; then DB_PENDING=1; pending "drop the old agent tables and containers (agents, their messages, settings and billing records)"
-      elif [[ "$(ask "Delete all old agents, their containers, messages and billing records? Users and balances are kept (y/n)" n)" =~ ^[Yy] ]]; then
-        if fix "drop the old agent tables and containers, recreate them (sql/01_schema.sql)" drop_legacy_agents; then ok "old agents removed; schema applied"; fi
-      else
-        bad "old agent tables kept: the service cannot run on them"; todo "run $SETUP_CMD again and answer y, or drop the database"
+    if schema_current; then ok "schema up to date"
+    elif fix "create the tables (sql/01_schema.sql, safe to re-run)" apply_schema; then
+      if schema_current; then ok "schema applied"; else
+        # CREATE TABLE IF NOT EXISTS leaves existing tables as they are (no migrations: pre-release).
+        bad "the existing tables differ from sql/01_schema.sql"
+        todo "run $SETUP_CMD again, answer n to keeping the database and y to deleting all its data"
       fi
-    elif schema_current; then ok "schema up to date"
-    elif fix "create the tables (sql/01_schema.sql, safe to re-run)" apply_schema; then ok "schema applied"
     elif [ "$CHECK_ONLY" = 1 ]; then DB_PENDING=1; fi
     if [ "$DB_PENDING" = 0 ]; then
       present="$(psql "$DB_URL" -qtAc "SELECT string_agg(table_name, ' ') FROM information_schema.tables WHERE table_schema = 'public'")"

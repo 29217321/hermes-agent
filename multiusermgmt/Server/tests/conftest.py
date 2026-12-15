@@ -33,54 +33,27 @@ class FakeMailer:
         self.codes.setdefault(email, []).append(code)
 
 
-class FakeAcpAgent(threading.Thread):
-    """``hermes acp`` behind ``podman exec -i``: raw JSON lines in, Podman-framed JSON lines out. During a
-    prompt it first asks the client for a file (which the server must refuse), logs to stderr, then asks
-    a permission question and answers with the chosen option."""
+class FakeTerminalProgram(threading.Thread):
+    """Hermes' command-line chat behind ``podman exec -t``: raw bytes both ways. It prints a banner, then
+    echoes every chunk it reads as ``got <repr>``; ``exit`` ends it, as a crash would."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self, sock: socket.socket, argv: list[str]) -> None:
         super().__init__(daemon=True)
-        self.sock = sock
-        self.received: list[dict] = []
-        self._prompt = None
-
-    def send(self, message: dict, stream: int = 1) -> None:
-        data = (json.dumps(message, ensure_ascii=False) + "\n").encode()
-        self.sock.sendall(bytes([stream, 0, 0, 0]) + len(data).to_bytes(4, "big") + data)
-
-    def reply(self, request_id, result) -> None:
-        self.send({"jsonrpc": "2.0", "id": request_id, "result": result})
+        self.sock, self.argv = sock, argv
+        self.received = bytearray()
 
     def run(self) -> None:
-        with self.sock.makefile("rb") as lines:
-            for line in lines:
-                message = json.loads(line)
-                self.received.append(message)
-                method, request_id = message.get("method"), message.get("id")
-                if method == "initialize":
-                    self.reply(request_id, {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
-                elif method == "session/new":
-                    self.reply(request_id, {"sessionId": "S1"})
-                elif method == "session/load":
-                    self.send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S1", "update": {
-                        "sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "earlier"}}}})
-                    self.reply(request_id, {})
-                elif method == "session/prompt":
-                    self._prompt = message
-                    self.send({"jsonrpc": "2.0", "id": "fs-1", "method": "fs/read_text_file",
-                               "params": {"sessionId": "S1", "path": "/opt/data/.env"}})
-                    self.send({"jsonrpc": "2.0", "method": "log"}, stream=2)
-                    self.send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {
-                        "sessionId": "S1", "toolCall": {"toolCallId": "t1", "title": "rm -rf build"},
-                        "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-                                    {"optionId": "deny", "name": "Reject", "kind": "reject_once"}]}})
-                elif request_id == "perm-1" and self._prompt is not None:
-                    choice = message["result"]["outcome"].get("optionId", "cancelled")
-                    text = self._prompt["params"]["prompt"][0]["text"]
-                    self.send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S1", "update": {
-                        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"echo: {text} ({choice})"}}}})
-                    self.reply(self._prompt["id"], {"stopReason": "end_turn"})
-                    self._prompt = None
+        try:
+            self.sock.sendall("Hermes 你好\r\n❯ ".encode())
+            while data := self.sock.recv(65536):
+                self.received += data
+                if b"exit" in data:
+                    break
+                self.sock.sendall(f"got {data!r}\r\n".encode())
+        except OSError:
+            pass
+        finally:
+            self.sock.close()
 
 
 class FakeRuntime:
@@ -101,8 +74,8 @@ class FakeRuntime:
         self.fail_provision = False
         self.unavailable = False
         self.profile_error: str | None = None  # configure_profile raises ProfileError(created=True)
-        self.consoles: list[FakeAcpAgent] = []
-        self.console_argv: list[list[str]] = []
+        self.terminals: list[FakeTerminalProgram] = []
+        self.resizes: list[tuple[str, int, int]] = []
 
     def _reach(self, host):
         if host in self.down:
@@ -175,14 +148,20 @@ class FakeRuntime:
         self.paused.append(container_name)
         self._set_state(container_name, "exited")
 
-    def open_console(self, host, container_name, argv):
+    def open_terminal(self, host, container_name, argv, cols, rows):
         self._reach(host)
-        self.console_argv.append(argv)
+        assert self.containers[container_name].state == "running"
         ours, theirs = socket.socketpair()
-        agent = FakeAcpAgent(theirs)
-        agent.start()
-        self.consoles.append(agent)
-        return ours
+        program = FakeTerminalProgram(theirs, argv)
+        program.start()
+        self.terminals.append(program)
+        exec_id = f"exec-{len(self.terminals)}"
+        self.resizes.append((exec_id, cols, rows))
+        return exec_id, ours
+
+    def resize_terminal(self, host, exec_id, cols, rows):
+        self._reach(host)
+        self.resizes.append((exec_id, cols, rows))
 
     def exec_stream(self, host, container_name, argv):
         assert self.hosts[container_name] == host
