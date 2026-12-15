@@ -25,7 +25,7 @@ from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 import agent_settings
 import connectors
-from agent_runtime import (AgentRuntime, ContainerMissing, ContainerSpec, ExecExit, ExecOutput, ProfileError,
+from agent_runtime import (AgentRuntime, ContainerMissing, ContainerSpec, ExecExit, ExecOutput, ModelConfig, ProfileError,
                            RuntimeUnavailable, container_data_dir, hermes_console_command, model_env, profile_name)
 from agent_settings import SettingsError, load_agent_settings, save_agent_settings, settings_env
 from billing import InsufficientBalance, apply_ledger_entry
@@ -84,9 +84,29 @@ async def _stop_if_idle(conn: AsyncConnection, runtime: AgentRuntime, user_id: u
             pass  # nothing to stop
 
 
-def _model_summary(summary: dict | None) -> ModelSummary | None:
-    if summary is None:
+# The platform's default model (Settings.default_model_*), set by server.create_app.
+_platform_model: ModelConfig | None = None
+
+
+def set_platform_model(settings: Settings) -> None:
+    global _platform_model
+    _platform_model = (ModelConfig(settings.default_model_base_url, settings.default_model_name,
+                                   settings.default_model_api_key or None)
+                       if settings.default_model_base_url else None)
+
+
+def platform_model_summary() -> ModelSummary | None:
+    if _platform_model is None:
         return None
+    return ModelSummary(base_url=_platform_model.base_url, model=_platform_model.model,
+                        token_set=bool(_platform_model.api_token), token_hint=None, updated_at=None,
+                        platform_default=True)
+
+
+def _model_summary(summary: dict | None) -> ModelSummary | None:
+    """The agent's own model, else the platform default it runs with."""
+    if summary is None:
+        return platform_model_summary()
     return ModelSummary(base_url=summary["base_url"], model=summary["model"], token_set=summary["token_set"],
                         token_hint=summary["api_token_hint"], updated_at=summary["updated_at"])
 
@@ -111,9 +131,30 @@ def _valid_settings(settings: dict, soul: str | None) -> tuple[dict, str | None]
 
 
 async def _profile_env(conn: AsyncConnection, box: SecretBox, agent_id: uuid.UUID) -> dict[str, str]:
-    """What the agent's profile is configured with: its backend model and its Hermes settings."""
-    return {**model_env(await load_model_config(conn, box, agent_id)),
+    """What the agent's profile is configured with: its backend model (its own, else the platform default) and
+    its Hermes settings."""
+    return {**model_env(await load_model_config(conn, box, agent_id) or _platform_model),
             **settings_env(*await load_agent_settings(conn, agent_id))}
+
+
+async def has_model(conn: AsyncConnection, agent_id: uuid.UUID) -> bool:
+    """Without a model Hermes' chat would start its setup wizard, which edits the configuration."""
+    if _platform_model is not None:
+        return True
+    cur = await conn.execute("SELECT 1 FROM agent_model_configs WHERE agent_id = %s", (agent_id,))
+    return await cur.fetchone() is not None
+
+
+async def reapply_profile(pool: AsyncConnectionPool, runtime: AgentRuntime, box: SecretBox, agent_id: uuid.UUID,
+                          host: str, container_name: str, profile: str) -> None:
+    """Writes the platform-managed configuration into the profile again (the console does this before it
+    starts Hermes, so a change made from inside the container does not survive)."""
+    async with pool.connection() as conn:
+        env = await _profile_env(conn, box, agent_id)
+    try:
+        await run_in_threadpool(runtime.configure_profile, host, container_name, profile, env)
+    except ProfileError:
+        logger.warning("re-applying the configuration of %s in %s failed", profile, container_name, exc_info=True)
 
 
 def container_spec(row: dict) -> ContainerSpec:
@@ -264,7 +305,8 @@ async def create_agent(payload: AgentCreateIn, background: BackgroundTasks, user
     with its host, for the user's first agent); poll ``GET /api/agents/{id}`` until ``running``. An optional
     ``model_config``, ``settings`` and ``soul`` are stored and written into the profile."""
     agent_id = uuid.uuid4()
-    initial_settings, initial_soul = _valid_settings(payload.settings, payload.soul)
+    # The platform's defaults (Server/.env, AGENT_DEFAULT_*) first; what the request names wins.
+    initial_settings, initial_soul = _valid_settings({**settings.default_settings, **payload.settings}, payload.soul)
     try:
         async with pool.connection() as conn, conn.transaction():
             # Serialise this user's creates so the limit check and the container record cannot be raced.
@@ -499,8 +541,9 @@ async def delete_agent(agent_id: uuid.UUID, payload: AgentDeleteIn, user: Curren
 async def _model_config_out(pool: AsyncConnectionPool, agent_id: uuid.UUID,
                             applied: bool = True, apply_error: str | None = None) -> ModelConfigOut:
     async with pool.connection() as conn:
-        summary = _model_summary((await model_summaries(conn, [agent_id])).get(agent_id))
-    return ModelConfigOut(configured=summary is not None, config=summary, applied=applied, apply_error=apply_error)
+        own = (await model_summaries(conn, [agent_id])).get(agent_id)
+    return ModelConfigOut(configured=own is not None, config=_model_summary(own) if own else None,
+                          platform_default=platform_model_summary(), applied=applied, apply_error=apply_error)
 
 
 @router.get("/{agent_id}/model-config")

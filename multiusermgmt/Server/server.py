@@ -107,7 +107,11 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
     app.state.secret_box = SecretBox(settings.model_config_key)
     app.state.host_health = placement.HostHealth()
     app.state.console_tickets = console_routes.ConsoleTickets()
-    app.state.terminals = TerminalManager(app.state.runtime)
+    agents_routes.set_platform_model(settings)
+    app.state.terminals = TerminalManager(app.state.runtime, prepare=lambda agent_id, host, name, profile:
+                                          agents_routes.reapply_profile(app.state.pool, app.state.runtime,
+                                                                        app.state.secret_box, agent_id, host,
+                                                                        name, profile))
     # The console WebSocket (older Safari does not count ws(s) of the own origin as 'self').
     public = urlsplit(settings.public_base_url)
     csp = _CSP.format(ws_origin=f"{'wss' if public.scheme == 'https' else 'ws'}://{public.netloc}")

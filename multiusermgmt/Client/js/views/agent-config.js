@@ -200,15 +200,19 @@ function connectorGroup(agent, kind, saved) {
 
 function modelPanel(agent, onModel) {
   const root = h('div', {}, h('p', { class: 'dialog-note' }, '正在读取…'));
-  api(`api/agents/${agent.id}/model-config`).then(({ config: current }) => {
+  api(`api/agents/${agent.id}/model-config`).then(({ config: current, platform_default: platform }) => {
     const fields = modelFields(current);
     const status = statusLine();
     const save = h('button', { class: 'btn btn-primary btn-small', type: 'submit' }, '保存');
-    const clear = h('button', { class: 'btn btn-ghost btn-small btn-danger-text', type: 'button' }, '恢复默认');
+    const clear = h('button', { class: 'btn btn-ghost btn-small btn-danger-text', type: 'button' },
+      platform ? '改用平台默认模型' : '清除配置');
     clear.hidden = !current;
+    const fallback = platform
+      ? `不单独配置时，使用平台默认模型：${platform.model}（${new URL(platform.base_url).host}）。`
+      : '平台没有默认模型：必须配置模型，智能体才能对话。';
     const form = h('form', { class: 'model-form' },
       h('p', { class: 'dialog-note' }, '保存后新配置直接写入这个智能体，不影响你的其他智能体；记忆和对话记录都会保留，'
-        + '交互窗口会用新模型开始一个新话题。不配置时使用镜像的默认模型。'),
+        + `交互窗口会用新模型开始一个新话题。${fallback}`),
       fields.element, status, h('div', { class: 'dialog-actions' }, clear, save));
     const apply = async (button, request) => {
       for (const b of [save, clear]) b.disabled = true;
@@ -234,14 +238,15 @@ function modelPanel(agent, onModel) {
       apply(save, () => api(`api/agents/${agent.id}/model-config`, { method: 'PUT', body: value }));
     });
     let confirmClear = false;
+    const clearLabel = clear.textContent;
     clear.addEventListener('click', () => {
       if (!confirmClear) {
         confirmClear = true;
-        clear.textContent = '确认恢复默认？';
+        clear.textContent = `确认${clearLabel}？`;
         return;
       }
       confirmClear = false;
-      clear.textContent = '恢复默认';
+      clear.textContent = clearLabel;
       apply(clear, () => api(`api/agents/${agent.id}/model-config`, { method: 'DELETE' }));
     });
     root.replaceChildren(form);

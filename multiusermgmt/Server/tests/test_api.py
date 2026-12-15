@@ -391,7 +391,8 @@ def test_model_config_given_at_creation_reaches_the_profile_and_the_token_stays_
     assert created.status_code == 202 and MODEL["api_token"] not in created.text
     assert created.json()["model"] == {"base_url": "https://llm.example.com/v1", "model": "qwen-max",
                                        "token_set": True, "token_hint": "…6789",
-                                       "updated_at": created.json()["model"]["updated_at"]}
+                                       "updated_at": created.json()["model"]["updated_at"],
+                                       "platform_default": False}
     agent_id, container, profile = created.json()["id"], created.json()["container_name"], created.json()["profile"]
     assert env.runtime.profiles[container][profile] == model_env_for("https://llm.example.com/v1", "qwen-max",
                                                                      MODEL["api_token"])
@@ -412,7 +413,7 @@ def test_changing_the_model_config_rewrites_only_that_profile_without_restarting
     url, name, profile = f"/api/agents/{agent['id']}/model-config", agent["container_name"], agent["profile"]
     assert env.runtime.profiles[name][profile] == {}
     assert c.get(url, headers=auth).json() == {"configured": False, "config": None, "applied": True,
-                                              "apply_error": None}
+                                              "apply_error": None, "platform_default": None}
     ensured = len(env.runtime.ensured)
 
     saved = c.put(url, json=MODEL, headers=auth).json()
@@ -726,8 +727,13 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env):
     from starlette.websockets import WebSocketDisconnect
 
     c, auth = env.client, register_and_verify(env)
-    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
+    agent = c.post("/api/agents", json={"name": "a", "model_config": MODEL}, headers=auth).json()
     base = f"/api/agents/{agent['id']}/console"
+    container, profile = agent["container_name"], agent["profile"]
+    managed = dict(env.runtime.profiles[container][profile])
+    # A change made from inside the container (Hermes' terminal tool running `hermes config set`) is undone
+    # before the console starts Hermes.
+    env.runtime.profiles[container][profile] = {"MUM_MODEL_NAME": "changed-inside"}
 
     def connect(cols=120, rows=40, headers=None):
         ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
@@ -740,6 +746,7 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env):
     with connect() as ws:
         output, events = _read_until(ws, lambda out, ev: "Hermes 你好".encode() in out)
         assert events[0] == {"type": "attached", "restarted": True, "cols": 120, "rows": 40}
+        assert env.runtime.profiles[container][profile] == managed
         send(ws, type="line", text="你好")
         _read_until(ws, lambda out, ev: b"got b'\\x1b[200~" in out)
         send(ws, type="line", text="/config set x y")
@@ -786,6 +793,60 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env):
         _, events = _read_until(ws, lambda out, ev: ev and ev[-1]["type"] == "websocket.close")
         assert events[-2] == {"type": "closed", "reason": "智能体已暂停"} and events[-1]["code"] == 4409
     wait_until(lambda: not env.runtime.terminals[2].is_alive())
+
+
+def test_new_agents_start_with_the_platform_defaults_and_their_own_choices_win(env):
+    import dataclasses
+
+    import agents_routes
+
+    settings = load_settings({**BASE_ENV, "AGENT_DATA_ROOT": "/srv/mum", "AGENT_DEFAULT_TIMEZONE": "Asia/Shanghai",
+                              "AGENT_DEFAULT_APPROVALS_MODE": "manual",
+                              "AGENT_DEFAULT_MODEL_BASE_URL": "https://llm.example.com/v1/",
+                              "AGENT_DEFAULT_MODEL_NAME": "qwen-max", "AGENT_DEFAULT_MODEL_API_KEY": "sk-platform-1"})
+    c = env.client
+    c.app.state.settings = dataclasses.replace(env.settings, default_settings=settings.default_settings)
+    agents_routes.set_platform_model(settings)
+    auth = register_and_verify(env)
+
+    agent = c.post("/api/agents", json={"name": "a", "settings": {"timezone": "Europe/Berlin"}}, headers=auth).json()
+    assert agent["model"]["platform_default"] is True and agent["model"]["model"] == "qwen-max"
+    assert "sk-platform-1" not in c.get("/api/agents", headers=auth).text
+    assert env.runtime.profiles[agent["container_name"]][agent["profile"]] == {
+        **model_env_for("https://llm.example.com/v1", "qwen-max", "sk-platform-1"),
+        "MUM_CONFIG_SET": "approvals.mode=manual\ntimezone=Europe/Berlin"}
+    url = f"/api/agents/{agent['id']}/model-config"
+    shown = c.get(url, headers=auth).json()
+    assert shown["configured"] is False and shown["platform_default"]["model"] == "qwen-max"
+
+    # The agent's own model replaces the default; clearing it falls back again.
+    c.put(url, json=MODEL, headers=auth)
+    assert env.runtime.profiles[agent["container_name"]][agent["profile"]]["MUM_MODEL_TOKEN"] == MODEL["api_token"]
+    c.delete(url, headers=auth)
+    assert env.runtime.profiles[agent["container_name"]][agent["profile"]]["MUM_MODEL_TOKEN"] == "sk-platform-1"
+
+
+@pytest.mark.parametrize("bad", [{"AGENT_DEFAULT_MODEL_BASE_URL": "llm.example.com/v1",
+                                  "AGENT_DEFAULT_MODEL_NAME": "m"},
+                                 {"AGENT_DEFAULT_MODEL_BASE_URL": "https://llm.example.com/v1"},
+                                 {"AGENT_DEFAULT_APPROVALS_MODE": "always"},
+                                 {"AGENT_DEFAULT_TIMEZONE": "Mars/Base"}])
+def test_invalid_agent_defaults_are_refused_at_startup(bad):
+    with pytest.raises(ConfigError, match="AGENT_DEFAULT_"):
+        load_settings({**BASE_ENV, "AGENT_DATA_ROOT": "/srv/mum", **bad})
+
+
+def test_the_console_refuses_an_agent_without_any_model(env):
+    from starlette.websockets import WebSocketDisconnect
+
+    c, auth = env.client, register_and_verify(env)
+    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
+    base = f"/api/agents/{agent['id']}/console"
+    ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
+    with c.websocket_connect(f"{base}/terminal?ticket={ticket}", headers={"origin": "http://testserver"}) as ws, \
+            pytest.raises(WebSocketDisconnect) as closed:
+        ws.receive_bytes()
+    assert closed.value.code == 4412 and env.runtime.terminals == []
 
 
 def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_existing_one(tmp_path):

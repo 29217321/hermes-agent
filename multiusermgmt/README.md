@@ -85,6 +85,7 @@ cd ~/hermes-mum/multiusermgmt
 | HTTPS 证书 | 询问证书（完整证书链）和私钥的位置，默认与 BackendService 相同：`/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem` 和 `privkey.pem`（输入 `off` 则不用 HTTPS）；检查有效期、私钥与证书是否匹配；用 ACL 让服务用户能读取证书，并安装 certbot 续期 hook 保证续期后仍可读取；检查 certbot 是否已定时续期（没有时添加 cron）、`--standalone` 续期所需的 80 端口是否空闲；询问用户访问的地址（默认 `https://<证书域名>/AgentService`）。写入 `TLS_MODE=files`、`TLS_CERT_FILE`、`TLS_KEY_FILE`、`HTTP_PORT=0`、`PUBLIC_BASE_URL`，详见第 5 节 |
 | 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
 | 微信与 QQ 登录 | 打印需要到腾讯平台登记的回调域名（微信）和回调地址（QQ）；逐项询问微信网站应用、微信服务号（可选）、QQ 互联的 AppID 和密钥（密钥不回显，回车保留，`-` 关闭）；检查 AppID 格式，并用微信接口校验 AppID 与 AppSecret 是否匹配。写入 `WECHAT_*`、`QQ_*`，详见第 6 节 |
+| Hermes Agent 默认配置 | 询问新建智能体的默认配置，写入 `Server/.env` 的 “Hermes Agent defaults” 一节：默认模型的 API 地址（兼容 OpenAI，输入 `off` 表示没有默认模型）、模型名称、API Key（不回显，回车保留），以及默认时区（`Asia/Shanghai`）和危险命令审批方式（`manual`/`smart`/`off`，默认 `manual`）；请求一次 `<地址>/models`，确认地址和 Key 可用、模型在列表中。写入 `AGENT_DEFAULT_*`，详见第 3 节“Agent 需要模型凭据” |
 | 端口与防火墙 | 服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；在 BackendService 之后（`HOST=127.0.0.1`）时，询问后把 ufw 设为只放行 SSH（端口取自 sshd 和当前 SSH 连接）、80 和 443，拒绝其他入站连接，并删除放行 8080 的旧规则；直接对外提供时，ufw 已启用则放行服务端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行设置 |
 | 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和它的密码（留空则随机生成），列出将创建的 12 张表；创建或更新角色和库（`DATABASE_URL` 在最后写入 `.env`），执行 `sql/01_schema.sql`（可重复执行；已有的表与它不一致时提示清空数据库重建），并确认所有表都已存在。`.env` 中的数据库已能连接时，先询问是否保留它和其中的数据；不保留时再问是否**清空**：选 y 并沿用原库名，就删除这个库（所有用户、智能体和账单）并重建一个空库，同时删除本机的智能体容器；选 n 只重新设置库名、用户和密码，已存在的同名库及其数据保留。服务启动时会检查表结构，与当前版本不一致时拒绝启动并提示运行 `./init.sh`；标准输入不是终端时（如 `./init.sh </dev/null`）不提问，保留可用的数据库或使用默认值并随机生成密码 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
@@ -146,12 +147,31 @@ sudo systemctl daemon-reload
 
 **镜像名必须带仓库地址**，例如 `docker.io/...` 或 `localhost/...`。Ubuntu 的 Podman 默认不配置短名称的搜索仓库，后端启动时会检查 `HERMES_AGENT_IMAGE` 和 `AGENT_BASE_IMAGE`。
 
-**Agent 需要模型凭据才能回答，有两种方式：**
+**Agent 需要模型凭据才能回答。** 没有模型时 Hermes 的对话会先打开它的设置向导（可以修改配置），所以没有任何模型的智能体，交互窗口拒绝打开（关闭码 4412，页面提示先配置模型）。模型有三个来源，优先级从高到低：
 
-- **每个 Agent 单独配置（推荐）：** 用户在创建 Agent 时，或在 Agent 页面右上角的“模型配置”中，填写兼容 OpenAI 接口的 API 地址、模型名称和访问 Token，见下文“后端大模型配置”。
-- **平台统一配置：** 创建 `Server/agent.env`，写入模型服务的密钥，例如 `OPENROUTER_API_KEY=...`，再在 `.env` 中设置 `AGENT_ENV_FILE=agent.env`。所有 Agent 都会拿到这组变量；单独配置了模型的 Agent 以自己的配置为准。
+- **每个 Agent 单独配置：** 用户在创建 Agent 时，或在 Agent 页面的“配置智能体 → 模型参数”中，填写兼容 OpenAI 接口的 API 地址、模型名称和访问 Token，见下文“后端大模型配置”。
+- **平台默认模型（`./init.sh` 询问）：** `Server/.env` 的 “Hermes Agent defaults” 一节：
 
-注意：Agent 能在容器中执行命令，**用户可以读出注入其容器的任何密钥**。用户填写的是自己的 Token，这一点无妨；但不要把平台的总密钥放进 `agent.env`，应为每个用户分配独立且限额的密钥，或接入一个按用户计量的模型网关。
+  | 变量 | 含义 |
+  |---|---|
+  | `AGENT_DEFAULT_MODEL_BASE_URL` | 默认模型的 API 地址（兼容 OpenAI，如 `https://dashscope.aliyuncs.com/compatible-mode/v1`）；为空表示没有默认模型 |
+  | `AGENT_DEFAULT_MODEL_NAME` | 默认模型名称（有地址时必填） |
+  | `AGENT_DEFAULT_MODEL_API_KEY` | 默认模型的 API Key（可空） |
+  | `AGENT_DEFAULT_TIMEZONE` | 新智能体的时区（IANA，如 `Asia/Shanghai`） |
+  | `AGENT_DEFAULT_APPROVALS_MODE` | 新智能体的危险命令审批方式：`manual`、`smart` 或 `off` |
+
+  这是让 Hermes 直接进入对话所需的最小配置：模型（地址、名称、Key）三项，加上作为初始运行参数的时区和审批方式。没有单独配置模型的智能体都使用默认模型（页面显示“平台默认”）；每次写入 profile 时取当前值，所以修改 `.env` 并重启服务后，下一次打开交互窗口即生效。时区和审批方式只在创建时作为初始运行参数保存，之后由用户在“配置智能体”中修改；创建请求中给出的同名参数优先。服务启动时校验这几项，格式不对拒绝启动。
+- **`AGENT_ENV_FILE`：** 创建 `Server/agent.env`，写入模型服务的密钥，例如 `OPENROUTER_API_KEY=...`，再在 `.env` 中设置 `AGENT_ENV_FILE=agent.env`。所有 Agent 都会拿到这组变量，但它们不算“已配置模型”。
+
+注意：Agent 能在容器中执行命令，**用户可以读出注入其容器的任何密钥**，包括默认模型的 API Key（它写在每个 profile 的 `.env` 中）。用户填写的是自己的 Token，这一点无妨；默认模型应使用设置了额度上限的独立 Key，或接入一个按用户计量的模型网关。
+
+**智能体的配置只能在“配置智能体”中修改：** 每个智能体的配置以数据库为准（`agent_model_configs`、`agent_settings`、`agent_connectors`），由本服务写入该智能体 profile 的 `config.yaml`、`.env`、`SOUL.md` 和 `connectors.json`（宿主机路径 `<AGENT_DATA_ROOT>/users/<用户>/containers/<容器>/hermes-home/profiles/agent-<ID 前 12 位>/`）。保证方式：
+
+1. 交互窗口拒绝 Hermes 的 `/` 命令（`/config`、`/model`、`/mcp`、`/skills` 等）和 `!` shell 模式，编辑器打不开（见第“交互窗口”一节）；有模型才能打开，所以不会进入设置向导。
+2. Hermes 自己的文件工具拒绝写入 `config.yaml` 和 `.env`。
+3. 每次交互窗口启动 Hermes 之前（打开窗口、开始新话题、程序退出后重新启动），以及创建、恢复智能体和保存配置时，本服务把数据库中的模型和运行参数重新写入 profile。即使智能体用终端工具在容器里执行了 `hermes config set`，也会在下一次启动时被覆盖。
+
+限制：被管理的只有“配置智能体”中提供的参数；其他 Hermes 参数不由平台管理，智能体的终端工具在用户自己的容器内仍能修改它们（只影响这个用户自己，容器是隔离边界）。
 
 ### 3a. Agent 容器的启动方式、运行身份与数据隔离
 
@@ -453,7 +473,7 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 - **按键栏和“停止任务”：** 输入行上方的按键栏（↑ ↓ 确认 取消）默认不显示，可在“配置智能体 → 控制台窗口”中打开（保存在 `agents.show_console_keys`，换设备也有效）。“停止任务”在窗口标题栏，相当于 Ctrl+C，只停止智能体正在执行的这一个任务，智能体继续运行；页面上方的“暂停”则停止整个智能体。
   - 终端里的 `EDITOR`、`VISUAL` 为 `/bin/false`，编辑器（可以执行 shell 命令）打不开。程序退出后不会留下 shell。
   - 这些限制让交互窗口不能成为配置面板，但不是隔离边界：智能体自己的终端工具仍可在容器内执行命令（这是它完成任务的方式），受"危险命令审批"和"禁用的工具集"设置约束。真正的边界是每个用户自己的容器。
-- **鉴权：** 浏览器不能在 WebSocket 上发送 `Authorization` 请求头，所以先用登录令牌换取一个 30 秒内有效、只能用一次、只对这个智能体有效的凭证；连接时还检查 `Origin` 必须是 `PUBLIC_BASE_URL` 的来源。关闭码：4401 凭证无效、4403 来源不对、4409 智能体未在运行、4429 窗口过多、4503 运行环境不可用。
+- **鉴权：** 浏览器不能在 WebSocket 上发送 `Authorization` 请求头，所以先用登录令牌换取一个 30 秒内有效、只能用一次、只对这个智能体有效的凭证；连接时还检查 `Origin` 必须是 `PUBLIC_BASE_URL` 的来源。关闭码：4401 凭证无效、4403 来源不对、4409 智能体未在运行、4412 没有模型（自己的和平台默认的都没有）、4429 窗口过多、4503 运行环境不可用。
 - **计费：** 终端无法区分"一条指令"，交互窗口不按条计费（`AGENT_MESSAGE_FEE_CENTS` 只用于下面的单条执行接口）。
 - **限制：** 终端会话保存在服务进程的内存中（本服务以单进程运行）。本服务重启时终端程序结束，正在执行的任务可能被中断；重新打开窗口时程序重新启动并继续同一个会话。
 

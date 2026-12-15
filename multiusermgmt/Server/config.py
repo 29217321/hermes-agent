@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from agent_settings import SettingsError
+from agent_settings import validate as validate_settings
 from host_install import HostInstall, InstallError
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -118,6 +120,12 @@ class Settings:
     agent_pids_limit: int = 512
     agent_env: Mapping[str, str] = field(default_factory=dict)
     agent_exec_timeout_seconds: int = 900
+    # The Hermes Agent defaults of new agents (Server/.env, section "Hermes Agent defaults", init.sh asks):
+    # the model an agent uses until its user configures its own, and its initial agent_settings.
+    default_model_base_url: str = ""
+    default_model_name: str = ""
+    default_model_api_key: str = ""
+    default_settings: Mapping[str, object] = field(default_factory=dict)
     max_agents_per_user: int = 3
     signup_bonus_cents: int = 1000
     agent_create_fee_cents: int = 200
@@ -318,6 +326,20 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if hosts_file := text("AGENT_HOSTS_FILE"):
         agent_hosts = load_hosts_file(_path(hosts_file))
 
+    default_model_base_url = text("AGENT_DEFAULT_MODEL_BASE_URL").rstrip("/")
+    default_model_name = text("AGENT_DEFAULT_MODEL_NAME")
+    if default_model_base_url or default_model_name:
+        if urlsplit(default_model_base_url).scheme not in {"http", "https"} or not urlsplit(default_model_base_url).netloc:
+            raise ConfigError("AGENT_DEFAULT_MODEL_BASE_URL must be an http(s):// URL, e.g. https://api.example.com/v1")
+        if not default_model_name:
+            raise ConfigError("AGENT_DEFAULT_MODEL_NAME is required with AGENT_DEFAULT_MODEL_BASE_URL")
+    defaults = {key: value for key, value in (("timezone", text("AGENT_DEFAULT_TIMEZONE")),
+                                              ("approvals.mode", text("AGENT_DEFAULT_APPROVALS_MODE"))) if value}
+    try:
+        default_settings, _ = validate_settings(defaults, None)
+    except SettingsError as exc:
+        raise ConfigError(f"AGENT_DEFAULT_{exc.field.upper().replace('.', '_')}: {exc}") from None
+
     currency = text("CURRENCY", "CNY").upper()
     if len(currency) != 3 or not currency.isalpha():
         raise ConfigError("CURRENCY must be a 3-letter ISO 4217 code")
@@ -371,4 +393,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         agent_create_fee_cents=_int(env, "AGENT_CREATE_FEE_CENTS", 200),
         agent_message_fee_cents=_int(env, "AGENT_MESSAGE_FEE_CENTS", 0),
         currency=currency,
+        default_model_base_url=default_model_base_url,
+        default_model_name=default_model_name,
+        default_model_api_key=text("AGENT_DEFAULT_MODEL_API_KEY"),
+        default_settings=default_settings,
     )

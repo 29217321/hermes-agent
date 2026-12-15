@@ -163,8 +163,11 @@ class TerminalSession:
 class TerminalManager:
     """The console terminals of this server process (the service runs one process)."""
 
-    def __init__(self, runtime: AgentRuntime) -> None:
+    def __init__(self, runtime: AgentRuntime, prepare=None) -> None:
         self._runtime = runtime
+        # async (agent_id, host, container_name, profile): writes the platform-managed configuration into the
+        # profile again before Hermes starts, so changes made from inside the container do not last.
+        self._prepare = prepare
         self._sessions: dict[uuid.UUID, TerminalSession] = {}
         self._pool = None
         self._sweeper: asyncio.Task | None = None
@@ -275,6 +278,8 @@ class TerminalManager:
         if row is None or row["status"] != "running":
             raise AgentNotRunning
         await run_in_threadpool(self._runtime.ensure_running, row["host"], row["container_name"])
+        if self._prepare is not None:
+            await self._prepare(session.agent_id, row["host"], row["container_name"], row["profile"])
         exec_id, sock = await run_in_threadpool(
             self._runtime.open_terminal, row["host"], row["container_name"],
             terminal_command(row["profile"], row["console_session"]), session.cols, session.rows)

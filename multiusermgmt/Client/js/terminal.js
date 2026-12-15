@@ -15,10 +15,11 @@ const CLOSE_REASONS = {
   4401: '连接凭证已过期，正在重新连接…',
   4403: '当前网址不被允许连接，请从平台首页进入。',
   4409: '智能体未在运行。',
+  4412: '这个智能体还没有可用的模型。请点击右上角“配置智能体 → 模型参数”配置模型后再使用。',
   4429: '该智能体打开的窗口过多（刚断开的连接可能尚未释放），稍后自动重试…',
   4503: '与智能体的连接中断，正在重新连接…',
 };
-const FINAL_CLOSE = new Set([4403, 4409]);
+const FINAL_CLOSE = new Set([4403, 4409, 4412]);
 // What a key typed in the terminal sends; everything else typed there moves to the input line.
 const TERMINAL_KEYS = {
   '\r': 'enter', '\x1b[A': 'up', '\x1bOA': 'up', '\x1b[B': 'down', '\x1bOB': 'down', '\x1b': 'esc', '\x03': 'interrupt',

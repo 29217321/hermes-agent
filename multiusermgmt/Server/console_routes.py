@@ -9,7 +9,7 @@ the next input starts it again), ``reset`` (a new conversation: clear the screen
 refused, with the reason) and ``closed`` (before the server closes the connection, with the reason). The
 browser sends JSON text frames only: ``{"type": "line", "text"}``, ``{"type": "key", "key"}`` and
 ``{"type": "resize", "cols", "rows"}`` (checked by terminal_sessions.line_input / key_input). Close codes 4401 (ticket),
-4403 (origin), 4409 (agent not running), 4429 (too many windows / fell behind) and 4503 (runtime) tell the
+4403 (origin), 4409 (agent not running), 4412 (no model configured), 4429 (too many windows / fell behind) and 4503 (runtime) tell the
 page what happened.
 """
 
@@ -29,6 +29,7 @@ from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 from agent_runtime import RuntimeUnavailable
+from agents_routes import has_model
 from config import Settings
 from deps import CurrentUserDep, PoolDep, api_error
 from terminal_sessions import (DEFAULT_COLS, DEFAULT_ROWS, MAX_VIEWERS_PER_AGENT, AgentNotRunning, InputRejected,
@@ -40,6 +41,8 @@ router = APIRouter(prefix="/api/agents", tags=["console"])
 TICKET_TTL_SECONDS = 30
 MAX_MESSAGE_BYTES = 64 * 1024
 CLOSE_UNAUTHORIZED, CLOSE_FORBIDDEN, CLOSE_NOT_READY, CLOSE_TOO_MANY, CLOSE_RUNTIME = 4401, 4403, 4409, 4429, 4503
+# No model (own or platform default): Hermes would open its setup wizard, which edits the configuration.
+CLOSE_NO_MODEL = 4412
 
 
 class ConsoleTicketOut(BaseModel):
@@ -114,8 +117,12 @@ async def console_terminal(websocket: WebSocket, agent_id: uuid.UUID, ticket: st
             """SELECT a.status FROM agents a JOIN users u ON u.id = a.user_id
                 WHERE a.id = %s AND a.user_id = %s AND u.status = 'active'""", (agent_id, user_id))
         agent = await cur.fetchone()
+        model = agent is not None and await has_model(conn, agent_id)
     if agent is None or agent["status"] != "running":
         await websocket.close(code=CLOSE_NOT_READY, reason="not running")
+        return
+    if not model:
+        await websocket.close(code=CLOSE_NO_MODEL, reason="no model")
         return
     terminals: TerminalManager = app.state.terminals
     if terminals.viewers(agent_id) >= MAX_VIEWERS_PER_AGENT:

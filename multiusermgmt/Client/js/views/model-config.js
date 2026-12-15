@@ -27,12 +27,12 @@ export function modelFields(current = null, { required = true } = {}) {
 }
 
 export function modelSummaryText(model) {
-  if (!model) return '模型：镜像默认配置';
+  if (!model) return '模型：未配置';
   let host = model.base_url;
   try {
     host = new URL(model.base_url).host;
   } catch {
     // Shown as stored.
   }
-  return `模型：${model.model} · ${host}`;
+  return model.platform_default ? `模型：平台默认 · ${model.model}` : `模型：${model.model} · ${host}`;
 }

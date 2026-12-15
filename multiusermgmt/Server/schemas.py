@@ -153,12 +153,16 @@ class ModelSummary(BaseModel):
     model: str
     token_set: bool
     token_hint: str | None
-    updated_at: datetime
+    updated_at: datetime | None
+    # The platform's default model (Server/.env, AGENT_DEFAULT_MODEL_*): the agent has no model of its own.
+    platform_default: bool = False
 
 
 class ModelConfigOut(BaseModel):
     configured: bool
     config: ModelSummary | None
+    # What the agent uses while ``configured`` is false (null: no platform default either).
+    platform_default: ModelSummary | None = None
     # False when the configuration was saved but the container could not be replaced to apply it.
     applied: bool = True
     apply_error: str | None = None

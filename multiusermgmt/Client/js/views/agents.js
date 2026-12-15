@@ -96,7 +96,14 @@ export function renderAgentConsole(pane, agentId) {
   modelButton.addEventListener('click', () => {
     openAgentConfigDialog(current, {
       // The server restarts the console's program on a new conversation, which uses the new model.
-      onModel: (result) => { if (!disposed) modelLine.textContent = modelSummaryText(result.config); },
+      onModel: (result) => {
+        if (disposed) return;
+        modelLine.textContent = modelSummaryText(result.config ?? result.platform_default);
+        // A window closed for want of a model can connect now; an open one reattaches (the server restarted it).
+        terminal?.dispose();
+        terminal = null;
+        show();
+      },
       onConsolePrefs: (updated) => {
         current.show_console_keys = updated.show_console_keys;
         terminal?.setShowKeys(updated.show_console_keys);

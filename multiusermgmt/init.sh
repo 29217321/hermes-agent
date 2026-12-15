@@ -918,6 +918,78 @@ sso_app() {  # kind label id_key secret_key id_pattern
   esac
 }
 
+# The Hermes Agent defaults of new agents (Server/.env, section "Hermes Agent defaults"). Hermes needs a model
+# to reach its chat prompt: an OpenAI-compatible endpoint, a model name and (usually) a key. Plus a time zone
+# and the dangerous-command approval mode as every new agent's initial settings.
+step_agent_defaults() {
+  section "Hermes Agent defaults for new agents"
+  local url model saved_key key tz approvals out k
+  url="$(env_value AGENT_DEFAULT_MODEL_BASE_URL)"; model="$(env_value AGENT_DEFAULT_MODEL_NAME)"
+  saved_key="$(env_value AGENT_DEFAULT_MODEL_API_KEY)"
+  tz="$(env_value AGENT_DEFAULT_TIMEZONE)"; approvals="$(env_value AGENT_DEFAULT_APPROVALS_MODE)"
+  if [ "$CHECK_ONLY" = 0 ] && [ "$INTERACTIVE" = 1 ]; then
+    info "The model new agents use until their user configures one (配置智能体 → 模型参数); 'off' = none:"
+    info "then every user must configure a model before the agent can chat."
+    while :; do
+      url="$(ask "Default model API URL (OpenAI-compatible, e.g. https://dashscope.aliyuncs.com/compatible-mode/v1)" "${url:-off}")"
+      url="${url%/}"
+      [ "$url" = off ] || [[ "$url" =~ ^https?://[^/[:space:]]+ ]] && break
+      info "an http(s):// URL, or off"
+    done
+    if [ "$url" = off ]; then
+      for k in AGENT_DEFAULT_MODEL_BASE_URL AGENT_DEFAULT_MODEL_NAME AGENT_DEFAULT_MODEL_API_KEY; do
+        [ -z "$(env_value "$k")" ] || env_stage "$k" ""
+      done
+      url=""; model=""
+    else
+      while :; do model="$(ask "Default model name (e.g. qwen-max)" "$model")"; [ -n "$model" ] && break; done
+      key=""
+      read -r -s -p "    API key for $url${saved_key:+ (Enter keeps the saved one)}: " key </dev/tty || true; echo
+      key="${key:-$saved_key}"
+      [ "$(env_value AGENT_DEFAULT_MODEL_BASE_URL)" = "$url" ] || env_stage AGENT_DEFAULT_MODEL_BASE_URL "$url"
+      [ "$(env_value AGENT_DEFAULT_MODEL_NAME)" = "$model" ] || env_stage AGENT_DEFAULT_MODEL_NAME "$model"
+      [ "$key" = "$saved_key" ] || env_stage AGENT_DEFAULT_MODEL_API_KEY "$key"
+      saved_key="$key"
+    fi
+    tz="$(ask "Default time zone (IANA)" "${tz:-Asia/Shanghai}")"
+    while :; do
+      approvals="$(ask "Default dangerous-command approval: manual (ask the user) / smart / off" "${approvals:-manual}")"
+      [[ "$approvals" =~ ^(manual|smart|off)$ ]] && break
+    done
+    [ "$(env_value AGENT_DEFAULT_TIMEZONE)" = "$tz" ] || env_stage AGENT_DEFAULT_TIMEZONE "$tz"
+    [ "$(env_value AGENT_DEFAULT_APPROVALS_MODE)" = "$approvals" ] || env_stage AGENT_DEFAULT_APPROVALS_MODE "$approvals"
+  elif [ "$CHECK_ONLY" = 0 ]; then
+    env_stage_default AGENT_DEFAULT_TIMEZONE Asia/Shanghai
+    env_stage_default AGENT_DEFAULT_APPROVALS_MODE manual
+  fi
+  ok "new agents start with time zone ${tz:-Asia/Shanghai} and approval mode ${approvals:-manual}"
+  if [ -z "$url" ]; then
+    warn "no default model: each user configures one (配置智能体 → 模型参数) before an agent can chat"
+    todo "$ME runs ./init.sh and enters a default model (AGENT_DEFAULT_MODEL_* in Server/.env)"
+    return 0
+  fi
+  # Asks the endpoint for its model list, as Hermes would call it; the key travels in the environment only.
+  if out="$(MUM_URL="$url" MUM_KEY="$saved_key" MUM_MODEL="$model" python3 - 2>&1 <<'PY'
+import json, os, urllib.request
+request = urllib.request.Request(os.environ["MUM_URL"] + "/models")
+if os.environ["MUM_KEY"]:
+    request.add_header("Authorization", "Bearer " + os.environ["MUM_KEY"])
+try:
+    with urllib.request.urlopen(request, timeout=15) as response:
+        ids = [m.get("id") for m in json.load(response).get("data", []) if isinstance(m, dict)]
+except Exception as exc:
+    raise SystemExit(f"{type(exc).__name__}: {exc}")
+print("listed" if os.environ["MUM_MODEL"] in ids else f"not listed ({len(ids)} models)")
+PY
+  )"; then
+    if [ "$out" = listed ]; then ok "default model: $model at $url (the endpoint answers and lists it)"
+    else warn "default model $model is not in the model list of $url: check the name"; fi
+  else
+    warn "default model endpoint $url/models did not answer: ${out##*$'\n'}"
+    todo "$ME checks the URL and key (some providers have no /models; then this warning can be ignored)"
+  fi
+}
+
 step_sso() {
   section "WeChat and QQ sign-in"
   local base host
@@ -1394,6 +1466,10 @@ step_write_env() {
   fi
   ensure_env_file
   local key
+  # A Server/.env made before this section existed gets its header, so the keys land under it.
+  if [[ " ${ENV_ORDER[*]} " == *" AGENT_DEFAULT_"* ]] && ! grep -q '^# --- Hermes Agent defaults' "$ENV_FILE"; then
+    printf '\n# --- Hermes Agent defaults (for every new agent; ./init.sh asks) -----------\n' >> "$ENV_FILE"
+  fi
   for key in "${ENV_ORDER[@]}"; do env_set "$key" "${ENV_STAGED[$key]}"; done
   ok "Server/.env is complete and private (600)"
   info "Back up MODEL_CONFIG_KEY from Server/.env: without it, saved model tokens cannot be decrypted."
@@ -1618,6 +1694,7 @@ cmd_setup_master() {
   step_tls
   step_smtp
   step_sso
+  step_agent_defaults
   step_ports
   step_database
   step_write_env
