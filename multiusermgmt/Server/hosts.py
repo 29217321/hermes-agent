@@ -110,13 +110,16 @@ def probe_host(settings: Settings, host: HostConfig) -> dict:
 def add_host(settings: Settings, name: str, url: str, *, max_agents: int | None, data_root: str | None,
              identity: str | None, local_max_agents: int | None) -> int:
     path, configured = hosts_file_path()
+    with psycopg.connect(settings.database_url, row_factory=dict_row) as conn:
+        defaults = conn.execute("SELECT policy FROM platform_defaults").fetchone()
+    memory_limit = f"{defaults['policy']['memory_mb']}m" if defaults else "2048m"
     document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
     local = None
     if document is None:
         local_host = HostConfig(LOCAL_HOST, settings.podman_url)
         print(f"checking this machine (host '{LOCAL_HOST}', {settings.podman_url}) ...")
         facts = probe_host(settings, local_host)
-        local_max = local_max_agents or suggest_max_agents(facts["mem_total"], settings.agent_memory_limit)
+        local_max = local_max_agents or suggest_max_agents(facts["mem_total"], memory_limit)
         local = {"name": LOCAL_HOST, "podman_url": settings.podman_url, "max_agents": local_max}
         print(f"  ok: Podman {facts['podman']}, {facts['cpus']} CPUs, {facts['mem_total'] / 1024**3:.1f} GiB"
               f" -> max_agents {local_max}")
@@ -126,8 +129,7 @@ def add_host(settings: Settings, name: str, url: str, *, max_agents: int | None,
     write_hosts_file(path, updated_hosts(document, local, host_entry(new)), dry_run=True)
     print(f"checking host '{name}' through {url} ...")
     facts = probe_host(settings, new)
-    new = dataclasses.replace(new, max_agents=max_agents or suggest_max_agents(facts["mem_total"],
-                                                                                settings.agent_memory_limit))
+    new = dataclasses.replace(new, max_agents=max_agents or suggest_max_agents(facts["mem_total"], memory_limit))
     print(f"  ok: Podman {facts['podman']} (rootless, cgroups: {facts['cgroup_manager']}), {facts['cpus']} CPUs, "
           f"{facts['mem_total'] / 1024**3:.1f} GiB -> max_agents {new.max_agents}")
     print(f"  image {facts['image']} present; data root {facts['data_root']} writable")

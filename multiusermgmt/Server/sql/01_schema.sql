@@ -6,6 +6,37 @@
 
 BEGIN;
 
+CREATE TABLE IF NOT EXISTS admin_users (
+    username text PRIMARY KEY,
+    password_hash text NOT NULL,
+    failures integer NOT NULL DEFAULT 0,
+    locked_until timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    digest text PRIMARY KEY,
+    username text NOT NULL REFERENCES admin_users ON DELETE CASCADE,
+    expires_at timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platform_models (
+    id uuid PRIMARY KEY,
+    attributes jsonb NOT NULL,
+    base_url text NOT NULL,
+    model text NOT NULL,
+    enabled boolean NOT NULL,
+    token_ciphertext bytea NOT NULL,
+    position integer NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platform_defaults (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    config_version bigint NOT NULL DEFAULT 1 CHECK (config_version > 0),
+    default_model_id uuid REFERENCES platform_models(id),
+    policy jsonb NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- One row per person. Email users start "pending" until they prove the mailbox;
 -- WeChat / QQ users are created "active" and may have no email at all.
 CREATE TABLE IF NOT EXISTS users (
@@ -122,6 +153,12 @@ CREATE TABLE IF NOT EXISTS agents (
                                CHECK (status IN ('creating', 'running', 'paused', 'failed', 'deleting')),
     -- The agent's Hermes profile (agent_runtime.profile_name), under /opt/data/profiles/ in the container.
     profile        text        NOT NULL,
+    selected_model_id uuid REFERENCES platform_models(id),
+    -- V0 denotes the built-in baseline before the first platform publication.
+    applied_config_version bigint CHECK (applied_config_version >= 0),
+    config_sync_status text NOT NULL DEFAULT 'pending' CHECK (config_sync_status IN ('pending','applied','failed')),
+    config_sync_at timestamptz,
+    config_sync_error text,
     error          text,
     -- Set while a message is executing, so one agent runs one command at a time across workers.
     busy_since     timestamptz,
@@ -136,18 +173,6 @@ CREATE TABLE IF NOT EXISTS agents (
     UNIQUE (user_id, profile)
 );
 CREATE INDEX IF NOT EXISTS agents_user_idx ON agents (user_id, created_at DESC);
--- Backend LLM endpoint of one agent, written into its profile (see agent_runtime.PROFILE_SCRIPT).
--- The token is AES-256-GCM encrypted with MODEL_CONFIG_KEY (12-byte nonce || ciphertext+tag, the
--- agent id as associated data); only its last characters are kept in clear for display.
-CREATE TABLE IF NOT EXISTS agent_model_configs (
-    agent_id             uuid        PRIMARY KEY REFERENCES agents (id) ON DELETE CASCADE,
-    base_url             text        NOT NULL CHECK (char_length(base_url) BETWEEN 1 AND 500),
-    model                text        NOT NULL CHECK (char_length(model) BETWEEN 1 AND 200),
-    api_token_ciphertext bytea,
-    api_token_hint       text,
-    created_at           timestamptz NOT NULL DEFAULT now(),
-    updated_at           timestamptz NOT NULL DEFAULT now()
-);
 
 -- Whitelisted Hermes config.yaml values (agent_settings.SETTINGS) and the agent's SOUL.md text, written
 -- into its profile (agent_runtime.PROFILE_SCRIPT).

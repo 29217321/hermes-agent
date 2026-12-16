@@ -22,7 +22,8 @@ from config import Settings
 from server import create_app
 
 TABLES = ("agent_messages", "billing_records", "agents", "user_containers", "accounts", "auth_sessions", "oauth_states",
-          "user_identities", "email_verifications", "users")
+          "user_identities", "email_verifications", "users", "admin_users", "admin_sessions", "platform_defaults",
+          "platform_models")
 
 
 class FakeMailer:
@@ -57,6 +58,14 @@ class FakeTerminalProgram(threading.Thread):
 
 
 class FakeRuntime:
+    public_base_url = "https://testserver/AgentService"
+
+    def publish_policy(self, spec):
+        self.policy = spec.policy
+
+    def apply_resources(self, spec):
+        self.resources = spec.policy
+
     """Podman stand-in: one container per user (by name), the agents' profiles in it."""
 
     def __init__(self) -> None:
@@ -168,7 +177,7 @@ class FakeRuntime:
         self._reach(host)
         self.resizes.append((exec_id, cols, rows))
 
-    def exec_stream(self, host, container_name, argv):
+    def exec_stream(self, host, container_name, argv, timeout=900):
         assert self.hosts[container_name] == host
         self.commands.append((container_name, argv))
         yield ExecOutput("stdout", "你好，")
@@ -227,7 +236,7 @@ def database_url(tmp_path_factory):
 def env(database_url):
     with psycopg.connect(database_url, autocommit=True) as conn:
         conn.execute(f"TRUNCATE {', '.join(TABLES)} CASCADE")
-    settings = Settings(database_url=database_url, jwt_secret="t" * 48, public_base_url="http://testserver",
+    settings = Settings(database_url=database_url, jwt_secret="t" * 48, public_base_url="https://testserver",
                         verification_resend_seconds=0, qq_app_id="101", qq_app_key="qq-key",
                         wechat_app_id="wx-web", wechat_app_secret="wx-web-secret",
                         wechat_mp_app_id="wx-mp", wechat_mp_app_secret="wx-mp-secret",

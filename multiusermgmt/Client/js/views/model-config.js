@@ -1,38 +1,40 @@
-// The backend LLM fields (endpoint, model name, access token): the create form and 配置智能体 → 模型参数.
-
 import { h } from '../dom.js';
 
-// required: false for the create form, where the whole section is optional.
-export function modelFields(current = null, { required = true } = {}) {
-  const baseUrl = h('input', { type: 'url', name: 'model-base-url', required, maxlength: 500,
-    placeholder: 'https://api.example.com/v1', autocomplete: 'off', value: current?.base_url ?? '' });
-  const model = h('input', { type: 'text', name: 'model-name', required, maxlength: 200,
-    placeholder: '例如：qwen-max', autocomplete: 'off', value: current?.model ?? '' });
-  const token = h('input', { type: 'password', name: 'model-token', maxlength: 4096, autocomplete: 'new-password',
-    placeholder: current?.token_set ? `已保存（${current.token_hint}），留空表示不修改` : '可选，本地模型服务可留空' });
-  const field = (label, input, hint) => h('label', { class: 'field' }, h('span', { class: 'field-label' }, label), input,
-    hint ? h('span', { class: 'field-hint' }, hint) : null);
-  return {
-    element: h('div', { class: 'model-fields' },
-      field('API 地址', baseUrl, '兼容 OpenAI 接口的地址，通常以 /v1 结尾'),
-      field('模型名称', model),
-      field('访问 Token', token, 'Token 加密保存，任何页面和接口都不会再显示它的完整内容')),
-    // null when nothing was entered (the create form treats that as "no configuration").
-    value() {
-      if (!baseUrl.value.trim() && !model.value.trim() && !token.value.trim()) return null;
-      return { base_url: baseUrl.value.trim(), model: model.value.trim(), api_token: token.value.trim() || null };
-    },
-    focus: () => baseUrl.focus(),
-  };
+export function modelSummaryText(agent) {
+  const label = agent.selected_model_id ? '' : '跟随平台默认 · ';
+  return `模型：${label}${agent.model_name || '暂无可用模型'}`;
 }
 
-export function modelSummaryText(model) {
-  if (!model) return '模型：未配置';
-  let host = model.base_url;
-  try {
-    host = new URL(model.base_url).host;
-  } catch {
-    // Shown as stored.
+export function modelFields({ models, default_model_id }, agent) {
+  const label = (model) => `${model.name} · ${model.version}`;
+  const fallback = models.find((item) => item.id === default_model_id);
+  const select = h('select', { name: 'selected_model_id' },
+    h('option', { value: '' }, `跟随平台默认（${fallback ? label(fallback) : '暂未设置'}）`),
+    models.map((item) => h('option', { value: item.id }, label(item))));
+  if (agent?.selected_model_id && !models.some((item) => item.id === agent.selected_model_id)) {
+    select.append(h('option', { value: agent.selected_model_id, disabled: true },
+      `${agent.model_name || '原模型'}（已停用，请重新选择）`));
   }
-  return model.platform_default ? `模型：平台默认 · ${model.model}` : `模型：${model.model} · ${host}`;
+  select.value = agent?.selected_model_id ?? '';
+  const details = h('div', { class: 'field-hint', 'aria-live': 'polite' });
+  const refresh = () => {
+    const model = select.value ? models.find((item) => item.id === select.value) : fallback;
+    select.setCustomValidity(select.value && !model ? '请选择其他模型或跟随平台默认。' : '');
+    if (!model) {
+      details.textContent = '当前选择暂无可用模型，智能体将无法对话。请选择其他模型或联系管理员。';
+      return;
+    }
+    const features = [model.supports_vision && '图像理解', model.supports_tools && '工具调用',
+      model.supports_reasoning && '推理'].filter(Boolean);
+    details.replaceChildren(h('div', {}, model.description),
+      h('div', {}, `上下文：${model.context_length.toLocaleString('zh-CN')} tokens`,
+        features.length ? ` · 支持${features.join('、')}` : ''));
+  };
+  select.addEventListener('change', refresh);
+  refresh();
+  return {
+    element: h('div', { class: 'model-fields' },
+      h('label', { class: 'field' }, h('span', { class: 'field-label' }, '选择模型'), select), details),
+    value: () => select.value || null,
+  };
 }

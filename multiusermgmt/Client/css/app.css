@@ -54,7 +54,7 @@ h1, h2 { line-height: 1.3; }
 .field { display: grid; gap: .35rem; }
 .field-label { font-weight: 600; font-size: .92rem; }
 .field-hint { font-size: .85rem; color: var(--muted); }
-input, textarea {
+input, textarea, select {
   width: 100%; min-height: 44px; padding: .6rem .8rem; font: inherit; color: inherit;
   background: #fff; border: 1px solid var(--line); border-radius: 10px;
 }
@@ -197,7 +197,7 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .agent-card-head { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
 .agent-name { font-size: 1.05rem; overflow-wrap: anywhere; }
 .agent-container { color: var(--muted); overflow-wrap: anywhere; }
-.agent-meta { color: var(--muted); font-size: .85rem; }
+.agent-meta { color: var(--muted); font-size: .85rem; overflow-wrap: anywhere; }
 .agent-error { color: var(--danger); font-size: .85rem; }
 .empty { padding: 2rem; text-align: center; color: var(--muted); background: var(--card); border-radius: var(--radius); }
 .empty p { margin-top: 0; }
@@ -215,16 +215,22 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .confirm-dialog p { margin: 0 0 1.25rem; color: var(--muted); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: .6rem; flex-wrap: wrap; }
 .console-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
-.model-dialog { width: min(520px, calc(100vw - 2rem)); }
 .config-dialog { width: min(640px, calc(100vw - 1.5rem)); max-height: calc(var(--app-height, 100dvh) - 2rem); padding: 1.25rem; overflow-y: auto; }
-.config-form { display: grid; gap: 1rem; }
+.config-form { display: grid; gap: 1rem; overflow-wrap: anywhere; }
+.config-form *, .model-section, .model-section * { min-width: 0; }
 .config-form h2 { margin: 0; }
-.tabs { display: flex; gap: .25rem; border-bottom: 1px solid var(--line); overflow-x: auto; }
+.tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: .25rem; border-bottom: 1px solid var(--line); }
 .tab {
-  flex: none; padding: .55rem .9rem; border: 0; border-bottom: 2px solid transparent; background: none;
+  padding: .55rem .1rem; border: 0; border-bottom: 2px solid transparent; background: none;
   color: var(--muted); font: inherit; font-weight: 600; cursor: pointer;
 }
-.tab[aria-selected="true"] { color: var(--brand); border-bottom-color: var(--brand); }
+.tab[aria-selected="true"] { color: var(--brand); border-bottom-color: var(--brand); background: #edf5f3; }
+.tool-choices { border: 1px solid var(--line); border-radius: 10px; }
+.tool-choices > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: .75rem; margin-top: .75rem; }
+@media (max-width: 420px) {
+  .tab { font-size: .85rem; }
+  .config-dialog { padding: .85rem; }
+}
 .tab-panel { display: grid; gap: .9rem; }
 .connector-list { display: grid; gap: .75rem; }
 .connector-group { border: 1px solid var(--line); border-radius: 10px; }
@@ -246,11 +252,9 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .model-form { display: grid; gap: 1rem; }
 .model-form h2 { margin: 0; }
 .dialog-note { margin: 0 !important; font-size: .92rem; }
-.model-fields { display: grid; gap: .9rem; }
+.model-fields { display: grid; gap: .6rem; overflow-wrap: anywhere; }
 .btn-danger-text { color: var(--danger); margin-right: auto; }
 .model-section { flex: 1 1 100%; display: grid; gap: .6rem; padding: .75rem 1rem; border: 1px dashed var(--line); border-radius: 10px; }
-.model-section summary { cursor: pointer; font-weight: 600; }
-.model-section[open] { gap: .9rem; }
 .console-body { flex: 1; min-height: 0; display: flex; }
 .terminal {
   flex: 1; min-height: 420px; display: flex; flex-direction: column; overflow: hidden;

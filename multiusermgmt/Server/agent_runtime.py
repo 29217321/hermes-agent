@@ -73,6 +73,7 @@ HERMES_SESSION_TITLE = "web-console"
 STOP_TIMEOUT_SECONDS = 20
 # Profile commands: creating one installs the bundled skills, which takes a while.
 PROFILE_SCRIPT_TIMEOUT_SECONDS = 300
+CPU_PERIOD_US = 100_000
 
 # The container's main program (in image mode main-wrapper.sh drops it to the hermes user). The gateway
 # decides at boot whether it serves every profile; an explicit setting is used as is, so a user whose
@@ -98,37 +99,47 @@ fi
 failed=""
 warn() { echo "[multiusermgmt] profile $P: could not apply $1" >&2; failed="$failed $1"; }
 hp() { hermes -p "$P" "$@" </dev/null >/dev/null; }
+unset_key() {
+  reason=$(hp config unset "$1" 2>&1) || {
+    case "$reason" in
+      *"Config key not set: $1") ;;
+      *) warn "$1"; return 1 ;;
+    esac
+  }
+}
 if [ ! -e "$home/config.yaml" ] && [ ! -e "$home/SOUL.md" ]; then
   hermes profile create "$P" --no-alias --no-credentials </dev/null >/dev/null || {
     echo "[multiusermgmt] could not create profile $P" >&2; exit 1; }
 fi
 # A paused agent's profile is parked (PARK_SCRIPT); the gateway serves it again on its next rescan.
-rm -f "$home/gateway.parked"
+rm -f "$home/gateway.parked" || warn gateway.parked
 marker="$home/.multiusermgmt-model"
-if [ -n "${MUM_MODEL_BASE_URL:-}" ]; then
-  hp config set model.provider custom || warn model.provider
-  hp config set model.base_url "$MUM_MODEL_BASE_URL" || warn model.base_url
+if [ -n "${MUM_MODEL_NAME:-}" ]; then
   hp config set model.default "$MUM_MODEL_NAME" || warn model.default
   if [ -n "${MUM_MODEL_TOKEN:-}" ]; then
     hp config set model.api_key "$MUM_MODEL_TOKEN" 2>/dev/null || warn model.api_key
   else
-    hp config unset model.api_key 2>/dev/null || true
+    unset_key model.api_key
   fi
-  : > "$marker"
+  touch "$marker" || warn model-marker
 elif [ -f "$marker" ]; then
-  for key in model.api_key model.default model.base_url model.provider; do
-    hp config unset "$key" 2>/dev/null || true
+  for key in model.api_key model.default; do
+    unset_key "$key"
   done
-  rm -f "$marker"
+  if [ -z "$failed" ]; then rm -f "$marker" || warn model-marker; fi
 fi
 
 settings_marker="$home/.multiusermgmt-settings"
+remaining=""
 keys=$(printf '%s\\n' "${MUM_CONFIG_SET:-}" | sed -n 's/=.*//p')
 if [ -f "$settings_marker" ]; then
   while IFS= read -r key; do
     [ -n "$key" ] || continue
-    printf '%s\\n' "$keys" | grep -qxF -- "$key" || hp config unset "$key" 2>/dev/null || true
-  done < "$settings_marker"
+    if ! printf '%s\\n' "$keys" | grep -qxF -- "$key"; then
+      unset_key "$key" || remaining="$remaining$key
+"
+    fi
+  done < "$settings_marker" || { warn settings-marker; exit 2; }
 fi
 while IFS= read -r line; do
   [ -n "$line" ] || continue
@@ -136,23 +147,22 @@ while IFS= read -r line; do
 done <<EOF
 ${MUM_CONFIG_SET:-}
 EOF
-if [ -n "$keys" ]; then printf '%s\\n' "$keys" > "$settings_marker"; else rm -f "$settings_marker"; fi
-
-while IFS= read -r line; do
-  [ -n "$line" ] || continue
-  hp config set "${line%%=*}" "${line#*=}" 2>/dev/null || warn "${line%%=*}"
-done <<EOF
-${MUM_PROFILE_ENV:-}
-EOF
+if [ -n "$remaining$keys" ]; then
+  printf '%s%s\\n' "$remaining" "$keys" > "$settings_marker" || warn settings-marker
+else
+  rm -f "$settings_marker" || warn settings-marker
+fi
 
 soul_marker="$home/.multiusermgmt-soul"
 soul_orig="$home/.multiusermgmt-soul.orig"
 if [ -n "${MUM_SOUL+set}" ]; then
-  if [ ! -f "$soul_marker" ] && [ -f "$home/SOUL.md" ]; then cp "$home/SOUL.md" "$soul_orig"; fi
-  if printf '%s\\n' "$MUM_SOUL" > "$home/SOUL.md"; then : > "$soul_marker"; else warn SOUL.md; fi
+  if [ ! -f "$soul_marker" ] && [ -f "$home/SOUL.md" ]; then
+    cp "$home/SOUL.md" "$soul_orig" || { warn SOUL.md; exit 2; }
+  fi
+  touch "$soul_marker" && printf '%s\\n' "$MUM_SOUL" > "$home/SOUL.md" || warn SOUL.md
 elif [ -f "$soul_marker" ]; then
-  if [ -f "$soul_orig" ]; then mv "$soul_orig" "$home/SOUL.md"; fi
-  rm -f "$soul_marker"
+  if [ -f "$soul_orig" ]; then mv "$soul_orig" "$home/SOUL.md" || { warn SOUL.md; exit 2; }; fi
+  rm -f "$soul_marker" || warn soul-marker
 fi
 [ -z "$failed" ] || exit 2
 """
@@ -226,6 +236,16 @@ class ProfileError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class RuntimePolicy:
+    memory_mb: int = 2048
+    cpus: float = 1.0
+    pids: int = 512
+    timeout: int = 900
+    managed_yaml: str = "{}"
+    managed_env: str = ""
+
+
+@dataclass(frozen=True)
 class ContainerSpec:
     """One web user's container: where it runs and where its data lives."""
 
@@ -235,6 +255,7 @@ class ContainerSpec:
     image: str
     host: str = LOCAL_HOST
     data_dir: str = ""     # host path mounted as /opt/data (container_data_dir)
+    policy: RuntimePolicy = RuntimePolicy()
 
 
 HELPER_ROOT = "/agent-data"
@@ -264,6 +285,17 @@ def data_root_of(spec: ContainerSpec) -> str:
 
 
 # Helper container scripts. Paths arrive as environment variables, never as script text.
+PUBLISH_SCRIPT = """\
+set -eu
+managed="$HELPER_ROOT/$CONTAINER_REL/managed"
+mkdir -p "$managed"
+chmod 755 "$managed"
+printf '%s\\n' "$MANAGED_YAML" > "$managed/config.yaml.new"
+printf '%s' "$MANAGED_ENV" > "$managed/.env.new"
+chmod 644 "$managed/config.yaml.new" "$managed/.env.new"
+mv -f "$managed/.env.new" "$managed/.env"
+mv -f "$managed/config.yaml.new" "$managed/config.yaml"
+"""
 PREPARE_SCRIPT = """\
 set -eu
 dir="$HELPER_ROOT/$CONTAINER_REL"
@@ -271,7 +303,7 @@ mkdir -p "$dir/hermes-home"
 chmod 700 "$HELPER_ROOT/users/$OWNER_ID" "$HELPER_ROOT/users/$OWNER_ID/containers" "$dir" "$dir/hermes-home"
 printf '%s\\n' "$CONTAINER_MANIFEST" > "$dir/container.json"
 if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$dir/hermes-home"; fi
-"""
+""" + PUBLISH_SCRIPT
 # ``hermes --version`` through the host-install launcher (which execs with "$@").
 PROBE_HERMES_SCRIPT = "set -- --version\n" + host_install.LAUNCHER
 # Libpod API version used for the raw exec attach; Podman >= 4.4 (init.sh's minimum) serves it.
@@ -307,28 +339,24 @@ ExecEvent = ExecOutput | ExecExit
 
 @dataclass(frozen=True)
 class ModelConfig:
-    base_url: str
     model: str
-    api_token: str | None
+    api_token: str
 
 
 def model_env(config: ModelConfig | None) -> dict[str, str]:
-    """``PROFILE_SCRIPT`` environment for an agent's backend model (empty: none configured).
-
-    The profile gets ``model.provider: custom`` with this ``base_url`` and model; the token goes through
-    ``hermes config set model.api_key``, which keeps it in the profile's own ``.env`` (only a reference in
-    config.yaml). Under the multiplexing gateway each profile reads only its own ``.env``."""
+    """Only an alias and a scoped relay credential reach the profile."""
     if config is None:
         return {}
-    env = {"MUM_MODEL_BASE_URL": config.base_url, "MUM_MODEL_NAME": config.model}
-    if config.api_token:
-        env["MUM_MODEL_TOKEN"] = config.api_token
-    return env
+    return {"MUM_MODEL_NAME": config.model, "MUM_MODEL_TOKEN": config.api_token}
 
 
 class AgentRuntime(Protocol):
     """``host`` is a name from ``Settings.hosts()``; ``ContainerSpec.host`` says where a container lives."""
 
+    @property
+    def public_base_url(self) -> str: ...
+    def publish_policy(self, spec: ContainerSpec) -> None: ...
+    def apply_resources(self, spec: ContainerSpec) -> None: ...
     def ensure_container(self, spec: ContainerSpec) -> str: ...
     def configure_profile(self, host: str, container_name: str, profile: str, env: dict[str, str]) -> None: ...
     def delete_profile(self, host: str, container_name: str, profile: str) -> None: ...
@@ -341,7 +369,7 @@ class AgentRuntime(Protocol):
     def ensure_running(self, host: str, container_name: str) -> None: ...
     def pause(self, host: str, container_name: str) -> None: ...
     def resume(self, host: str, container_name: str) -> None: ...
-    def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]: ...
+    def exec_stream(self, host: str, container_name: str, argv: list[str], timeout: int = 900) -> Iterator[ExecEvent]: ...
     def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
                       rows: int) -> tuple[str, socket.socket]: ...
     def resize_terminal(self, host: str, exec_id: str, cols: int, rows: int) -> None: ...
@@ -524,6 +552,25 @@ class PodmanRuntime:
         finally:
             client.close()
 
+    @property
+    def public_base_url(self) -> str:
+        return self._settings.public_base_url
+
+    def apply_resources(self, spec: ContainerSpec) -> None:
+        with self._client(spec.host) as client:
+            client.containers.get(spec.container_name).update(
+                cpu={"period": CPU_PERIOD_US, "quota": round(spec.policy.cpus * CPU_PERIOD_US)},
+                memory={"limit": spec.policy.memory_mb * 1024**2}, pids={"limit": spec.policy.pids})
+
+    @staticmethod
+    def _managed_env(spec: ContainerSpec) -> dict[str, str]:
+        return {"CONTAINER_REL": container_relative_dir(spec.owner_id, spec.container_id),
+                "MANAGED_YAML": spec.policy.managed_yaml, "MANAGED_ENV": spec.policy.managed_env}
+
+    def publish_policy(self, spec: ContainerSpec) -> None:
+        with self._client(spec.host) as client:
+            self._run_helper(client, spec.image, data_root_of(spec), PUBLISH_SCRIPT, self._managed_env(spec))
+
     def ensure_container(self, spec: ContainerSpec) -> str:
         """The user's container, running: created (with its data directory) when missing, started when
         stopped. Returns Podman's container id. Idempotent."""
@@ -544,6 +591,8 @@ class PodmanRuntime:
                         logger.debug("cleanup after a failed create of %s", spec.container_name, exc_info=True)
                     raise
             else:
+                if container.status != "running":
+                    self._run_helper(client, spec.image, data_root_of(spec), PUBLISH_SCRIPT, self._managed_env(spec))
                 try:
                     container.update(restart_policy="always")
                 except (APIError, PodmanError):
@@ -560,7 +609,7 @@ class PodmanRuntime:
                                "mounted_at": AGENT_DATA_DIR,
                                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
                               ensure_ascii=False)
-        env = {"CONTAINER_REL": container_relative_dir(spec.owner_id, spec.container_id), "OWNER_ID": spec.owner_id,
+        env = {**self._managed_env(spec), "OWNER_ID": spec.owner_id,
                "CONTAINER_MANIFEST": manifest}
         if self._settings.hermes_install is None:
             # Image mode: Hermes runs as the image's hermes user; host-install mode runs as the service user.
@@ -577,20 +626,23 @@ class PodmanRuntime:
             script = host_install.PRELUDE + BOOT_SCRIPT
             options = {"mounts": s.hermes_install.mounts(), "userns_mode": "keep-id", "init": True,
                        "cap_drop": ["ALL"], "working_dir": AGENT_DATA_DIR}
-        options["mounts"] = [*options["mounts"], {"type": "bind", "source": spec.data_dir,
-                                                   "target": AGENT_DATA_DIR, "read_only": False}]
+        env["HERMES_MANAGED_DIR"] = "/etc/hermes"
+        managed = spec.data_dir.rsplit("/", 1)[0] + "/managed"
+        options["mounts"] = [*options["mounts"],
+                             {"type": "bind", "source": spec.data_dir, "target": AGENT_DATA_DIR, "read_only": False},
+                             {"type": "bind", "source": managed, "target": "/etc/hermes", "read_only": True}]
         return client.containers.create(
             spec.image,
             command=["sh", "-c", script],
             name=spec.container_name,
             hostname="hermes-agent",
             labels=_labels(spec),
-            # Platform variables last: AGENT_ENV_FILE may not move the install.
-            environment={**s.agent_env, **env},
+            environment=env,
             restart_policy={"Name": "always"},
-            mem_limit=s.agent_memory_limit,
-            nano_cpus=int(s.agent_cpus * 1_000_000_000),
-            pids_limit=s.agent_pids_limit,
+            mem_limit=spec.policy.memory_mb * 1024**2,
+            cpu_period=CPU_PERIOD_US,
+            cpu_quota=round(spec.policy.cpus * CPU_PERIOD_US),
+            pids_limit=spec.policy.pids,
             security_opt=["no-new-privileges"],
             **options,
         )
@@ -611,18 +663,10 @@ class PodmanRuntime:
                              {"CONTAINER_REL": container_relative_dir(spec.owner_id, spec.container_id),
                               "OWNER_ID": spec.owner_id})
 
-    def _profile_env(self, profile: str, env: dict[str, str]) -> dict[str, str]:
-        values = {"MUM_PROFILE": profile, **env}
-        if self._settings.agent_env:
-            # A secondary profile never sees the container's environment (the gateway scopes secrets per
-            # profile), so platform-wide variables (AGENT_ENV_FILE) go into each profile's own .env.
-            values["MUM_PROFILE_ENV"] = "\n".join(f"{k}={v}" for k, v in self._settings.agent_env.items())
-        return values
-
     def configure_profile(self, host: str, container_name: str, profile: str, env: dict[str, str]) -> None:
         """Create the agent's profile in the running container if missing and apply ``env`` (model_env and
         agent_settings.settings_env) to it. Raises ProfileError naming what failed."""
-        code, output = self._exec_script(host, container_name, PROFILE_SCRIPT, self._profile_env(profile, env))
+        code, output = self._exec_script(host, container_name, PROFILE_SCRIPT, {"MUM_PROFILE": profile, **env})
         if code:
             raise ProfileError(output[-500:] or f"exit code {code}", created=code == 2)
 
@@ -849,10 +893,9 @@ class PodmanRuntime:
             if response.status_code not in (200, 201, 204):
                 logger.debug("resizing exec %s: HTTP %s", exec_id, response.status_code)
 
-    def exec_stream(self, host: str, container_name: str, argv: list[str]) -> Iterator[ExecEvent]:
+    def exec_stream(self, host: str, container_name: str, argv: list[str], timeout: int = 900) -> Iterator[ExecEvent]:
         """Run ``argv`` in the container, yielding output as it arrives, then one ``ExecExit``."""
-        return self._exec(host, container_name, self._container_argv(argv), {},
-                          self._settings.agent_exec_timeout_seconds)
+        return self._exec(host, container_name, self._container_argv(argv), {}, timeout)
 
     def _exec(self, host: str, container_name: str, argv: list[str], env: dict[str, str],
               timeout: int) -> Iterator[ExecEvent]:

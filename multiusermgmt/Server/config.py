@@ -12,8 +12,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from agent_settings import SettingsError
-from agent_settings import validate as validate_settings
 from host_install import HostInstall, InstallError
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -115,17 +113,6 @@ class Settings:
     # Set: containers run the host's Hermes install (host_install.py) on agent_base_image instead of agent_image.
     hermes_install: HostInstall | None = None
     agent_base_image: str = "docker.io/library/ubuntu:24.04"
-    agent_memory_limit: str = "2g"
-    agent_cpus: float = 1.0
-    agent_pids_limit: int = 512
-    agent_env: Mapping[str, str] = field(default_factory=dict)
-    agent_exec_timeout_seconds: int = 900
-    # The Hermes Agent defaults of new agents (Server/.env, section "Hermes Agent defaults", init.sh asks):
-    # the model an agent uses until its user configures its own, and its initial agent_settings.
-    default_model_base_url: str = ""
-    default_model_name: str = ""
-    default_model_api_key: str = ""
-    default_settings: Mapping[str, object] = field(default_factory=dict)
     max_agents_per_user: int = 3
     signup_bonus_cents: int = 1000
     agent_create_fee_cents: int = 200
@@ -159,17 +146,6 @@ def _int(env: Mapping[str, str], name: str, default: int, minimum: int = 0) -> i
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from None
     if value < minimum:
         raise ConfigError(f"{name} must be >= {minimum}, got {value}")
-    return value
-
-
-def _float(env: Mapping[str, str], name: str, default: float) -> float:
-    raw = env.get(name, "").strip()
-    try:
-        value = float(raw) if raw else default
-    except ValueError:
-        raise ConfigError(f"{name} must be a number, got {raw!r}") from None
-    if value <= 0:
-        raise ConfigError(f"{name} must be > 0")
     return value
 
 
@@ -278,12 +254,6 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if scheme not in {"http", "https"}:
         raise ConfigError("PUBLIC_BASE_URL must start with http:// or https://")
 
-    agent_env: dict[str, str] = {}
-    if agent_env_file := text("AGENT_ENV_FILE"):
-        path = _path(agent_env_file)
-        if not path.is_file():
-            raise ConfigError(f"AGENT_ENV_FILE {path} does not exist")
-        agent_env = parse_env_file(path)
 
     tls_mode = text("TLS_MODE", "off").lower()
     if tls_mode not in {"off", "files", "acme"}:
@@ -325,20 +295,6 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     agent_hosts: tuple[HostConfig, ...] = ()
     if hosts_file := text("AGENT_HOSTS_FILE"):
         agent_hosts = load_hosts_file(_path(hosts_file))
-
-    default_model_base_url = text("AGENT_DEFAULT_MODEL_BASE_URL").rstrip("/")
-    default_model_name = text("AGENT_DEFAULT_MODEL_NAME")
-    if default_model_base_url or default_model_name:
-        if urlsplit(default_model_base_url).scheme not in {"http", "https"} or not urlsplit(default_model_base_url).netloc:
-            raise ConfigError("AGENT_DEFAULT_MODEL_BASE_URL must be an http(s):// URL, e.g. https://api.example.com/v1")
-        if not default_model_name:
-            raise ConfigError("AGENT_DEFAULT_MODEL_NAME is required with AGENT_DEFAULT_MODEL_BASE_URL")
-    defaults = {key: value for key, value in (("timezone", text("AGENT_DEFAULT_TIMEZONE")),
-                                              ("approvals.mode", text("AGENT_DEFAULT_APPROVALS_MODE"))) if value}
-    try:
-        default_settings, _ = validate_settings(defaults, None)
-    except SettingsError as exc:
-        raise ConfigError(f"AGENT_DEFAULT_{exc.field.upper().replace('.', '_')}: {exc}") from None
 
     currency = text("CURRENCY", "CNY").upper()
     if len(currency) != 3 or not currency.isalpha():
@@ -383,18 +339,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         agent_image=_require_qualified_image(text("HERMES_AGENT_IMAGE", "docker.io/nousresearch/hermes-agent:latest")),
         hermes_install=hermes_install,
         agent_base_image=_require_qualified_image(text("AGENT_BASE_IMAGE", "docker.io/library/ubuntu:24.04"), "AGENT_BASE_IMAGE"),
-        agent_memory_limit=text("AGENT_MEMORY_LIMIT", "2g"),
-        agent_cpus=_float(env, "AGENT_CPUS", 1.0),
-        agent_pids_limit=_int(env, "AGENT_PIDS_LIMIT", 512, minimum=16),
-        agent_env=agent_env,
-        agent_exec_timeout_seconds=_int(env, "AGENT_EXEC_TIMEOUT_SECONDS", 900, minimum=10),
         max_agents_per_user=_int(env, "MAX_AGENTS_PER_USER", 3, minimum=1),
         signup_bonus_cents=_int(env, "SIGNUP_BONUS_CENTS", 1000),
         agent_create_fee_cents=_int(env, "AGENT_CREATE_FEE_CENTS", 200),
         agent_message_fee_cents=_int(env, "AGENT_MESSAGE_FEE_CENTS", 0),
         currency=currency,
-        default_model_base_url=default_model_base_url,
-        default_model_name=default_model_name,
-        default_model_api_key=text("AGENT_DEFAULT_MODEL_API_KEY"),
-        default_settings=default_settings,
     )

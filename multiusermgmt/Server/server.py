@@ -33,6 +33,9 @@ import agents_routes
 import auth_routes
 import connector_routes
 import console_routes
+import management
+import policy
+import relay
 import placement
 import sso
 import tls
@@ -56,9 +59,16 @@ async def _check_schema(pool: AsyncConnectionPool) -> None:
         cur = await conn.execute(
             """SELECT count(*) AS n FROM information_schema.columns WHERE table_schema = 'public' AND
                 ((table_name = 'agents' AND column_name IN ('profile', 'show_console_keys')) OR
+                 (table_name = 'admin_users' AND column_name = 'password_hash') OR
+                 (table_name = 'admin_sessions' AND column_name = 'digest') OR
+                 (table_name = 'platform_defaults' AND column_name IN ('policy', 'default_model_id', 'config_version')) OR
+                 (table_name = 'platform_models' AND column_name IN ('id','token_ciphertext')) OR
+                 (table_name = 'agents' AND column_name = 'selected_model_id') OR
+                 (table_name = 'agents' AND column_name IN ('applied_config_version', 'config_sync_status',
+                                                            'config_sync_at', 'config_sync_error')) OR
                  (table_name = 'agent_connectors' AND column_name = 'secrets') OR
                  (table_name = 'user_containers' AND column_name = 'container_name'))""")
-        current = (await cur.fetchone())["n"] == 4
+        current = (await cur.fetchone())["n"] == 16
     if not current:
         raise RuntimeError("the database tables are missing or do not match sql/01_schema.sql: "
                            "run ./init.sh (it offers to recreate them)")
@@ -75,6 +85,7 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
         await pool.open(wait=True, timeout=15)
         try:
             await _check_schema(pool)
+            await policy.validate_startup(pool, app.state.secret_box, settings.public_base_url)
         except BaseException:
             await pool.close()
             raise
@@ -87,7 +98,9 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
         try:
             await agents_routes.fail_interrupted_provisioning(pool)
             app.state.terminals.start(pool)
-            yield
+            listener = tls.management_listener(app.state.management) if app.state.listen_admin else contextlib.nullcontext()
+            async with listener:
+                yield
         finally:
             await app.state.terminals.close()
             for task in background:
@@ -107,11 +120,11 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
     app.state.secret_box = SecretBox(settings.model_config_key)
     app.state.host_health = placement.HostHealth()
     app.state.console_tickets = console_routes.ConsoleTickets()
-    agents_routes.set_platform_model(settings)
-    app.state.terminals = TerminalManager(app.state.runtime, prepare=lambda agent_id, host, name, profile:
-                                          agents_routes.reapply_profile(app.state.pool, app.state.runtime,
-                                                                        app.state.secret_box, agent_id, host,
-                                                                        name, profile))
+    app.state.management = management.create_console(app)
+    app.state.listen_admin = False
+    app.state.terminals = TerminalManager(app.state.runtime, prepare=lambda user_id, agent_id:
+                                          agents_routes.apply_running_profile(app.state.pool, app.state.runtime,
+                                                                             app.state.secret_box, user_id, agent_id))
     # The console WebSocket (older Safari does not count ws(s) of the own origin as 'self').
     public = urlsplit(settings.public_base_url)
     csp = _CSP.format(ws_origin=f"{'wss' if public.scheme == 'https' else 'ws'}://{public.netloc}")
@@ -143,7 +156,7 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
         return {"status": "ok"}
 
     # connector_routes first: its /api/agents/connectors-schema would otherwise match /api/agents/{agent_id}.
-    for module in (auth_routes, sso, connector_routes, agents_routes, console_routes, account_routes):
+    for module in (auth_routes, sso, connector_routes, agents_routes, console_routes, account_routes, relay):
         app.include_router(module.router)
 
     if settings.client_dir.is_dir():
@@ -158,10 +171,12 @@ def main() -> None:
     settings = load_settings()
     # proxy_headers: behind a reverse proxy the client address comes from X-Forwarded-For (trusted from localhost only).
     options = {"proxy_headers": True, "forwarded_allow_ips": "127.0.0.1"}
+    app = create_app(settings)
+    app.state.listen_admin = True
     if settings.tls_mode == "off":
-        uvicorn.run(create_app(settings), host=settings.host, port=settings.port, **options)
+        uvicorn.run(app, host=settings.host, port=settings.port, **options)
     else:
-        asyncio.run(tls.serve_https(create_app(settings), settings, **options))
+        asyncio.run(tls.serve_https(app, settings, **options))
 
 
 if __name__ == "__main__":

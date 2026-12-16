@@ -1,0 +1,14 @@
+{
+  "name": "唐狗管理控制台",
+  "short_name": "唐狗管理",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f3f6f8",
+  "theme_color": "#142b36",
+  "icons": [
+    {"src":"./icons/icon-192.png","type":"image/png","sizes":"192x192"},
+    {"src":"./icons/icon-512.png","type":"image/png","sizes":"512x512"}
+  ]
+}

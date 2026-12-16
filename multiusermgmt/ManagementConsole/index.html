@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#142b36">
+  <title>唐狗 · 管理控制台</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="icon" href="./icons/favicon-32.png">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <section id="welcome">
+    <form id="login">
+      <img src="./icons/icon-192.png" width="64" height="64" alt="唐狗">
+      <h1>唐狗管理控制台</h1>
+      <p>请使用管理员账号登录</p>
+      <label>用户名<input name="username" autocomplete="username" required maxlength="100"></label>
+      <label>密码<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+      <button>登录</button>
+      <p id="error" role="alert"></p>
+    </form>
+  </section>
+  <div id="console" hidden>
+    <header>
+      <img src="./icons/icon-192.png" width="38" height="38" alt="">
+      <strong>唐狗 · 管理控制台</strong>
+      <span id="user"></span>
+      <button id="logout">退出</button>
+    </header>
+    <div class="layout">
+      <nav aria-label="配置项目">
+        <small>HERMES AGENT</small>
+        <button aria-controls="model" aria-current="page">模型管理</button>
+        <button aria-controls="runtime">智能体运行环境配置</button>
+        <button aria-controls="global">智能体全局配置</button>
+        <button aria-controls="sync">配置同步</button>
+      </nav>
+      <main>
+        <small>平台配置 / HERMES AGENT</small>
+        <form id="defaults" autocomplete="off">
+          <section id="model">
+            <h1>模型管理</h1>
+            <p>用户可以指定已启用的模型，或跟随平台默认模型。名称、版本、简介和能力会展示给用户。</p>
+            <article>
+              <label>平台默认模型<select name="default_model_id"></select></label>
+              <p>有启用的模型时必须指定默认模型。只可删除未被引用的模型；已被选用的模型请改为停用。</p>
+            </article>
+            <div id="models"></div>
+            <button type="button" id="add-model">＋ 添加模型</button>
+            <template id="model-template">
+              <details class="model-card">
+                <summary></summary>
+                <div class="grid">
+                  <label>显示名称<input data-field="name" required maxlength="80"></label>
+                  <label>版本<input data-field="version" required maxlength="64" placeholder="如 2026-01"></label>
+                </div>
+                <label>简介<input data-field="description" maxlength="500" placeholder="适用场景、优势和使用限制"></label>
+                <label>上游模型 ID<input data-field="model" required maxlength="200" placeholder="服务商指定的模型标识"></label>
+                <label>API 地址<input data-field="base_url" type="url" required maxlength="500" placeholder="https://api.example.com/v1"></label>
+                <label>API 密钥<input data-field="api_token" type="password" autocomplete="new-password" maxlength="4096"></label>
+                <p>新增或更换 API 地址时必须填写密钥；其他情况留空保留原密钥。建议使用独立限额密钥。</p>
+                <label>上下文长度（tokens）<input data-field="context_length" type="number" min="1" max="10000000" required></label>
+                <div class="checks">
+                  <label class="check"><input data-field="supports_vision" type="checkbox">图像理解</label>
+                  <label class="check"><input data-field="supports_tools" type="checkbox">工具调用</label>
+                  <label class="check"><input data-field="supports_reasoning" type="checkbox">推理</label>
+                </div>
+                <footer>
+                  <label class="check"><input data-field="enabled" type="checkbox">启用模型</label>
+                  <button class="remove" type="button">删除模型</button>
+                </footer>
+              </details>
+            </template>
+          </section>
+          <section id="runtime" hidden>
+            <h1>智能体运行环境配置</h1>
+            <p>同一用户的智能体共享容器。保存后资源限制只用于新建容器，执行超时从下次执行起生效。</p>
+            <article>
+              <div class="grid">
+                <label>内存上限（MB）<input type="number" name="memory_mb" required min="256" max="1048576"></label>
+                <label>CPU 上限（核）<input type="number" name="cpus" required min="0.1" max="256" step="any"></label>
+                <label>进程数上限<input type="number" name="pids" required min="16" max="65536"></label>
+                <label>执行超时（秒）<input type="number" name="timeout" required min="10" max="86400"></label>
+              </div>
+              <p>下方操作将已保存的资源限制部署到已有容器，可能中断正在运行的任务和对话。请先保存更改，并在低峰期操作。</p>
+              <button type="button" id="deploy">部署到已有容器</button>
+            </article>
+          </section>
+          <section id="global" hidden>
+            <h1>智能体全局配置</h1>
+            <p>用户可自定义时区、减少任务轮数或额外禁用工具集，不能放宽平台限制。</p>
+            <article>
+              <label>默认时区<input name="timezone" required placeholder="Asia/Shanghai" maxlength="100"></label>
+              <label>危险命令审批<select name="approvals">
+                <option value="manual">手动审批 · 询问用户</option>
+                <option value="smart">智能审批 · 由模型判断</option>
+                <option value="off">关闭审批 · 不推荐</option>
+              </select></label>
+              <label>单次任务最多轮数<input type="number" name="max_turns" required min="1" max="500"></label>
+              <p>限制每条指令可调用工具的轮数，减少过长任务的消耗。</p>
+              <fieldset>
+                <legend>全局禁用工具集</legend>
+                <p>勾选后所有智能体均不可使用该工具集。</p>
+                <div id="tools" class="checks"></div>
+              </fieldset>
+            </article>
+          </section>
+          <footer><button>保存全部配置</button><span id="updated"></span></footer>
+          <p>一并保存前三页的更改，立即同步运行中智能体的配置文件。暂停的智能体恢复时同步。已有容器的资源限制需单独部署。</p>
+        </form>
+        <section id="sync" hidden>
+          <h1>配置同步 <span id="version"></span></h1>
+          <p>按最新平台版本统计。已同步表示配置脚本执行成功，不代表运行中的对话已重新加载。</p>
+          <div class="counts">
+            <div>已同步<strong id="applied">—</strong></div>
+            <div>等待同步<strong id="pending">—</strong></div>
+            <div>同步失败<strong id="failed">—</strong></div>
+          </div>
+          <footer>
+            <button id="retry" disabled>重试未同步项</button>
+            <button id="refresh">刷新状态</button>
+          </footer>
+          <p>只重试运行中的智能体，不发布新版本。暂停的智能体恢复时自动同步。</p>
+          <details open>
+            <summary>同步详情</summary>
+            <div id="records"></div>
+          </details>
+          <p id="sync-note" role="status"></p>
+        </section>
+        <p role="status" id="status"></p>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

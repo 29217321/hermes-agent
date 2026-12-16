@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 class RegisterIn(BaseModel):
@@ -148,24 +148,9 @@ class ModelConfigIn(BaseModel):
         return _no_control_chars(value, "api_token") or None
 
 
-class ModelSummary(BaseModel):
-    base_url: str
-    model: str
-    token_set: bool
-    token_hint: str | None
-    updated_at: datetime | None
-    # The platform's default model (Server/.env, AGENT_DEFAULT_MODEL_*): the agent has no model of its own.
-    platform_default: bool = False
-
-
-class ModelConfigOut(BaseModel):
-    configured: bool
-    config: ModelSummary | None
-    # What the agent uses while ``configured`` is false (null: no platform default either).
-    platform_default: ModelSummary | None = None
-    # False when the configuration was saved but the container could not be replaced to apply it.
-    applied: bool = True
-    apply_error: str | None = None
+class ModelSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    selected_model_id: uuid.UUID | None
 
 
 class AgentSettingsIn(BaseModel):
@@ -204,9 +189,9 @@ class SettingsSchemaOut(BaseModel):
 
 
 class AgentCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=64)
-    # JSON key "model_config"; the attribute differs because pydantic reserves model_config.
-    llm: ModelConfigIn | None = Field(default=None, alias="model_config")
+    selected_model_id: uuid.UUID | None = None
     # Hermes settings and identity the container starts with (same rules as PUT .../settings).
     settings: dict[str, bool | int | float | str | list[str] | None] = Field(default_factory=dict, max_length=50)
     soul: str | None = Field(default=None, max_length=20_000)
@@ -238,7 +223,8 @@ class AgentOut(BaseModel):
     console_session: int = 0
     # The web console shows its key bar (配置智能体 → 控制台窗口).
     show_console_keys: bool = False
-    model: ModelSummary | None = None
+    selected_model_id: uuid.UUID | None
+    model_name: str | None
     # Live Podman state ("running", "exited", ...); "missing" when the container is gone, None when unknown.
     container_state: str | None = None
 

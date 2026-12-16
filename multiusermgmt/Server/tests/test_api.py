@@ -8,6 +8,7 @@ import json
 import time
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
@@ -219,7 +220,7 @@ def test_pausing_stops_the_container_only_when_none_of_the_users_agents_runs(env
     assert c.post(f"{url}/pause", headers=auth).status_code == 200  # idempotent
     refused = c.post(f"{url}/messages", json={"text": "hi"}, headers=auth)
     assert refused.json()["detail"]["code"] == "agent_paused"
-    assert c.put(f"{url}/model-config", json=MODEL, headers=auth).json()["detail"]["code"] == "agent_paused"
+    assert c.put(f"{url}/model", json={"selected_model_id": None}, headers=auth).json()["detail"]["code"] == "agent_paused"
 
     c.post(f"/api/agents/{two['id']}/pause", headers=auth)
     assert env.runtime.paused == [container]
@@ -380,82 +381,42 @@ def test_model_config_key_must_be_32_bytes(key):
 MODEL = {"base_url": "https://llm.example.com/v1/", "model": "qwen-max", "api_token": "sk-secret-123456789"}
 
 
-def model_env_for(base_url, model, token=None):
-    env = {"MUM_MODEL_BASE_URL": base_url, "MUM_MODEL_NAME": model}
-    return {**env, "MUM_MODEL_TOKEN": token} if token else env
-
-
-def test_model_config_given_at_creation_reaches_the_profile_and_the_token_stays_secret(env):
+def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_client, monkeypatch):
     c, auth = env.client, register_and_verify(env)
-    created = c.post("/api/agents", json={"name": "a", "model_config": MODEL}, headers=auth)
-    assert created.status_code == 202 and MODEL["api_token"] not in created.text
-    assert created.json()["model"] == {"base_url": "https://llm.example.com/v1", "model": "qwen-max",
-                                       "token_set": True, "token_hint": "…6789",
-                                       "updated_at": created.json()["model"]["updated_at"],
-                                       "platform_default": False}
-    agent_id, container, profile = created.json()["id"], created.json()["container_name"], created.json()["profile"]
-    assert env.runtime.profiles[container][profile] == model_env_for("https://llm.example.com/v1", "qwen-max",
-                                                                     MODEL["api_token"])
-
-    for path in (f"/api/agents/{agent_id}/model-config", f"/api/agents/{agent_id}", "/api/agents"):
-        response = c.get(path, headers=auth)
-        assert response.status_code == 200 and MODEL["api_token"] not in response.text
-    assert c.get(f"/api/agents/{agent_id}/model-config", headers=auth).json()["configured"] is True
+    admin_login(c)
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).status_code == 200
+    assert c.post("/api/agents", json={"name": "a", "model_config": MODEL}, headers=auth).status_code == 422
+    catalog = c.get("/api/models", headers=auth)
+    assert len(catalog.json()["models"]) == 2 and "base_url" not in catalog.text
+    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
+    profile = env.runtime.profiles[agent["container_name"]][agent["profile"]]
+    for data in (catalog.text, str(agent), str(profile), str(env.runtime.policy)):
+        assert MODEL["api_token"] not in data and "llm.example.com" not in data
     with psycopg.connect(env.database_url) as conn:
-        stored = conn.execute("SELECT api_token_ciphertext, api_token_hint FROM agent_model_configs").fetchone()
-    assert MODEL["api_token"].encode() not in bytes(stored[0]) and stored[1] == "…6789"
+        stored = conn.execute("SELECT token_ciphertext FROM platform_models").fetchone()
+    assert MODEL["api_token"].encode() not in bytes(stored[0])
 
+    async def send(request, **kwargs):
+        assert str(request.url) == "https://llm.example.com/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer " + MODEL["api_token"]
+        assert "cookie" not in request.headers and not kwargs["follow_redirects"]
+        data = json.loads(request.content)
+        assert data["model"] == MODEL["model"]
+        if data.get("stream"):
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=b"data: [DONE]\n\n")
+        return httpx.Response(400, json={"error": MODEL["api_token"]})
 
-def test_changing_the_model_config_rewrites_only_that_profile_without_restarting(env):
-    c, auth = env.client, register_and_verify(env)
-    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
-    sibling = c.post("/api/agents", json={"name": "b"}, headers=auth).json()
-    url, name, profile = f"/api/agents/{agent['id']}/model-config", agent["container_name"], agent["profile"]
-    assert env.runtime.profiles[name][profile] == {}
-    assert c.get(url, headers=auth).json() == {"configured": False, "config": None, "applied": True,
-                                              "apply_error": None, "platform_default": None}
-    ensured = len(env.runtime.ensured)
-
-    saved = c.put(url, json=MODEL, headers=auth).json()
-    assert saved["applied"] is True and saved["config"]["model"] == "qwen-max"
-    assert env.runtime.profiles[name][profile] == model_env_for("https://llm.example.com/v1", "qwen-max",
-                                                                MODEL["api_token"])
-    assert env.runtime.profiles[name][sibling["profile"]] == {}  # the other agent is not touched
-    assert len(env.runtime.ensured) == ensured  # no container restart or re-create
-    # The console's next session uses the new model.
-    assert c.get(f"/api/agents/{agent['id']}", headers=auth).json()["console_session"] == 1
-
-    # No token in the update: the stored one is kept.
-    c.put(url, json={"base_url": "http://10.0.0.5:8000/v1", "model": "llama-3"}, headers=auth)
-    assert env.runtime.profiles[name][profile] == model_env_for("http://10.0.0.5:8000/v1", "llama-3",
-                                                                MODEL["api_token"])
-
-    other = register_and_verify(env, "mallory@example.com")
-    assert c.put(url, json=MODEL, headers=other).status_code == 404
-    assert c.get(url, headers=other).status_code == 404
-    for bad in ({**MODEL, "base_url": "ftp://x"}, {**MODEL, "base_url": "https://u:p@x/v1"}, {**MODEL, "model": " "}):
-        assert c.put(url, json=bad, headers=auth).status_code == 422
-
-    cleared = c.delete(url, headers=auth).json()
-    assert cleared["configured"] is False and env.runtime.profiles[name][profile] == {}
-
-
-def test_model_config_is_saved_even_when_it_cannot_be_written_into_the_profile(env):
-    c, auth = env.client, register_and_verify(env)
-    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
-    url = f"/api/agents/{agent['id']}/model-config"
-    env.runtime.unavailable = True
-    saved = c.put(url, json=MODEL, headers=auth).json()
-    assert saved["applied"] is False and saved["apply_error"] and saved["configured"] is True
-    env.runtime.unavailable = False
-
-    env.runtime.profile_error = "[multiusermgmt] profile x: could not apply model.default"
-    partly = c.put(url, json=MODEL, headers=auth).json()
-    assert partly["applied"] is False and "model.default" in partly["apply_error"]
-    env.runtime.profile_error = None
-
+    monkeypatch.setattr(env.http, "send", send)
+    url = "/api/relay/v1/chat/completions"
+    headers = {"Authorization": "Bearer " + profile["MUM_MODEL_TOKEN"]}
+    body = {"model": profile["MUM_MODEL_NAME"], "messages": [], "stream": True}
+    assert c.post(url, json=body, headers=auth).status_code == 401
+    assert c.post(url, json={**body, "model": "other"}, headers=headers).status_code == 403
+    assert c.post(url, json=body, headers=headers).text == "data: [DONE]\n\n"
+    failed = c.post(url, json={**body, "stream": False}, headers=headers)
+    assert failed.status_code == 502 and MODEL["api_token"] not in failed.text
     c.post(f"/api/agents/{agent['id']}/pause", headers=auth)
-    assert c.put(url, json=MODEL, headers=auth).json()["detail"]["code"] == "agent_paused"
+    assert c.post(url, json=body, headers=headers).status_code == 403
 
 
 def test_secret_box_ties_a_ciphertext_to_its_agent_and_key():
@@ -478,6 +439,7 @@ def _run_profile_script(tmp_path, profile="agent-0123456789ab", script=None, **e
     bin_dir.mkdir(exist_ok=True)
     stub = bin_dir / "hermes"
     stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n'
+                    'if [ "$3 $4" = "config unset" ] && [ -n "$UNSET_ERROR" ]; then echo "$UNSET_ERROR" >&2; exit 1; fi\n'
                     'if [ "$1 $2" = "profile create" ]; then mkdir -p "$HERMES_HOME/profiles/$3"; '
                     'echo hermes-default > "$HERMES_HOME/profiles/$3/SOUL.md"; fi\n'
                     'if [ "$1 $2" = "profile delete" ]; then rm -rf "$HERMES_HOME/profiles/$3"; fi\n')
@@ -493,19 +455,25 @@ def _run_profile_script(tmp_path, profile="agent-0123456789ab", script=None, **e
 def test_profile_script_creates_the_profile_and_writes_and_reverts_the_model(tmp_path):
     p = "agent-0123456789ab"
     tricky = "m $(touch pwned) `touch pwned`"
-    calls, code = _run_profile_script(tmp_path, MUM_MODEL_BASE_URL="https://x/v1", MUM_MODEL_NAME=tricky,
+    calls, code = _run_profile_script(tmp_path, MUM_MODEL_NAME=tricky,
                                       MUM_MODEL_TOKEN="sk-1")
     assert code == 0 and calls == [
         f"profile create {p} --no-alias --no-credentials",
-        f"-p {p} config set model.provider custom", f"-p {p} config set model.base_url https://x/v1",
         f"-p {p} config set model.default {tricky}", f"-p {p} config set model.api_key sk-1"]
     home = tmp_path / "profiles" / p
     assert (home / ".multiusermgmt-model").exists() and not (tmp_path / "pwned").exists()
 
     calls, _ = _run_profile_script(tmp_path)  # model removed: exactly what was set is unset; no re-create
-    assert calls == [f"-p {p} config unset model.api_key", f"-p {p} config unset model.default",
-                     f"-p {p} config unset model.base_url", f"-p {p} config unset model.provider"]
+    assert calls == [f"-p {p} config unset model.api_key", f"-p {p} config unset model.default"]
     assert _run_profile_script(tmp_path) == ([], 0)  # a configuration the user wrote by hand is left alone
+
+
+def test_profile_unset_failure_keeps_marker_for_retry(tmp_path):
+    _run_profile_script(tmp_path, MUM_CONFIG_SET="timezone=UTC")
+    assert _run_profile_script(tmp_path, UNSET_ERROR="write failed")[1] == 2
+    calls, code = _run_profile_script(tmp_path, UNSET_ERROR="Config key not set: timezone")
+    assert code == 0 and calls == ["-p agent-0123456789ab config unset timezone"]
+    assert _run_profile_script(tmp_path) == ([], 0)
 
 
 def test_profile_script_applies_managed_settings_and_soul_and_restores_hermes_soul(tmp_path):
@@ -525,9 +493,6 @@ def test_profile_script_applies_managed_settings_and_soul_and_restores_hermes_so
     assert (home / "SOUL.md").read_text() == "hermes-default\n"
     assert _run_profile_script(tmp_path) == ([f"-p {p} config unset agent.max_turns"], 0)
 
-    # Platform-wide variables (AGENT_ENV_FILE) go into the profile's own .env.
-    calls, _ = _run_profile_script(tmp_path, MUM_PROFILE_ENV="OPENROUTER_API_KEY=sk-x")
-    assert calls == [f"-p {p} config set OPENROUTER_API_KEY sk-x"]
 
 
 def test_delete_profile_script_removes_only_that_profile(tmp_path):
@@ -651,11 +616,12 @@ def test_agent_settings_api_writes_the_profile_and_new_sessions_reach_the_consol
     url, name, profile = f"/api/agents/{agent['id']}/settings", agent["container_name"], agent["profile"]
     assert env.runtime.profiles[name][profile] == {"MUM_CONFIG_SET": "agent.max_turns=50", "MUM_SOUL": "你是小唐"}
 
-    saved = c.put(url, json={"settings": {"approvals.single_query_mode": "approve"}, "new_session": True},
+    assert c.put(url, json={"settings": {"approvals.single_query_mode": "approve"}}, headers=auth).status_code == 422
+    saved = c.put(url, json={"settings": {"timezone": "UTC"}, "new_session": True},
                   headers=auth).json()
     assert (saved["settings"], saved["soul"], saved["applied"], saved["console_session"]) == (
-        {"approvals.single_query_mode": "approve"}, None, True, 1)
-    assert env.runtime.profiles[name][profile] == {"MUM_CONFIG_SET": "approvals.single_query_mode=approve"}
+        {"timezone": "UTC"}, None, True, 1)
+    assert env.runtime.profiles[name][profile] == {"MUM_CONFIG_SET": "timezone=UTC"}
     c.post(f"/api/agents/{agent['id']}/messages", json={"text": "hi"}, headers=auth)
     assert env.runtime.commands[-1][1] == hermes_console_command(profile, "hi", 1)
     assert "--continue=web-console-1" in env.runtime.commands[-1][1]
@@ -722,12 +688,14 @@ def _read_until(ws, done, limit=100):
     raise AssertionError(f"not seen: {bytes(output)!r} {events}")
 
 
-def test_console_terminal_outlives_its_viewers_and_replays_its_output(env):
+def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin_client):
     from agent_runtime import terminal_command
     from starlette.websockets import WebSocketDisconnect
 
     c, auth = env.client, register_and_verify(env)
-    agent = c.post("/api/agents", json={"name": "a", "model_config": MODEL}, headers=auth).json()
+    admin_login(c)
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).status_code == 200
+    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
     base = f"/api/agents/{agent['id']}/console"
     container, profile = agent["container_name"], agent["profile"]
     managed = dict(env.runtime.profiles[container][profile])
@@ -738,7 +706,7 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env):
     def connect(cols=120, rows=40, headers=None):
         ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
         return c.websocket_connect(f"{base}/terminal?ticket={ticket}&cols={cols}&rows={rows}",
-                                   headers=headers or {"origin": "http://testserver"})
+                                   headers=headers or {"origin": "https://testserver"})
 
     def send(ws, **message):
         ws.send_text(json.dumps(message))
@@ -795,45 +763,155 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env):
     wait_until(lambda: not env.runtime.terminals[2].is_alive())
 
 
-def test_new_agents_start_with_the_platform_defaults_and_their_own_choices_win(env):
-    import dataclasses
+ADMIN = "https://testserver/ManagementConsole/api/"
+ADMIN_HEADERS = {"Origin": "https://testserver", "X-Management": "1"}
+FIRST = {**MODEL, "id": "ab18405d-0c87-41dd-be29-ff9027000031", "name": "Test", "version": "1"}
+SECOND = {**FIRST, "id": "a018405d-0c87-41dd-be29-ff9027000032", "version": "2", "model": "other"}
+DEFAULTS = {"models": [FIRST, SECOND], "default_model_id": FIRST["id"], "timezone": "Asia/Shanghai",
+            "approvals": "manual", "config_version": 0}
 
-    import agents_routes
 
-    settings = load_settings({**BASE_ENV, "AGENT_DATA_ROOT": "/srv/mum", "AGENT_DEFAULT_TIMEZONE": "Asia/Shanghai",
-                              "AGENT_DEFAULT_APPROVALS_MODE": "manual",
-                              "AGENT_DEFAULT_MODEL_BASE_URL": "https://llm.example.com/v1/",
-                              "AGENT_DEFAULT_MODEL_NAME": "qwen-max", "AGENT_DEFAULT_MODEL_API_KEY": "sk-platform-1"})
+@pytest.fixture
+def admin_client(env, monkeypatch):
+    from starlette.routing import Mount
+    import management
+
     c = env.client
-    c.app.state.settings = dataclasses.replace(env.settings, default_settings=settings.default_settings)
-    agents_routes.set_platform_model(settings)
+    assert c.get("/api/defaults").status_code == 404
+    # Mount only in the test transport to emulate the HTTPS prefix on the same event loop.
+    c.app.router.routes.insert(0, Mount("/ManagementConsole", app=c.app.state.management))
+    with monkeypatch.context() as setup:
+        setup.setenv("DATABASE_URL", env.database_url)
+        setup.setattr(management.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+        setup.setattr(management.getpass, "getpass", lambda prompt: "test-password")
+        setup.setattr(management.sys, "argv", ["management", "--check"])
+        with pytest.raises(SystemExit, match="not initialized"):
+            management.bootstrap()
+        setup.setattr(management.sys, "argv", ["management"])
+        management.bootstrap()
+        setup.setattr(management.getpass, "getpass", lambda prompt: pytest.fail("unexpected password reset"))
+        management.bootstrap()
+    return c
+
+
+def admin_login(c):
+    result = c.post(ADMIN + "login", headers=ADMIN_HEADERS, json={"username": "Admin", "password": "test-password"})
+    assert result.status_code == 200
+    assert "HttpOnly" in result.headers["set-cookie"] and "Secure" in result.headers["set-cookie"]
+
+
+def test_new_agents_start_with_the_platform_defaults_and_their_own_choices_win(env, admin_client):
+    c = admin_client
     auth = register_and_verify(env)
+    assert c.get(ADMIN + "defaults", headers=auth).status_code == 401
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).status_code == 401
+    admin_login(c)
+    assert c.put(ADMIN + "defaults", json=DEFAULTS).status_code == 403
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).status_code == 200
+    assert MODEL["api_token"] not in c.get(ADMIN + "defaults").text
 
     agent = c.post("/api/agents", json={"name": "a", "settings": {"timezone": "Europe/Berlin"}}, headers=auth).json()
-    assert agent["model"]["platform_default"] is True and agent["model"]["model"] == "qwen-max"
-    assert "sk-platform-1" not in c.get("/api/agents", headers=auth).text
-    assert env.runtime.profiles[agent["container_name"]][agent["profile"]] == {
-        **model_env_for("https://llm.example.com/v1", "qwen-max", "sk-platform-1"),
-        "MUM_CONFIG_SET": "approvals.mode=manual\ntimezone=Europe/Berlin"}
-    url = f"/api/agents/{agent['id']}/model-config"
-    shown = c.get(url, headers=auth).json()
-    assert shown["configured"] is False and shown["platform_default"]["model"] == "qwen-max"
+    assert agent["model_name"] == "Test 1" and agent["selected_model_id"] is None
+    url = f"/api/agents/{agent['id']}/model"
+    assert c.put(url, json=MODEL, headers=auth).status_code == 422
+    assert c.put(url, json={"selected_model_id": FIRST["id"]}, headers=auth).json()["applied"]
+    second = c.post("/api/agents", json={"name": "b"}, headers=auth).json()
+    updated = {**DEFAULTS, "config_version": 1, "default_model_id": SECOND["id"], "max_turns": 25,
+               "disabled_toolsets": ["web"], "approvals": "smart", "memory_mb": 3072}
+    result = c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=updated)
+    assert result.json() == {"applied": 2, "failed": 0}
+    profiles = env.runtime.profiles[agent["container_name"]]
+    assert profiles[second["profile"]]["MUM_MODEL_NAME"] != profiles[agent["profile"]]["MUM_MODEL_NAME"]
+    config = profiles[agent["profile"]]["MUM_CONFIG_SET"]
+    assert "timezone=Europe/Berlin" in config and "agent.max_turns=25" in config and "web" in config
+    assert json.loads(env.runtime.policy.managed_yaml)["approvals"]["mode"] == "smart"
+    assert c.put(url, json={"selected_model_id": None}, headers=auth).json()["applied"]
+    assert profiles[second["profile"]]["MUM_MODEL_NAME"] == profiles[agent["profile"]]["MUM_MODEL_NAME"]
+    assert c.put(url.replace("/model", "/settings"), headers=auth,
+                 json={"settings": {"agent.max_turns": 26}}).status_code == 422
+    assert c.post(ADMIN + "runtime/apply", headers=ADMIN_HEADERS).json() == {"applied": 1, "failed": 0}
+    assert env.runtime.resources.memory_mb == 3072
 
-    # The agent's own model replaces the default; clearing it falls back again.
-    c.put(url, json=MODEL, headers=auth)
-    assert env.runtime.profiles[agent["container_name"]][agent["profile"]]["MUM_MODEL_TOKEN"] == MODEL["api_token"]
-    c.delete(url, headers=auth)
-    assert env.runtime.profiles[agent["container_name"]][agent["profile"]]["MUM_MODEL_TOKEN"] == "sk-platform-1"
+
+def test_config_sync_versions_retry_and_resume(env, admin_client):
+    c = admin_client
+    auth = register_and_verify(env)
+    url = ADMIN + "sync"
+    assert c.get(url, headers=auth).status_code == 401
+    assert c.post(url + "/retry", headers=ADMIN_HEADERS).status_code == 401
+    admin_login(c)
+    assert c.get(url).json() == {"version": 0, "counts": {"pending": 0, "failed": 0, "applied": 0}, "items": []}
+    c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS)
+    first, second = [c.post("/api/agents", json={"name": n}, headers=auth).json() for n in ("a", "b")]
+    assert all(item["applied_config_version"] == 1 for item in c.get(url).json()["items"])
+    base = f"/api/agents/{second['id']}"
+    assert c.post(base + "/pause", headers=auth).status_code == 200
+    env.runtime.profile_error = "private diagnostic sk-should-not-leak"
+    updated = {**DEFAULTS, "timezone": "UTC", "config_version": 1}
+    assert c.put(ADMIN + "defaults", json=updated, headers=ADMIN_HEADERS).json() == {"applied": 0, "failed": 1}
+    result = c.get(url)
+    assert "sk-should-not-leak" not in result.text
+    report = result.json()
+    assert report["version"] == 2 and report["counts"] == {"applied": 0, "failed": 1, "pending": 1}
+    failed, pending = report["items"]
+    assert failed["id"] == first["id"] and failed["applied_config_version"] == 1
+    assert failed["config_sync_error"] and failed["config_sync_at"]
+    assert pending["id"] == second["id"] and pending["applied_config_version"] == 1
+    env.runtime.profile_error = None
+    assert c.post(url + "/retry", headers=ADMIN_HEADERS).json() == {"applied": 1, "failed": 0}
+    assert c.post(url + "/retry", headers=ADMIN_HEADERS).json() == {"applied": 0, "failed": 0}
+    assert c.post(base + "/resume", headers=auth).status_code == 200
+    report = c.get(url).json()
+    assert report["version"] == 2 and report["counts"] == {"applied": 2, "failed": 0, "pending": 0}
+    for item in report["items"]:
+        assert item["applied_config_version"] == 2 and item["config_sync_error"] is None
+        assert "timezone=UTC" in env.runtime.profiles[first["container_name"]][item["profile"]]["MUM_CONFIG_SET"]
 
 
-@pytest.mark.parametrize("bad", [{"AGENT_DEFAULT_MODEL_BASE_URL": "llm.example.com/v1",
-                                  "AGENT_DEFAULT_MODEL_NAME": "m"},
-                                 {"AGENT_DEFAULT_MODEL_BASE_URL": "https://llm.example.com/v1"},
-                                 {"AGENT_DEFAULT_APPROVALS_MODE": "always"},
-                                 {"AGENT_DEFAULT_TIMEZONE": "Mars/Base"}])
-def test_invalid_agent_defaults_are_refused_at_startup(bad):
-    with pytest.raises(ConfigError, match="AGENT_DEFAULT_"):
-        load_settings({**BASE_ENV, "AGENT_DATA_ROOT": "/srv/mum", **bad})
+def test_policy_installation_publish_and_disabled_models(env, admin_client, monkeypatch):
+    import policy_setup
+    from policy import Policy
+
+    monkeypatch.setenv("DATABASE_URL", env.database_url)
+    monkeypatch.setattr(policy_setup.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(policy_setup, "load_settings", lambda: env.settings)
+    monkeypatch.setattr(policy_setup, "prompt_policy", lambda: Policy.model_validate(DEFAULTS))
+    policy_setup.setup(False)
+    policy_setup.setup(True)
+    c, auth = admin_client, register_and_verify(env)
+    admin_login(c)
+    data = c.get(ADMIN + "defaults").json()["defaults"]
+    assert data.pop("updated_at") and data["config_version"] == 1
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).status_code == 422
+    selected = {"name": "explicit", "selected_model_id": SECOND["id"]}
+    agent = c.post("/api/agents", json=selected, headers=auth).json()
+    assert agent["model_name"] == "Test 2"
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json={**data, "models": data["models"][:1]}).status_code == 422
+    data["models"][1]["enabled"] = False
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=data).json() == {"applied": 1, "failed": 0}
+    assert len(c.get("/api/models", headers=auth).json()["models"]) == 1
+    assert c.post("/api/agents", json=selected, headers=auth).status_code == 422
+    assert "MUM_MODEL_TOKEN" not in env.runtime.profiles[agent["container_name"]][agent["profile"]]
+
+
+def test_admin_validation_publish_failure_and_logout(env, admin_client):
+    c = admin_client
+    auth = register_and_verify(env)
+    c.post("/api/agents", json={"name": "a"}, headers=auth)
+    assert c.post(ADMIN + "login", headers=ADMIN_HEADERS,
+                  json={"username": "Admin", "password": "wrong"}).status_code == 401
+    admin_login(c)
+    for bad in ({"timezone": "Mars/Base"}, {"approvals": "always"}, {"endpoint": {**MODEL, "base_url": "bad"}}):
+        result = c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json={**DEFAULTS, **bad})
+        assert result.status_code == 422 and MODEL["api_token"] not in result.text
+    env.runtime.unavailable = True
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).json() == {"applied": 0, "failed": 1}
+    assert c.get(ADMIN + "defaults").json()["defaults"]["models"][0]["key_set"]
+    changed = {**DEFAULTS, "config_version": 1,
+               "models": [{**FIRST, "base_url": "https://other.example/v1", "api_token": ""}]}
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=changed).status_code == 422
+    assert c.post(ADMIN + "logout", headers=ADMIN_HEADERS).status_code == 200
+    assert c.get(ADMIN + "defaults").status_code == 401
 
 
 def test_the_console_refuses_an_agent_without_any_model(env):
@@ -843,15 +921,18 @@ def test_the_console_refuses_an_agent_without_any_model(env):
     agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
     base = f"/api/agents/{agent['id']}/console"
     ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
-    with c.websocket_connect(f"{base}/terminal?ticket={ticket}", headers={"origin": "http://testserver"}) as ws, \
+    with c.websocket_connect(f"{base}/terminal?ticket={ticket}", headers={"origin": "https://testserver"}) as ws, \
             pytest.raises(WebSocketDisconnect) as closed:
         ws.receive_bytes()
     assert closed.value.code == 4412 and env.runtime.terminals == []
 
 
 def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_existing_one(tmp_path):
+    from agent_runtime import RuntimePolicy
+
     calls = []
     spec = ContainerSpec(CONTAINER_UUID, OWNER_UUID, "hermes-x", "docker.io/nousresearch/hermes-agent:latest",
+                         policy=RuntimePolicy(cpus=1.5, memory_mb=3072, pids=128),
                          data_dir=f"{tmp_path}/users/{OWNER_UUID}/containers/{CONTAINER_UUID}/hermes-home")
 
     class Container:
@@ -883,8 +964,12 @@ def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_ex
             def create(image, **kwargs):
                 calls.append(("create", kwargs["name"]))
                 assert kwargs["command"] == ["sh", "-c", BOOT_SCRIPT]
-                assert kwargs["mounts"] == [{"type": "bind", "source": spec.data_dir, "target": "/opt/data",
-                                             "read_only": False}]
+                assert kwargs["cpu_quota"] / kwargs["cpu_period"] == 1.5
+                assert kwargs["mem_limit"] == 3 * 1024**3 and kwargs["pids_limit"] == 128
+                assert kwargs["mounts"] == [
+                    {"type": "bind", "source": spec.data_dir, "target": "/opt/data", "read_only": False},
+                    {"type": "bind", "source": spec.data_dir.rsplit("/", 1)[0] + "/managed",
+                     "target": "/etc/hermes", "read_only": True}]
                 assert kwargs["labels"]["io.hermes.multiusermgmt.owner"] == OWNER_UUID
                 FakeClient.exists = True
                 return Container()
@@ -899,7 +984,11 @@ def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_ex
                      "start"]
     calls.clear()
     assert runtime.ensure_container(spec) == "cid-1"  # it exists now: only made to run
-    assert calls == [("update", {"restart_policy": "always"}), "start"]
+    assert calls == [("helper", f"users/{OWNER_UUID}/containers/{CONTAINER_UUID}"),
+                     ("update", {"restart_policy": "always"}), "start"]
+    runtime.apply_resources(spec)
+    assert calls[-1] == ("update", {"cpu": {"period": 100000, "quota": 150000},
+                                    "memory": {"limit": 3 * 1024**3}, "pids": {"limit": 128}})
 
 
 def test_boot_script_turns_on_profile_multiplexing_before_the_gateway(tmp_path):
@@ -955,7 +1044,7 @@ def test_qq_sign_in_creates_one_user_and_rejects_forged_state(env):
     location = urlsplit(start.headers["location"])
     assert location.netloc == "graph.qq.com"
     query = parse_qs(location.query)
-    assert query["redirect_uri"] == ["http://testserver/api/auth/sso/qq/callback"]
+    assert query["redirect_uri"] == ["https://testserver/api/auth/sso/qq/callback"]
 
     forged = c.get("/api/auth/sso/qq/callback", params={"code": "good-code", "state": "0" * 48},
                    follow_redirects=False)
@@ -1553,8 +1642,7 @@ def test_host_install_is_mounted_read_only_and_hermes_runs_as_the_service_user(t
 
     install, _ = fake_host_install(tmp_path)
     install.check()
-    settings = Settings(database_url="unused", jwt_secret="t" * 48, hermes_install=install,
-                        agent_env={"HERMES_HOME": "/elsewhere", "OPENROUTER_API_KEY": "k"})
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, hermes_install=install)
     created = {}
 
     class FakeClient:
@@ -1597,11 +1685,12 @@ def test_host_install_is_mounted_read_only_and_hermes_runs_as_the_service_user(t
     assert created["userns_mode"] == "keep-id" and created["cap_drop"] == ["ALL"] and created["init"] is True
     assert {(m["source"], m["target"], m["read_only"]) for m in created["mounts"]} == {
         *((str(p.resolve()), str(p.resolve()), True) for p in (install.root, install.state_dir, install.tools_dir)),
+        (data_dir.rsplit("/", 1)[0] + "/managed", "/etc/hermes", True),
         (data_dir, "/opt/data", False)}
     assert str(install.home.resolve()) not in {m["source"] for m in created["mounts"]}  # the owner's .env stays out
     env = created["environment"]
-    assert env["HERMES_HOME"] == env["HOME"] == "/opt/data"  # the platform's value wins over AGENT_ENV_FILE
-    assert env["OPENROUTER_API_KEY"] == "k"
+    assert env["HERMES_HOME"] == env["HOME"] == "/opt/data"
+    assert "OPENROUTER_API_KEY" not in env
     assert created["command"] == ["sh", "-c", host_install.PRELUDE + BOOT_SCRIPT]
 
 
@@ -1678,11 +1767,14 @@ def test_data_helper_scripts_create_and_remove_one_users_directory(tmp_path):
 
     rel = container_relative_dir(OWNER_UUID, CONTAINER_UUID)
     manifest = json.dumps({"container_id": CONTAINER_UUID, "container": "?? $(touch pwned)"}, ensure_ascii=False)
-    common = {"CONTAINER_REL": rel, "OWNER_ID": OWNER_UUID}
+    common = {"CONTAINER_REL": rel, "OWNER_ID": OWNER_UUID, "MANAGED_YAML": '{"approvals":{"mode":"manual"}}',
+              "MANAGED_ENV": "TANGGOU_POLICY_VERSION=1\n"}
     # Without HOME_UID (host-install mode); with it, the container's root chowns hermes-home to the image's user.
     _run_helper_script(PREPARE_SCRIPT, tmp_path, CONTAINER_MANIFEST=manifest, **common)
     user_dir = tmp_path / rel
     assert (user_dir / "hermes-home").is_dir()
+    assert json.loads((user_dir / "managed" / "config.yaml").read_text())["approvals"]["mode"] == "manual"
+    assert (user_dir / "managed" / ".env").read_text() == common["MANAGED_ENV"]
     assert json.loads((user_dir / "container.json").read_text()) == json.loads(manifest)
     assert oct((user_dir / "hermes-home").stat().st_mode & 0o777) == "0o700"
     assert not (tmp_path / "pwned").exists()
@@ -1782,8 +1874,9 @@ def test_ensure_and_remove_container_use_the_host_directory_through_a_helper_con
     assert runtime.ensure_container(spec) == "cid"
     assert root.is_dir() and oct(root.stat().st_mode & 0o777) == "0o700"  # the local root is created here
     assert events[0] == ("helper", PREPARE_SCRIPT, str(root), "10000")  # image mode: owned by the image's hermes
-    assert events[2] == ("container.create", [{"type": "bind", "source": data_dir, "target": "/opt/data",
-                                               "read_only": False}])
+    assert events[2] == ("container.create", [
+        {"type": "bind", "source": data_dir, "target": "/opt/data", "read_only": False},
+        {"type": "bind", "source": data_dir.rsplit("/", 1)[0] + "/managed", "target": "/etc/hermes", "read_only": True}])
     assert events[3] == ("container.start",)
 
     events.clear()
@@ -1887,7 +1980,7 @@ def test_max_agents_suggestion_reserves_memory_for_the_host():
     assert hosts.suggest_max_agents(2 * 1024**3, "2g") == 1  # always at least one
 
 
-def test_add_host_creates_the_hosts_file_with_this_machine_first(tmp_path, monkeypatch, capsys):
+def test_add_host_creates_the_hosts_file_with_this_machine_first(tmp_path, monkeypatch, capsys, env):
     import hosts
     from config import ConfigError
 
@@ -1901,7 +1994,7 @@ def test_add_host_creates_the_hosts_file_with_this_machine_first(tmp_path, monke
                 "image": "img", "data_root": host.data_root or settings.agent_data_root, "hermes": None}
 
     monkeypatch.setattr(hosts, "probe_host", fake_probe)
-    settings = Settings(database_url="unused", jwt_secret="t" * 48, podman_url="unix:///run/user/1000/podman/podman.sock")
+    settings = Settings(database_url=env.database_url, jwt_secret="t" * 48, podman_url="unix:///run/user/1000/podman/podman.sock")
     url = "ssh://zhengc@10.0.0.12/run/user/1001/podman/podman.sock"
     assert hosts.add_host(settings, "node-2", url, max_agents=None, data_root="/home/zhengc/multiusermgmt_data",
                           identity=None, local_max_agents=None) == 0

@@ -38,12 +38,10 @@ Commands (one per run)
                 465, user and sender root@cloudtools.ltd, its password) and signs in once to check it;
                 SMTP_STARTTLS, VERIFICATION_CODE_TTL_MINUTES and VERIFICATION_RESEND_SECONDS keep their
                 defaults (true, 15, 60).
-                Asks for the WeChat (website app; optionally a service account) and QQ Connect app IDs and
-                secrets, prints the callback domain / address to register with Tencent and checks the
-                WeChat secret against WeChat's API ('-' turns a provider off).
-                Only when every check passes does it write Server/.env, as its last step, and then start
-                (or restart) the web service and print the addresses and ports it listens on; otherwise it
-                lists what to fix and changes neither.
+                After the host checks pass, saves Server/.env (including the encryption key), then
+                interactively sets the initial Admin password, OpenAI-compatible models and Hermes
+                runtime policy. Re-runs validate the published policy; edit it at /ManagementConsole/.
+                Only then does it start (or restart) the web service and print the addresses and ports.
                 With slaves, checks every slave again through its SSH tunnel, as --add-slave did:
                 Podman, base image, data root, and the same Hermes version as on the master.
       Changes:  apt packages; /etc/subuid, /etc/subgid; loginctl linger;
@@ -58,7 +56,8 @@ Commands (one per run)
                 certificate yet, /etc/cron.d/hermes-mum-certbot-renew;
                 ~/.config/systemd/user/hermes-mum.service; last, once every check passed:
                 Server/.env (created from .env.example; only missing keys are added, DATABASE_URL,
-                AGENT_BASE_IMAGE, the TLS_* / HTTP_PORT / PUBLIC_BASE_URL, SMTP_* and WECHAT_* / QQ_* answers are set) and the
+                AGENT_BASE_IMAGE, the TLS_* / HTTP_PORT / PUBLIC_BASE_URL and SMTP_* answers are set),
+                the initial Admin account and platform policy in PostgreSQL, and the
                 service (enabled, started or restarted);
                 ~/.ssh/hermes_nodes (the master's SSH key for slaves).
 
@@ -857,155 +856,6 @@ PY
   fi
 }
 
-# Sign-in with WeChat and QQ (sso.py): asks for each app's ID and secret, prints the callback addresses to
-# register with Tencent, and checks what can be checked without a user (ID formats; a WeChat ID and secret are
-# tried against WeChat's token API with a dummy code, which tells a bad secret from a bad code).
-# An empty ID leaves that provider off: its button on the login page stays disabled.
-sso_check_wechat() {  # $1 label, $2 app id, $3 secret
-  local out code
-  out="$(WX_APPID="$2" WX_SECRET="$3" python3 - 2>&1 <<'PY'
-import json, os, urllib.parse, urllib.request
-query = urllib.parse.urlencode({"appid": os.environ["WX_APPID"], "secret": os.environ["WX_SECRET"],
-                                "code": "init-sh-check", "grant_type": "authorization_code"})
-try:
-    with urllib.request.urlopen("https://api.weixin.qq.com/sns/oauth2/access_token?" + query, timeout=10) as r:
-        data = json.load(r)
-except Exception as exc:
-    print(f"unreachable {type(exc).__name__}: {exc}")
-else:
-    print(data.get("errcode", 0), data.get("errmsg", ""))
-PY
-  )" || true
-  code="${out%% *}"
-  case "$code" in
-    40029|40163) ok "$1: WeChat accepts AppID $2 and its secret" ;;
-    40013) bad "$1: WeChat does not know AppID $2"; todo "$ME runs ./init.sh again with the AppID shown on open.weixin.qq.com / mp.weixin.qq.com" ;;
-    40125|40001|41004) bad "$1: WeChat rejects the AppSecret of $2"; todo "$ME resets the AppSecret on the WeChat platform and runs ./init.sh again" ;;
-    unreachable) warn "$1: could not reach api.weixin.qq.com to check the secret (${out#unreachable })" ;;
-    *) warn "$1: WeChat answered '$out'; the secret is checked again at the first sign-in" ;;
-  esac
-}
-
-sso_app() {  # kind label id_key secret_key id_pattern
-  local kind="$1" label="$2" id_key="$3" secret_key="$4" id_re="$5" id secret saved_secret answer
-  id="$(env_value "$id_key")"; saved_secret="$(env_value "$secret_key")"; secret="$saved_secret"
-  if [ "$CHECK_ONLY" = 0 ] && [ "$INTERACTIVE" = 1 ]; then
-    info "$label"
-    answer="$(ask "  $id_key (Enter keeps it, '-' = turn off)" "${id:--}")"
-    if [ "$answer" = "-" ]; then id=""; else id="$answer"; fi
-    if [ -n "$id" ]; then
-      answer=""
-      read -r -s -p "      $secret_key${saved_secret:+ (Enter keeps the saved one)}: " answer </dev/tty || true; echo
-      secret="${answer:-$saved_secret}"
-    else
-      secret=""
-    fi
-    [ "$(env_value "$id_key")" = "$id" ] || env_stage "$id_key" "$id"
-    [ "$(env_value "$secret_key")" = "$secret" ] || env_stage "$secret_key" "$secret"
-  fi
-  if [ -z "$id" ] && [ -z "$secret" ]; then info "$label: off (its login button stays disabled)"; return 0; fi
-  if [ -z "$id" ] || [ -z "$secret" ]; then
-    bad "$label: $id_key and $secret_key go together, but one is empty"
-    todo "$ME runs ./init.sh again and enters both (or '-' to turn it off)"; return 0
-  fi
-  if ! [[ "$id" =~ $id_re ]]; then
-    bad "$label: '$id' does not look like a $id_key"
-    todo "$ME runs ./init.sh again with the ID from the Tencent console"; return 0
-  fi
-  case "$kind" in
-    wechat) sso_check_wechat "$label" "$id" "$secret" ;;
-    qq) ok "$label: AppID $id (QQ checks the AppKey at the first sign-in)" ;;
-  esac
-}
-
-# The Hermes Agent defaults of new agents (Server/.env, section "Hermes Agent defaults"). Hermes needs a model
-# to reach its chat prompt: an OpenAI-compatible endpoint, a model name and (usually) a key. Plus a time zone
-# and the dangerous-command approval mode as every new agent's initial settings.
-step_agent_defaults() {
-  section "Hermes Agent defaults for new agents"
-  local url model saved_key key tz approvals out k
-  url="$(env_value AGENT_DEFAULT_MODEL_BASE_URL)"; model="$(env_value AGENT_DEFAULT_MODEL_NAME)"
-  saved_key="$(env_value AGENT_DEFAULT_MODEL_API_KEY)"
-  tz="$(env_value AGENT_DEFAULT_TIMEZONE)"; approvals="$(env_value AGENT_DEFAULT_APPROVALS_MODE)"
-  if [ "$CHECK_ONLY" = 0 ] && [ "$INTERACTIVE" = 1 ]; then
-    info "The model new agents use until their user configures one (配置智能体 → 模型参数); 'off' = none:"
-    info "then every user must configure a model before the agent can chat."
-    while :; do
-      url="$(ask "Default model API URL (OpenAI-compatible, e.g. https://dashscope.aliyuncs.com/compatible-mode/v1)" "${url:-off}")"
-      url="${url%/}"
-      [ "$url" = off ] || [[ "$url" =~ ^https?://[^/[:space:]]+ ]] && break
-      info "an http(s):// URL, or off"
-    done
-    if [ "$url" = off ]; then
-      for k in AGENT_DEFAULT_MODEL_BASE_URL AGENT_DEFAULT_MODEL_NAME AGENT_DEFAULT_MODEL_API_KEY; do
-        [ -z "$(env_value "$k")" ] || env_stage "$k" ""
-      done
-      url=""; model=""
-    else
-      while :; do model="$(ask "Default model name (e.g. qwen-max)" "$model")"; [ -n "$model" ] && break; done
-      key=""
-      read -r -s -p "    API key for $url${saved_key:+ (Enter keeps the saved one)}: " key </dev/tty || true; echo
-      key="${key:-$saved_key}"
-      [ "$(env_value AGENT_DEFAULT_MODEL_BASE_URL)" = "$url" ] || env_stage AGENT_DEFAULT_MODEL_BASE_URL "$url"
-      [ "$(env_value AGENT_DEFAULT_MODEL_NAME)" = "$model" ] || env_stage AGENT_DEFAULT_MODEL_NAME "$model"
-      [ "$key" = "$saved_key" ] || env_stage AGENT_DEFAULT_MODEL_API_KEY "$key"
-      saved_key="$key"
-    fi
-    tz="$(ask "Default time zone (IANA)" "${tz:-Asia/Shanghai}")"
-    while :; do
-      approvals="$(ask "Default dangerous-command approval: manual (ask the user) / smart / off" "${approvals:-manual}")"
-      [[ "$approvals" =~ ^(manual|smart|off)$ ]] && break
-    done
-    [ "$(env_value AGENT_DEFAULT_TIMEZONE)" = "$tz" ] || env_stage AGENT_DEFAULT_TIMEZONE "$tz"
-    [ "$(env_value AGENT_DEFAULT_APPROVALS_MODE)" = "$approvals" ] || env_stage AGENT_DEFAULT_APPROVALS_MODE "$approvals"
-  elif [ "$CHECK_ONLY" = 0 ]; then
-    env_stage_default AGENT_DEFAULT_TIMEZONE Asia/Shanghai
-    env_stage_default AGENT_DEFAULT_APPROVALS_MODE manual
-  fi
-  ok "new agents start with time zone ${tz:-Asia/Shanghai} and approval mode ${approvals:-manual}"
-  if [ -z "$url" ]; then
-    warn "no default model: each user configures one (配置智能体 → 模型参数) before an agent can chat"
-    todo "$ME runs ./init.sh and enters a default model (AGENT_DEFAULT_MODEL_* in Server/.env)"
-    return 0
-  fi
-  # Asks the endpoint for its model list, as Hermes would call it; the key travels in the environment only.
-  if out="$(MUM_URL="$url" MUM_KEY="$saved_key" MUM_MODEL="$model" python3 - 2>&1 <<'PY'
-import json, os, urllib.request
-request = urllib.request.Request(os.environ["MUM_URL"] + "/models")
-if os.environ["MUM_KEY"]:
-    request.add_header("Authorization", "Bearer " + os.environ["MUM_KEY"])
-try:
-    with urllib.request.urlopen(request, timeout=15) as response:
-        ids = [m.get("id") for m in json.load(response).get("data", []) if isinstance(m, dict)]
-except Exception as exc:
-    raise SystemExit(f"{type(exc).__name__}: {exc}")
-print("listed" if os.environ["MUM_MODEL"] in ids else f"not listed ({len(ids)} models)")
-PY
-  )"; then
-    if [ "$out" = listed ]; then ok "default model: $model at $url (the endpoint answers and lists it)"
-    else warn "default model $model is not in the model list of $url: check the name"; fi
-  else
-    warn "default model endpoint $url/models did not answer: ${out##*$'\n'}"
-    todo "$ME checks the URL and key (some providers have no /models; then this warning can be ignored)"
-  fi
-}
-
-step_sso() {
-  section "WeChat and QQ sign-in"
-  local base host
-  base="$(env_value PUBLIC_BASE_URL)"; host="${base#*://}"; host="${host%%[:/]*}"
-  if [[ "$base" != https://* ]]; then
-    warn "PUBLIC_BASE_URL is $base: WeChat and QQ only call back to an https:// address with a registered domain"
-  fi
-  info "Register these with Tencent (the domain must have ICP filing):"
-  info "  WeChat (open platform website app and official account): authorization callback domain = $host"
-  info "  QQ Connect website app: callback = $base/api/auth/sso/qq/callback"
-  sso_app wechat "WeChat QR-code login (open.weixin.qq.com, website app)" WECHAT_APP_ID WECHAT_APP_SECRET '^wx[0-9a-f]{16}$'
-  sso_app wechat "WeChat login inside WeChat (mp.weixin.qq.com, verified service account; optional)" \
-    WECHAT_MP_APP_ID WECHAT_MP_APP_SECRET '^wx[0-9a-f]{16}$'
-  sso_app qq "QQ login (connect.qq.com, website app)" QQ_APP_ID QQ_APP_KEY '^[0-9]{6,12}$'
-}
-
 # The certbot deploy hook (TLS_HOOK): certbot runs it as root after every renewal. @USER@, @CERT@, @KEY@ and
 # @FRONT@ are filled in by tls_hook_script.
 # shellcheck disable=SC2016  # the $-expressions are the hook's own, expanded when certbot runs it
@@ -1233,7 +1083,8 @@ step_ports() {
       && ok "ports from $LOWEST up may be bound by $ME" || true
   fi
 
-  for port in "${PORTS[@]}"; do
+  if [[ " ${PORTS[*]} " == *" 8443 "* ]]; then bad "port 8443 is reserved for ManagementConsole"; fi
+  for port in "${PORTS[@]}" 8443; do
     holder="$(ss -ltnpH "sport = :$port" 2>/dev/null | head -n1 || true)"
     if [ -z "$holder" ]; then ok "port $port is free"
     elif grep -q 'server.py\|python' <<<"$holder" && systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null; then ok "port $port is used by $UNIT_NAME"
@@ -1410,7 +1261,14 @@ SQL
              OR (table_name = 'agent_connectors' AND column_name = 'secrets')
              OR (table_name = 'user_containers' AND column_name IN ('host', 'container_name', 'data_dir'))
              OR (table_name = 'agent_settings' AND column_name = 'soul')
-             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 10 ]
+             OR (table_name = 'admin_users' AND column_name = 'password_hash')
+             OR (table_name = 'admin_sessions' AND column_name = 'digest')
+             OR (table_name = 'platform_defaults' AND column_name IN ('config_version', 'default_model_id'))
+             OR (table_name = 'platform_defaults' AND column_name = 'policy' AND data_type = 'jsonb')
+             OR (table_name = 'platform_models' AND column_name IN ('id', 'token_ciphertext'))
+             OR (table_name = 'agents' AND column_name IN ('selected_model_id', 'applied_config_version', 'config_sync_status',
+                                                          'config_sync_at', 'config_sync_error'))
+             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 22 ]
     }
     if schema_current; then ok "schema up to date"
     elif fix "create the tables (sql/01_schema.sql, safe to re-run)" apply_schema; then
@@ -1430,7 +1288,34 @@ SQL
   fi
 }
 
-# The last step before the service: load the settings the way the server does, with the values collected
+step_admin() {
+  section "ManagementConsole (Admin)"
+  local db args=()
+  db="$(env_value DATABASE_URL)"
+  if [ "$VENV_READY" != 1 ] || [ "$DB_PENDING" != 0 ] || ! db_works "$db"; then
+    info "Admin setup requires the database and Python environment"
+    return 0
+  fi
+  if [ "$CHECK_ONLY" = 1 ]; then args+=(--check); fi
+  if (cd "$SERVER_DIR" && DATABASE_URL="$db" "$VENV/bin/python" -m management "${args[@]}"); then
+    ok "Admin account configured"
+  elif [ "$CHECK_ONLY" = 1 ]; then
+    pending "initialize Admin with ./init.sh in an interactive terminal"
+  else
+    bad "could not initialize Admin; run ./init.sh in an interactive terminal"
+    return 0
+  fi
+
+  section "Hermes platform policy"
+  if (cd "$SERVER_DIR" && DATABASE_URL="$db" "$VENV/bin/python" -m policy_setup "${args[@]}"); then
+    ok "Hermes policy validated; edit at /ManagementConsole/"
+  else
+    bad "Hermes policy missing or invalid"
+    todo "run ./init.sh interactively for first setup; edit published settings at /ManagementConsole/"
+  fi
+}
+
+# Persist MODEL_CONFIG_KEY before publishing encrypted tokens. Load settings with the values collected
 # above (real environment variables override Server/.env), then write them into Server/.env, but only
 # when every check passed. Under --check: only the settings check, once nothing is left for ./init.sh.
 step_write_env() {
@@ -1466,10 +1351,6 @@ step_write_env() {
   fi
   ensure_env_file
   local key
-  # A Server/.env made before this section existed gets its header, so the keys land under it.
-  if [[ " ${ENV_ORDER[*]} " == *" AGENT_DEFAULT_"* ]] && ! grep -q '^# --- Hermes Agent defaults' "$ENV_FILE"; then
-    printf '\n# --- Hermes Agent defaults (for every new agent; ./init.sh asks) -----------\n' >> "$ENV_FILE"
-  fi
   for key in "${ENV_ORDER[@]}"; do env_set "$key" "${ENV_STAGED[$key]}"; done
   ok "Server/.env is complete and private (600)"
   info "Back up MODEL_CONFIG_KEY from Server/.env: without it, saved model tokens cannot be decrypted."
@@ -1526,6 +1407,11 @@ WantedBy=default.target"
       bad "service is not answering on port $PORT"
       todo "$ME reads why: journalctl --user -u $UNIT_NAME -n 50"
     fi
+    if curl -fsS --max-time 5 http://127.0.0.1:8443/api/health | grep -q '"ok"'; then
+      ok "ManagementConsole: http://127.0.0.1:8443"
+    else
+      bad "ManagementConsole is not answering on 127.0.0.1:8443"
+    fi
     local public; public="$(env_value PUBLIC_BASE_URL)"
     if [ "$healthy" = 1 ] && [[ "$public" == https://*"$FRONT_PREFIX" ]] && systemctl is-active --quiet "$FRONT_UNIT" 2>/dev/null; then
       # Through BackendService on this host, whatever DNS says.
@@ -1542,7 +1428,7 @@ WantedBy=default.target"
 # Where the web service listens, for the summary of a successful setup: LISTEN_LINES.
 listen_lines() {
   local port addr host ip
-  LISTEN_LINES=("Listening (this host):")
+  LISTEN_LINES=("Listening (this host):" "  127.0.0.1:8443 (HTTP, ManagementConsole)")
   for port in "${PORTS[@]}"; do
     while read -r addr; do
       if [ -n "$addr" ]; then LISTEN_LINES+=("  $addr  ($SCHEME, $UNIT_NAME)"); fi
@@ -1558,6 +1444,8 @@ listen_lines() {
   fi
   LISTEN_LINES+=("Users open: $(env_value PUBLIC_BASE_URL)/")
   if [[ "$(env_value PUBLIC_BASE_URL)" == *"$FRONT_PREFIX" ]]; then
+    local public; public="$(env_value PUBLIC_BASE_URL)"
+    LISTEN_LINES+=("Admin: ${public%"$FRONT_PREFIX"}/ManagementConsole/")
     LISTEN_LINES+=("  (BackendService, $FRONT_UNIT, serves 443 and forwards $FRONT_PREFIX/ to port $PORT)")
   fi
 }
@@ -1693,11 +1581,10 @@ cmd_setup_master() {
   step_data_root
   step_tls
   step_smtp
-  step_sso
-  step_agent_defaults
   step_ports
   step_database
   step_write_env
+  if [ "$CHECK_ONLY" = 1 ] || [ "$PROBLEMS" = 0 ]; then step_admin; fi
   step_service
   step_slave_key
   listen_lines

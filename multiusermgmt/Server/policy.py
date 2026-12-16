@@ -1,0 +1,159 @@
+"""The installer and console publish the same validated, versioned policy."""
+
+import json
+from typing import Literal
+from urllib.parse import urlsplit
+from uuid import UUID
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+import agent_settings
+from agent_runtime import RuntimePolicy
+from schemas import ModelConfigIn
+from secretbox import SecretBox
+
+
+class CatalogEntry(ModelConfigIn):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    id: UUID
+    name: str = Field(min_length=1, max_length=80)
+    version: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=500)
+    context_length: int = Field(default=8192, ge=1, le=10_000_000)
+    supports_vision: bool = False
+    supports_tools: bool = True
+    supports_reasoning: bool = False
+    enabled: bool = True
+    key_set: bool = False
+
+    @model_validator(mode="after")
+    def endpoint(self):
+        url = urlsplit(self.base_url)
+        if (not self.base_url.startswith("https://") or any(c in self.base_url for c in "?\\# @")
+                or url.port == 0):
+            raise ValueError("模型地址必须使用 HTTPS，不能包含查询参数")
+        if self.api_token and not self.api_token.isascii():
+            raise ValueError("模型密钥必须使用 ASCII")
+        return self
+
+
+class Policy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    config_version: int = Field(default=0, ge=0)
+    models: list[CatalogEntry] = Field(default_factory=list, max_length=100)
+    default_model_id: UUID | None = None
+    timezone: str = "Asia/Shanghai"
+    approvals: Literal["manual", "smart", "off"] = "manual"
+    max_turns: int = Field(default=60, ge=1, le=500)
+    disabled_toolsets: list[str] = Field(default_factory=list)
+    memory_mb: int = Field(default=2048, ge=256, le=1048576)
+    cpus: float = Field(default=1, ge=0.1, le=256)
+    pids: int = Field(default=512, ge=16, le=65536)
+    timeout: int = Field(default=900, ge=10, le=86400)
+
+    @model_validator(mode="after")
+    def check(self):
+        agent_settings.validate({"timezone": self.timezone, "agent.disabled_toolsets": self.disabled_toolsets}, None)
+        enabled = {m.id for m in self.models if m.enabled}
+        if len({m.id for m in self.models}) != len(self.models):
+            raise ValueError("模型 ID 重复")
+        if (enabled or self.default_model_id) and self.default_model_id not in enabled:
+            raise ValueError("请选择已启用的默认模型")
+        return self
+
+
+READ_POLICY = """
+    SELECT d.policy, d.config_version, d.updated_at, d.default_model_id,
+        COALESCE((SELECT jsonb_agg(m.attributes || jsonb_build_object(
+            'id',m.id,'base_url',m.base_url,'model',m.model,'enabled',m.enabled,'key_set',true)
+            ORDER BY m.position) FROM platform_models m), '[]') AS models
+    FROM platform_defaults d
+"""
+
+
+def unpack(row: dict | None) -> dict:
+    if not row:
+        return {**Policy().model_dump(), "updated_at": None}
+    values = row.pop("policy")
+    return {**values, **row}
+
+
+def read_policy(conn: psycopg.Connection) -> dict:
+    return unpack(conn.execute(READ_POLICY).fetchone())
+
+
+def save_policy(conn: psycopg.Connection, box: SecretBox, policy: Policy) -> None:
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('tanggou:policy'))")
+    current = conn.execute("SELECT config_version FROM platform_defaults").fetchone()
+    if policy.config_version != (current["config_version"] if current else 0):
+        raise ValueError("配置已更新，请刷新页面后再保存")
+    for index, entry in enumerate(policy.models):
+        if entry.api_token:
+            token = box.encrypt(entry.api_token, f"model:{entry.id}")
+        else:
+            old = conn.execute("SELECT token_ciphertext FROM platform_models WHERE id=%s AND base_url=%s",
+                               (entry.id, entry.base_url)).fetchone()
+            if not old:
+                raise ValueError("新增模型或更换地址时必须填写密钥")
+            token = old["token_ciphertext"]
+        public = entry.model_dump(include={"name", "version", "description", "context_length",
+                                           "supports_vision", "supports_tools", "supports_reasoning"})
+        conn.execute("""INSERT INTO platform_models(id,attributes,base_url,model,enabled,token_ciphertext,position)
+            VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO UPDATE SET
+            attributes=excluded.attributes, base_url=excluded.base_url, model=excluded.model,
+            enabled=excluded.enabled, token_ciphertext=excluded.token_ciphertext, position=excluded.position""",
+                     (entry.id, Jsonb(public), entry.base_url, entry.model, entry.enabled, token, index))
+    settings = policy.model_dump(exclude={"models", "default_model_id", "config_version"})
+    conn.execute("""INSERT INTO platform_defaults(default_model_id,policy) VALUES (%s,%s)
+        ON CONFLICT (singleton) DO UPDATE SET default_model_id=excluded.default_model_id, policy=excluded.policy,
+        config_version=platform_defaults.config_version+1, updated_at=now()""",
+                 (policy.default_model_id, Jsonb(settings)))
+    try:
+        conn.execute("DELETE FROM platform_models WHERE NOT (id=ANY(%s::uuid[]))", ([m.id for m in policy.models],))
+    except psycopg.errors.ForeignKeyViolation:
+        raise ValueError("模型仍被智能体使用，请先禁用或切换模型") from None
+    conn.execute("""UPDATE agents SET config_sync_status='pending',config_sync_error=NULL
+                    WHERE status IN ('creating','running','paused')""")
+
+
+def publish(database_url: str, box: SecretBox, policy: Policy) -> None:
+    with psycopg.connect(database_url, row_factory=dict_row) as conn:
+        save_policy(conn, box, policy)
+
+
+async def validate_startup(pool, box: SecretBox, public_url: str) -> None:
+    async with pool.connection() as conn:
+        row = await (await conn.execute(READ_POLICY)).fetchone()
+        if not row:
+            return
+        data = unpack(row)
+        data.pop("updated_at")
+        settings = Policy.model_validate(data)
+        if settings.default_model_id and not public_url.startswith("https://"):
+            raise ValueError("PUBLIC_BASE_URL must use HTTPS for model relay")
+        keys = await (await conn.execute("SELECT id,token_ciphertext FROM platform_models")).fetchall()
+        for key in keys:
+            box.decrypt(key["token_ciphertext"], f"model:{key['id']}")
+
+
+def alias(model_id: UUID) -> str:
+    return f"tanggou-{model_id.hex}"
+
+
+def runtime_policy(row: dict, public_url: str) -> RuntimePolicy:
+    values = row["policy"] or Policy().model_dump()
+    managed = {
+        "model": {"provider": "custom", "base_url": public_url.rstrip("/") + "/api/relay/v1",
+                  "api_mode": "chat_completions"},
+        "approvals": {"mode": values["approvals"], "single_query_mode": "deny"},
+        "terminal": {"backend": "local"},
+        "mcp": {"auto_reload_on_config_change": False},
+    }
+    # Catalog aliases only. No provider addresses, provider credentials or user input in dotenv.
+    names = ",".join(alias(item) for item in row["enabled_ids"])
+    env = f"TANGGOU_MODELS={names}\nTANGGOU_POLICY_VERSION={row['config_version']}\n"
+    return RuntimePolicy(memory_mb=values["memory_mb"], cpus=values["cpus"], pids=values["pids"],
+                         timeout=values["timeout"], managed_yaml=json.dumps(managed), managed_env=env)

@@ -1,18 +1,17 @@
-// "配置智能体": one dialog with tabs — 连接器 (connectors.py on the server), 模型参数 (the backend model) and
-// 控制台窗口 (preferences of the web console).
-
 import { api } from '../api.js';
 import { h, setStatus, statusLine } from '../dom.js';
 import { modelFields } from './model-config.js';
 
 const TABS = [
   { key: 'connectors', label: '连接器' },
-  { key: 'model', label: '模型参数' },
+  { key: 'model', label: '模型选择' },
+  { key: 'identity', label: '身份与性格' },
+  { key: 'tasks', label: '任务与工具' },
+  { key: 'memory', label: '记忆与上下文' },
   { key: 'console', label: '控制台窗口' },
 ];
 
-// callbacks: onModel(ModelConfigOut) after the model was saved or cleared; onConsolePrefs(agentOut).
-export async function openAgentConfigDialog(agent, { onModel, onConsolePrefs } = {}) {
+export async function openAgentConfigDialog(agent, { onSessionChange, onConsolePrefs } = {}) {
   const close = h('button', { class: 'btn btn-ghost', type: 'button' }, '关闭');
   const tabList = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '配置项' });
   const panels = h('div', { class: 'tab-panels' });
@@ -23,7 +22,8 @@ export async function openAgentConfigDialog(agent, { onModel, onConsolePrefs } =
       h('div', { class: 'dialog-actions' }, close)));
   document.body.append(dialog);
 
-  const builders = { connectors: () => connectorsPanel(agent), model: () => modelPanel(agent, onModel),
+  const settingsPanel = settingsPanels(agent, onSessionChange);
+  const builders = { connectors: () => connectorsPanel(agent), model: () => modelPanel(agent, onSessionChange),
     console: () => consolePanel(agent, onConsolePrefs) };
   const built = {};
   const buttons = TABS.map((tab) => h('button', {
@@ -39,7 +39,7 @@ export async function openAgentConfigDialog(agent, { onModel, onConsolePrefs } =
       buttons[index].tabIndex = active ? 0 : -1;
       if (active && !built[key]) {
         built[key] = h('div', { class: 'tab-panel', role: 'tabpanel', id: `config-panel-${key}`,
-          'aria-labelledby': `config-tab-${key}` }, builders[key]());
+          'aria-labelledby': `config-tab-${key}` }, builders[key] ? builders[key]() : settingsPanel(key));
         panels.append(built[key]);
       }
       if (built[tab.key]) built[tab.key].hidden = !active;
@@ -196,62 +196,132 @@ function connectorGroup(agent, kind, saved) {
     h('summary', {}, h('span', { class: 'connector-title' }, kind.title), badge), form);
 }
 
-// ---------- 模型参数 ----------
+// ---------- 模型选择 ----------
 
-function modelPanel(agent, onModel) {
+function modelPanel(agent, onSessionChange) {
   const root = h('div', {}, h('p', { class: 'dialog-note' }, '正在读取…'));
-  api(`api/agents/${agent.id}/model-config`).then(({ config: current, platform_default: platform }) => {
-    const fields = modelFields(current);
+  api('api/models').then((catalog) => {
+    const fields = modelFields(catalog, agent);
     const status = statusLine();
     const save = h('button', { class: 'btn btn-primary btn-small', type: 'submit' }, '保存');
-    const clear = h('button', { class: 'btn btn-ghost btn-small btn-danger-text', type: 'button' },
-      platform ? '改用平台默认模型' : '清除配置');
-    clear.hidden = !current;
-    const fallback = platform
-      ? `不单独配置时，使用平台默认模型：${platform.model}（${new URL(platform.base_url).host}）。`
-      : '平台没有默认模型：必须配置模型，智能体才能对话。';
     const form = h('form', { class: 'model-form' },
-      h('p', { class: 'dialog-note' }, '保存后新配置直接写入这个智能体，不影响你的其他智能体；记忆和对话记录都会保留，'
-        + `交互窗口会用新模型开始一个新话题。${fallback}`),
-      fields.element, status, h('div', { class: 'dialog-actions' }, clear, save));
-    const apply = async (button, request) => {
-      for (const b of [save, clear]) b.disabled = true;
+      h('p', { class: 'dialog-note' }, '跟随平台默认时，管理员更换默认模型后会自动切换。保存后将开始新话题，保留记忆和对话记录。'),
+      fields.element, status, h('div', { class: 'dialog-actions' }, save));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      form.inert = true;
+      setStatus(status, '正在保存…');
       try {
-        const result = await request();
-        clear.hidden = !result.configured;
-        setStatus(status, result.applied ? '已保存，交互窗口已用新模型开始新话题。' : result.apply_error,
+        const result = await api(`api/agents/${agent.id}/model`, {
+          method: 'PUT', body: { selected_model_id: fields.value() } });
+        setStatus(status, result.applied ? '模型选择已保存。' : `已保存，但未生效：${result.apply_error}`,
           result.applied ? 'success' : 'warning');
-        onModel?.(result);
+        onSessionChange?.();
       } catch (error) {
         setStatus(status, error.message, 'error');
       } finally {
-        for (const b of [save, clear]) b.disabled = false;
+        form.inert = false;
       }
-    };
-    form.addEventListener('submit', (event) => {
-      event.preventDefault();
-      const value = fields.value();
-      if (!value?.base_url || !value.model) {
-        setStatus(status, '请填写 API 地址和模型名称。', 'error');
-        return;
-      }
-      apply(save, () => api(`api/agents/${agent.id}/model-config`, { method: 'PUT', body: value }));
-    });
-    let confirmClear = false;
-    const clearLabel = clear.textContent;
-    clear.addEventListener('click', () => {
-      if (!confirmClear) {
-        confirmClear = true;
-        clear.textContent = `确认${clearLabel}？`;
-        return;
-      }
-      confirmClear = false;
-      clear.textContent = clearLabel;
-      apply(clear, () => api(`api/agents/${agent.id}/model-config`, { method: 'DELETE' }));
     });
     root.replaceChildren(form);
   }).catch((error) => root.replaceChildren(h('p', { class: 'form-status error' }, error.message)));
   return root;
+}
+
+function category(key) {
+  if (key.startsWith('memory.') || key.startsWith('compression.')) return 'memory';
+  if (key.startsWith('display.')) return 'identity';
+  return 'tasks';
+}
+
+const choiceLabels = {
+  true: '开启', false: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '最高',
+  web: '联网', search: '搜索', vision: '图像理解', image_gen: '图像生成', browser: '浏览器', terminal: '终端',
+  file: '文件', code_execution: '代码执行', skills: '技能', memory: '记忆', session_search: '会话搜索',
+  cronjob: '定时任务', delegation: '任务委派', todo: '待办事项', tts: '语音合成',
+};
+
+function settingControl(field, value) {
+  const { type, minimum, maximum, choices, key } = field;
+  const hint = h('span', { class: 'field-hint' }, field.help);
+  if (type === 'list') {
+    const boxes = choices.map((choice) => h('input', { type: 'checkbox', value: choice, checked: value?.includes(choice) }));
+    return {
+      element: h('fieldset', { class: 'tool-choices' }, h('legend', {}, field.label), hint,
+        h('div', {}, boxes.map((box) => h('label', { class: 'field field-check' }, box, choiceLabels[box.value] || box.value)))),
+      read: () => boxes.filter((box) => box.checked).map((box) => box.value),
+    };
+  }
+  const numeric = type === 'int' || type === 'float';
+  let input;
+  if (type === 'bool' || type === 'enum') {
+    const options = type === 'bool' ? ['true', 'false'] : choices;
+    input = h('select', { name: key }, h('option', { value: '' }, '跟随默认'),
+      options.map((item) => h('option', { value: item }, choiceLabels[item] || item)));
+    input.value = value ?? '';
+  } else {
+    input = h('input', { name: key, value: value ?? '', type: numeric ? 'number' : 'text',
+      min: minimum, max: maximum, step: type === 'float' ? 'any' : undefined,
+      maxlength: type === 'name' ? 40 : 64, placeholder: '留空跟随默认' });
+    if (numeric) hint.append(`（${minimum}～${maximum}）`);
+  }
+  return {
+    element: h('label', { class: 'field' }, h('span', { class: 'field-label' }, field.label), input, hint),
+    read: () => !input.value.trim() ? null : numeric ? input.valueAsNumber : type === 'bool' ? input.value === 'true' : input.value.trim(),
+  };
+}
+
+// PUT replaces the whole record. Each tab merges just its edits into the last successful save.
+function settingsPanels(agent, onSessionChange) {
+  const path = `api/agents/${agent.id}/settings`;
+  let loading;
+  let saved;
+  let saving = false;
+  return (key) => {
+    const root = h('div', {}, '正在读取…');
+    loading ??= Promise.all([api('api/agents/settings-schema'), api(path)]);
+    loading.then(([schema, initial]) => {
+      saved ??= initial;
+      const fields = schema.fields.filter((field) => category(field.key) === key);
+      const controls = fields.map((field) => settingControl(field, saved.settings[field.key]));
+      const soul = key === 'identity' ? h('textarea', { name: 'soul', rows: 7, maxlength: schema.soul_max_chars,
+        value: saved.soul ?? '', placeholder: '例如：你是一位耐心的老师，请用中文和生活中的例子解释概念。' }) : null;
+      const fresh = h('input', { type: 'checkbox' });
+      const status = statusLine();
+      const form = h('form', { class: 'model-form' },
+        h('p', { class: 'dialog-note' }, '只保存此页配置。留空或选择跟随默认可恢复默认值，平台设置的限制始终有效。'),
+        soul && h('label', { class: 'field' }, h('span', { class: 'field-label' }, '身份设定（SOUL.md）'), soul,
+          h('span', { class: 'field-hint' }, `描述角色、目标和交流方式，最多 ${schema.soul_max_chars} 个字符。`)),
+        controls.map((control) => control.element),
+        h('label', { class: 'field field-check' }, fresh, '保存后立即开始新话题，否则下个话题生效'),
+        status, h('div', { class: 'dialog-actions' }, h('button', { class: 'btn btn-primary btn-small' }, '保存本页')));
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (saving) {
+          setStatus(status, '其他页面正在保存，请稍后再试。', 'warning');
+          return;
+        }
+        const settings = { ...saved.settings };
+        fields.forEach((field, index) => { settings[field.key] = controls[index].read(); });
+        saving = form.inert = true;
+        setStatus(status, '正在保存…');
+        try {
+          saved = await api(path, { method: 'PUT', body: {
+            settings, soul: soul ? soul.value.trim() || null : saved.soul, new_session: fresh.checked } });
+          setStatus(status, saved.applied ? '已保存。' : `已保存，但未生效：${saved.apply_error}`,
+            saved.applied ? 'success' : 'warning');
+          if (fresh.checked) onSessionChange?.();
+          fresh.checked = false;
+        } catch (error) {
+          setStatus(status, error.message, 'error');
+        } finally {
+          saving = form.inert = false;
+        }
+      });
+      root.replaceChildren(form);
+    }).catch((error) => root.replaceChildren(statusLine(error.message, 'error')));
+    return root;
+  };
 }
 
 // ---------- 控制台窗口 ----------

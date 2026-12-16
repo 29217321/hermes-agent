@@ -24,22 +24,26 @@ export function renderCreateAgent(pane) {
 
   const mark = (index, state) => { steps[index].className = `step ${state}`; };
 
-  const model = modelFields(null, { required: false });
-  const modelSection = h('details', { class: 'model-section' },
-    h('summary', {}, '配置后端大模型（可选）'),
-    h('p', { class: 'field-hint' }, '填写后，创建时会把这组配置写入智能体。不填则使用镜像的默认配置，创建后也可以在智能体页面右上角修改。'),
-    model.element);
+  let model;
+  submit.disabled = true;
+  const modelSection = h('div', { class: 'model-section' }, '正在读取可用模型…');
+  api('api/models').then((catalog) => {
+    if (disposed) return;
+    model = modelFields(catalog);
+    modelSection.replaceChildren(model.element,
+      h('span', { class: 'field-hint' }, '跟随默认时，平台更换默认模型后会自动切换。创建后仍可修改。'));
+    submit.disabled = false;
+  }).catch((error) => {
+    modelSection.textContent = '无法读取模型，请刷新重试。';
+    setStatus(status, error.message, 'error');
+  });
   const form = h('form', { class: 'create-form' },
     h('label', { class: 'field' }, h('span', { class: 'field-label' }, '智能体名称'), name), modelSection, submit);
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const modelConfig = model.value();
-    if (modelConfig && (!modelConfig.base_url || !modelConfig.model)) {
-      modelSection.open = true;
-      setStatus(status, '配置后端大模型时，API 地址和模型名称都需要填写。', 'error');
-      return;
-    }
+    if (!model || submit.disabled) return;
+    modelSection.inert = true;
     submit.disabled = true;
     name.disabled = true;
     progress.hidden = false;
@@ -47,7 +51,7 @@ export function renderCreateAgent(pane) {
     steps.forEach((_, index) => mark(index, ''));
     mark(0, 'active');
     try {
-      let agent = await api('api/agents', { method: 'POST', body: { name: name.value, model_config: modelConfig } });
+      let agent = await api('api/agents', { method: 'POST', body: { name: name.value, selected_model_id: model.value() } });
       agentsChanged();
       mark(0, 'done');
       mark(1, 'active');
@@ -73,6 +77,7 @@ export function renderCreateAgent(pane) {
       setStatus(status, error.message, 'error');
     }
     submit.disabled = false;
+    modelSection.inert = false;
     name.disabled = false;
   });
 

@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 
 from starlette.concurrency import run_in_threadpool
 
-from agent_runtime import AgentRuntime, RuntimeUnavailable, terminal_command
+from agent_runtime import AgentRuntime, ProfileError, RuntimeUnavailable, terminal_command
 
 logger = logging.getLogger(__name__)
 
@@ -271,15 +271,20 @@ class TerminalManager:
     async def _start(self, session: TerminalSession) -> None:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
-                """SELECT a.status, a.profile, a.console_session, c.host, c.container_name
+                """SELECT a.user_id, a.status, a.profile, a.console_session, c.host, c.container_name
                      FROM agents a JOIN user_containers c ON c.user_id = a.user_id WHERE a.id = %s""",
                 (session.agent_id,))
             row = await cur.fetchone()
         if row is None or row["status"] != "running":
             raise AgentNotRunning
-        await run_in_threadpool(self._runtime.ensure_running, row["host"], row["container_name"])
-        if self._prepare is not None:
-            await self._prepare(session.agent_id, row["host"], row["container_name"], row["profile"])
+        if self._prepare is None:
+            await run_in_threadpool(self._runtime.ensure_running, row["host"], row["container_name"])
+        else:
+            try:
+                if not await self._prepare(row["user_id"], session.agent_id):
+                    raise AgentNotRunning
+            except (ProfileError, ValueError) as exc:
+                raise RuntimeUnavailable("profile configuration failed") from exc
         exec_id, sock = await run_in_threadpool(
             self._runtime.open_terminal, row["host"], row["container_name"],
             terminal_command(row["profile"], row["console_session"]), session.cols, session.rows)

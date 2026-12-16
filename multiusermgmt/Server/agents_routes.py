@@ -25,18 +25,17 @@ from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 import agent_settings
 import connectors
+import policy
 from agent_runtime import (AgentRuntime, ContainerMissing, ContainerSpec, ExecExit, ExecOutput, ModelConfig, ProfileError,
                            RuntimeUnavailable, container_data_dir, hermes_console_command, model_env, profile_name)
 from agent_settings import SettingsError, load_agent_settings, save_agent_settings, settings_env
 from billing import InsufficientBalance, apply_ledger_entry
-from config import Settings
 from deps import (CurrentUser, CurrentUserDep, HostHealthDep, PoolDep, RuntimeDep, SecretBoxDep, SettingsDep,
                   TerminalsDep,
                   api_error)
-from model_config import KEEP_TOKEN, delete_model_config, load_model_config, model_summaries, save_model_config
 from placement import ACTIVE_STATUSES, NoCapacity, check_host_room, choose_host
 from schemas import (AgentCreateIn, AgentDeleteIn, AgentListOut, AgentOut, AgentSettingsIn, AgentSettingsOut,
-                     MessageIn, MessageOut, ModelConfigIn, ModelConfigOut, ModelSummary, SettingsSchemaOut)
+                     MessageIn, MessageOut, ModelSelection, SettingsSchemaOut)
 from secretbox import SecretBox
 
 logger = logging.getLogger(__name__)
@@ -48,8 +47,14 @@ STALE_PROVISIONING = timedelta(minutes=30)
 # An agent row with its user's container (NULL columns while the user has none).
 AGENT_SELECT = """SELECT a.id, a.user_id, a.name, a.status, a.profile, a.error, a.busy_since, a.created_at,
                          a.updated_at, a.paused_at, a.console_session, a.show_console_keys,
-                         c.id AS container_row, c.host, c.container_name, c.container_id, c.image, c.data_dir
-                    FROM agents a LEFT JOIN user_containers c ON c.user_id = a.user_id"""
+                         c.id AS container_row, c.host, c.container_name, c.container_id, c.image, c.data_dir,
+                         a.selected_model_id, m.id AS effective_model_id, d.policy,
+                         (m.attributes->>'name') || ' ' || (m.attributes->>'version') AS model_name,
+                         m.attributes AS capabilities, COALESCE(d.config_version,0) AS config_version,
+                         ARRAY(SELECT id FROM platform_models WHERE enabled ORDER BY position) AS enabled_ids
+                    FROM agents a LEFT JOIN user_containers c ON c.user_id = a.user_id
+                    LEFT JOIN platform_defaults d ON d.singleton
+                    LEFT JOIN platform_models m ON m.id=COALESCE(a.selected_model_id,d.default_model_id) AND m.enabled"""
 # Counted against MAX_AGENTS_PER_USER: a paused agent keeps its profile, so it holds its slot.
 _HELD_STATUSES = ("creating", "running", "paused")
 # One container operation per user at a time in this process (two agents created at once share one container).
@@ -84,40 +89,13 @@ async def _stop_if_idle(conn: AsyncConnection, runtime: AgentRuntime, user_id: u
             pass  # nothing to stop
 
 
-# The platform's default model (Settings.default_model_*), set by server.create_app.
-_platform_model: ModelConfig | None = None
-
-
-def set_platform_model(settings: Settings) -> None:
-    global _platform_model
-    _platform_model = (ModelConfig(settings.default_model_base_url, settings.default_model_name,
-                                   settings.default_model_api_key or None)
-                       if settings.default_model_base_url else None)
-
-
-def platform_model_summary() -> ModelSummary | None:
-    if _platform_model is None:
-        return None
-    return ModelSummary(base_url=_platform_model.base_url, model=_platform_model.model,
-                        token_set=bool(_platform_model.api_token), token_hint=None, updated_at=None,
-                        platform_default=True)
-
-
-def _model_summary(summary: dict | None) -> ModelSummary | None:
-    """The agent's own model, else the platform default it runs with."""
-    if summary is None:
-        return platform_model_summary()
-    return ModelSummary(base_url=summary["base_url"], model=summary["model"], token_set=summary["token_set"],
-                        token_hint=summary["api_token_hint"], updated_at=summary["updated_at"])
-
-
-def _agent_out(row: dict, container_state: str | None = None, model: dict | None = None) -> AgentOut:
+def _agent_out(row: dict, container_state: str | None = None) -> AgentOut:
     return AgentOut(id=row["id"], name=row["name"], status=row["status"], profile=row["profile"],
                     container_name=row["container_name"] or "", container_id=row["container_id"],
                     image=row["image"] or "", error=row["error"], busy=row["busy_since"] is not None,
                     created_at=row["created_at"], updated_at=row["updated_at"], paused_at=row["paused_at"],
                     console_session=row["console_session"], show_console_keys=row["show_console_keys"],
-                    model=_model_summary(model),
+                    selected_model_id=row["selected_model_id"], model_name=row["model_name"],
                     container_state=container_state)
 
 
@@ -130,42 +108,68 @@ def _valid_settings(settings: dict, soul: str | None) -> tuple[dict, str | None]
                                                      "fields": [exc.field]}) from None
 
 
-async def _profile_env(conn: AsyncConnection, box: SecretBox, agent_id: uuid.UUID) -> dict[str, str]:
-    """What the agent's profile is configured with: its backend model (its own, else the platform default) and
-    its Hermes settings."""
-    return {**model_env(await load_model_config(conn, box, agent_id) or _platform_model),
-            **settings_env(*await load_agent_settings(conn, agent_id))}
+async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, box: SecretBox, agent: dict) -> None:
+    """Serialize the version snapshot and the actual write against publication's pending marker."""
+    agent_id = agent["id"]
+    await conn.execute("SELECT id FROM agents WHERE id=%s FOR UPDATE", (agent_id,))
+    agent = await load_agent(conn, agent_id)
+    await run_in_threadpool(runtime.publish_policy, container_spec(agent, runtime))
+    selected = agent["effective_model_id"]
+    model = ModelConfig(model=policy.alias(selected), api_token=box.relay_token(agent_id)) if selected else None
+    values, soul = await load_agent_settings(conn, agent_id)
+    defaults = agent["policy"]
+    if defaults:
+        values.setdefault("timezone", defaults["timezone"])
+        cap = defaults["max_turns"]
+        values["agent.max_turns"] = min(cap, values.get("agent.max_turns", cap))
+        disabled = set(defaults["disabled_toolsets"]) | set(values.get("agent.disabled_toolsets", []))
+        if disabled:
+            values["agent.disabled_toolsets"] = sorted(disabled)
+        if not (agent["capabilities"] or {}).get("supports_reasoning"):
+            values.pop("agent.reasoning_effort", None)
+    env = {**model_env(model), **settings_env(values, soul)}
+    if selected:
+        length = agent["capabilities"]["context_length"]
+        env["MUM_CONFIG_SET"] = f"model.context_length={length}\n" + env.get("MUM_CONFIG_SET", "")
+    await run_in_threadpool(runtime.configure_profile, agent["host"], agent["container_name"], agent["profile"], env)
+    await conn.execute("""UPDATE agents SET applied_config_version=%s, config_sync_status='applied',
+                          config_sync_at=clock_timestamp(), config_sync_error=NULL WHERE id=%s""",
+                       (agent["config_version"], agent_id))
+
+
+async def _sync_failed(conn: AsyncConnection, agent_id: uuid.UUID, exc: Exception) -> None:
+    # Podman stderr may contain user-supplied data. Only persist a safe category.
+    reason = "智能体配置写入失败" if isinstance(exc, ProfileError) else "容器运行环境不可用"
+    if isinstance(exc, ValueError):
+        reason = "配置读取或解密失败"
+    await conn.execute("""UPDATE agents SET config_sync_status='failed', config_sync_at=clock_timestamp(),
+                          config_sync_error=%s WHERE id=%s""", (reason, agent_id))
 
 
 async def has_model(conn: AsyncConnection, agent_id: uuid.UUID) -> bool:
     """Without a model Hermes' chat would start its setup wizard, which edits the configuration."""
-    if _platform_model is not None:
-        return True
-    cur = await conn.execute("SELECT 1 FROM agent_model_configs WHERE agent_id = %s", (agent_id,))
-    return await cur.fetchone() is not None
+    row = await load_agent(conn, agent_id)
+    return bool(row and row["effective_model_id"])
 
 
-async def reapply_profile(pool: AsyncConnectionPool, runtime: AgentRuntime, box: SecretBox, agent_id: uuid.UUID,
-                          host: str, container_name: str, profile: str) -> None:
-    """Writes the platform-managed configuration into the profile again (the console does this before it
-    starts Hermes, so a change made from inside the container does not survive)."""
-    async with pool.connection() as conn:
-        env = await _profile_env(conn, box, agent_id)
-    try:
-        await run_in_threadpool(runtime.configure_profile, host, container_name, profile, env)
-    except ProfileError:
-        logger.warning("re-applying the configuration of %s in %s failed", profile, container_name, exc_info=True)
-
-
-def container_spec(row: dict) -> ContainerSpec:
+def container_spec(row: dict, runtime: AgentRuntime) -> ContainerSpec:
     return ContainerSpec(container_id=str(row["container_row"]), owner_id=str(row["user_id"]),
                          container_name=row["container_name"], image=row["image"], host=row["host"],
-                         data_dir=row["data_dir"])
+                         data_dir=row["data_dir"], policy=policy.runtime_policy(row, runtime.public_base_url))
 
 
-def _busy_cutoff(settings: Settings) -> datetime:
-    """A busy claim older than one console run's time limit belongs to a process that died."""
-    return datetime.now(UTC) - timedelta(seconds=settings.agent_exec_timeout_seconds + 60)
+async def _check_selection(conn: AsyncConnection, selected: uuid.UUID | None) -> None:
+    if selected is not None:
+        cur = await conn.execute("SELECT id FROM platform_models WHERE id=%s AND enabled FOR SHARE", (selected,))
+        if not await cur.fetchone():
+            raise api_error(422, "model_unavailable", "请选择已启用的模型")
+
+
+async def _check_cap(conn: AsyncConnection, values: dict) -> None:
+    if "agent.max_turns" in values:
+        row = await (await conn.execute("SELECT policy FROM platform_defaults")).fetchone()
+        if row and values["agent.max_turns"] > row["policy"]["max_turns"]:
+            raise api_error(422, "turn_limit", "任务轮数超过平台上限")
 
 
 async def load_agent(conn: AsyncConnection, agent_id: uuid.UUID, user_id: uuid.UUID | None = None) -> dict | None:
@@ -195,7 +199,8 @@ async def _has_active_agents(conn: AsyncConnection, user_id: uuid.UUID, *, besid
 async def fail_agent(conn: AsyncConnection, agent_id: uuid.UUID, error: str) -> None:
     """Mark a still-creating agent failed and refund what its creation was charged."""
     cur = await conn.execute(
-        """UPDATE agents SET status = 'failed', error = %s, updated_at = now()
+        """UPDATE agents SET status = 'failed', error = %s, updated_at = now(), config_sync_status='failed',
+                          config_sync_at=clock_timestamp(), config_sync_error='智能体创建失败'
             WHERE id = %s AND status = 'creating' RETURNING user_id, name""", (error, agent_id))
     agent = await cur.fetchone()
     if agent is None:
@@ -269,17 +274,17 @@ async def provision_agent(pool: AsyncConnectionPool, runtime: AgentRuntime, box:
     """Start the user's container if needed, then create and configure the agent's profile in it."""
     async with pool.connection() as conn:
         row = await load_agent(conn, agent_id)
-        env = await _profile_env(conn, box, agent_id)
     note = None
     async with _user_guard(pool, row["user_id"]) as conn:
         try:
-            container_id = await run_in_threadpool(runtime.ensure_container, container_spec(row))
+            row = await load_agent(conn, agent_id)
+            container_id = await run_in_threadpool(runtime.ensure_container, container_spec(row, runtime))
             try:
-                await run_in_threadpool(runtime.configure_profile, row["host"], row["container_name"],
-                                        row["profile"], env)
+                await _write_profile(conn, runtime, box, row)
             except ProfileError as exc:
                 if not exc.created:
                     raise
+                await _sync_failed(conn, agent_id, exc)
                 logger.warning("agent %s: some settings were not applied: %s", agent_id, exc)
                 note = "部分设置未能应用，可在“模型配置”中重新保存"
         except Exception:
@@ -303,14 +308,16 @@ async def create_agent(payload: AgentCreateIn, background: BackgroundTasks, user
                        health: HostHealthDep) -> AgentOut:
     """Charge the creation fee and start provisioning the agent's profile in the user's container (created,
     with its host, for the user's first agent); poll ``GET /api/agents/{id}`` until ``running``. An optional
-    ``model_config``, ``settings`` and ``soul`` are stored and written into the profile."""
+    model selection, settings and identity are stored and written into the profile."""
     agent_id = uuid.uuid4()
-    # The platform's defaults (Server/.env, AGENT_DEFAULT_*) first; what the request names wins.
-    initial_settings, initial_soul = _valid_settings({**settings.default_settings, **payload.settings}, payload.soul)
+    # Store only user overrides, so inherited fields follow subsequent administrator changes.
+    initial_settings, initial_soul = _valid_settings(payload.settings, payload.soul)
     try:
         async with pool.connection() as conn, conn.transaction():
             # Serialise this user's creates so the limit check and the container record cannot be raced.
             await _lock_user_rows(conn, user.id)
+            await _check_selection(conn, payload.selected_model_id)
+            await _check_cap(conn, initial_settings)
             cur = await conn.execute("SELECT count(*) AS n FROM agents WHERE user_id = %s AND status = ANY(%s)",
                                      (user.id, list(_HELD_STATUSES)))
             if (await cur.fetchone())["n"] >= settings.max_agents_per_user:
@@ -329,23 +336,20 @@ async def create_agent(payload: AgentCreateIn, background: BackgroundTasks, user
                      settings.container_image()))
             else:
                 await check_host_room(conn, settings, container["host"], user.id)
-            await conn.execute("INSERT INTO agents (id, user_id, name, profile) VALUES (%s, %s, %s, %s)",
-                               (agent_id, user.id, payload.name, profile_name(agent_id)))
-            if payload.llm is not None:
-                await save_model_config(conn, box, agent_id, payload.llm.base_url, payload.llm.model,
-                                        payload.llm.api_token)
+            await conn.execute("""INSERT INTO agents (id,user_id,name,profile,selected_model_id)
+                                  VALUES (%s,%s,%s,%s,%s)""",
+                               (agent_id, user.id, payload.name, profile_name(agent_id), payload.selected_model_id))
             await save_agent_settings(conn, agent_id, initial_settings, initial_soul)
             if settings.agent_create_fee_cents > 0:
                 await apply_ledger_entry(conn, user.id, -settings.agent_create_fee_cents, "agent_create",
                                          f"创建智能体「{payload.name}」", agent_id)
             row = await load_agent(conn, agent_id)
-            summary = (await model_summaries(conn, [agent_id])).get(agent_id)
     except InsufficientBalance:
         raise api_error(402, "insufficient_balance", "账户余额不足，无法创建智能体") from None
     except NoCapacity:
         raise api_error(503, "no_capacity", "平台暂时没有可用的运行资源，未扣费。请稍后再试或联系管理员") from None
     background.add_task(provision_agent, pool, runtime, box, agent_id)
-    return _agent_out(row, model=summary)
+    return _agent_out(row)
 
 
 @router.get("")
@@ -355,7 +359,6 @@ async def list_agents(user: CurrentUserDep, pool: PoolDep, runtime: RuntimeDep) 
     async with pool.connection() as conn:
         cur = await conn.execute(f"{AGENT_SELECT} WHERE a.user_id = %s ORDER BY a.created_at DESC", (user.id,))
         rows = await cur.fetchall()
-        models = await model_summaries(conn, [row["id"] for row in rows])
     container = next((row for row in rows if row["container_name"]), None)
     state: str | None = None
     available = True
@@ -373,22 +376,26 @@ async def list_agents(user: CurrentUserDep, pool: PoolDep, runtime: RuntimeDep) 
             return None
         return state
 
-    items = [_agent_out(row, live_state(row), models.get(row["id"])) for row in rows]
+    items = [_agent_out(row, live_state(row)) for row in rows]
     return AgentListOut(items=items, runtime_available=available)
 
 
 @router.get("/settings-schema")
-async def settings_schema(_: CurrentUserDep) -> SettingsSchemaOut:
+async def settings_schema(_: CurrentUserDep, pool: PoolDep) -> SettingsSchemaOut:
     """The Hermes settings a user may change (PUT /api/agents/{id}/settings), with types, bounds and labels."""
-    return SettingsSchemaOut(fields=agent_settings.schema(), soul_max_chars=agent_settings.SOUL_MAX_CHARS)
+    async with pool.connection() as conn:
+        row = await (await conn.execute("SELECT policy FROM platform_defaults")).fetchone()
+    fields = agent_settings.schema()
+    for field in fields:
+        if row and field["key"] == "agent.max_turns":
+            field["maximum"] = row["policy"]["max_turns"]
+    return SettingsSchemaOut(fields=fields, soul_max_chars=agent_settings.SOUL_MAX_CHARS)
 
 
 @router.get("/{agent_id}")
 async def get_agent(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep) -> AgentOut:
     agent = await _owned_agent(pool, user, agent_id)
-    async with pool.connection() as conn:
-        summary = (await model_summaries(conn, [agent_id])).get(agent_id)
-    return _agent_out(agent, model=summary)
+    return _agent_out(agent)
 
 
 @router.get("/{agent_id}/messages")
@@ -457,17 +464,20 @@ async def resume_agent(agent_id: uuid.UUID, user: CurrentUserDep, settings: Sett
                     WHERE id = %s AND status = 'paused' RETURNING id""", (agent_id,))
             marked = await cur.fetchone() is not None
             if marked:
-                env = await _profile_env(conn, box, agent_id)
-                await run_in_threadpool(runtime.ensure_container, container_spec(agent))
+                agent = await load_agent(conn, agent_id)
+                await run_in_threadpool(runtime.ensure_container, container_spec(agent, runtime))
                 # Serves the parked profile again, with settings and connectors saved while it was paused.
                 stored = await connectors.load_all(conn, box, agent_id)
                 try:
-                    await run_in_threadpool(runtime.configure_profile, agent["host"], agent["container_name"],
-                                            agent["profile"], env)
+                    await _write_profile(conn, runtime, box, agent)
+                except ProfileError as exc:
+                    await _sync_failed(conn, agent_id, exc)
+                    logger.warning("re-applying profile %s failed", agent_id, exc_info=True)
+                try:
                     await run_in_threadpool(runtime.write_connectors, agent["host"], agent["container_name"],
                                             agent["profile"], *connectors.profile_files(agent["profile"], stored), [])
                 except ProfileError:
-                    logger.warning("re-applying the settings of %s in %s failed", agent["profile"],
+                    logger.warning("re-applying the connectors of %s in %s failed", agent["profile"],
                                    agent["container_name"], exc_info=True)
     except NoCapacity:
         raise api_error(503, "no_capacity", "该智能体所在主机的资源已满，请稍后再试或联系管理员") from None
@@ -494,9 +504,9 @@ async def _remove_agent(pool: AsyncConnectionPool, runtime: AgentRuntime, agent:
         if agent["container_name"]:
             try:
                 if last:
-                    await run_in_threadpool(runtime.remove_container, container_spec(agent))
+                    await run_in_threadpool(runtime.remove_container, container_spec(agent, runtime))
                 else:
-                    await run_in_threadpool(runtime.ensure_container, container_spec(agent))
+                    await run_in_threadpool(runtime.ensure_container, container_spec(agent, runtime))
                     await run_in_threadpool(runtime.delete_profile, agent["host"], agent["container_name"],
                                             agent["profile"])
             except ProfileError as exc:
@@ -538,25 +548,28 @@ async def delete_agent(agent_id: uuid.UUID, payload: AgentDeleteIn, user: Curren
     return Response(status_code=204)
 
 
-async def _model_config_out(pool: AsyncConnectionPool, agent_id: uuid.UUID,
-                            applied: bool = True, apply_error: str | None = None) -> ModelConfigOut:
-    async with pool.connection() as conn:
-        own = (await model_summaries(conn, [agent_id])).get(agent_id)
-    return ModelConfigOut(configured=own is not None, config=_model_summary(own) if own else None,
-                          platform_default=platform_model_summary(), applied=applied, apply_error=apply_error)
-
-
-@router.get("/{agent_id}/model-config")
-async def get_model_config(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep) -> ModelConfigOut:
-    """The agent's backend model endpoint and model name; the token itself is never returned."""
-    await _owned_agent(pool, user, agent_id)
-    return await _model_config_out(pool, agent_id)
-
-
 async def _next_console_session(conn: AsyncConnection, agent_id: uuid.UUID) -> None:
     # The console continues its Hermes session by title (agent_runtime.console_session_title): a new title, a new session.
     await conn.execute("UPDATE agents SET console_session = console_session + 1, updated_at = now() WHERE id = %s",
                        (agent_id,))
+
+
+async def apply_running_profile(pool, runtime, box, user_id: uuid.UUID, agent_id: uuid.UUID) -> bool:
+    failure = None
+    async with _user_guard(pool, user_id) as conn:
+        agent = await load_agent(conn, agent_id, user_id)
+        if not agent or agent["status"] != "running":
+            return False
+        try:
+            await run_in_threadpool(runtime.ensure_running, agent["host"], agent["container_name"])
+            await _write_profile(conn, runtime, box, agent)
+        except (RuntimeUnavailable, ProfileError, ValueError) as exc:
+            await _sync_failed(conn, agent_id, exc)
+            failure = exc
+    # Commit the failure marker before propagating the runtime error.
+    if failure is not None:
+        raise failure
+    return True
 
 
 async def _reconfigure(pool: AsyncConnectionPool, runtime: AgentRuntime, box: SecretBox, user: CurrentUser,
@@ -570,49 +583,34 @@ async def _reconfigure(pool: AsyncConnectionPool, runtime: AgentRuntime, box: Se
         raise api_error(409, "agent_not_ready", "智能体尚未创建完成，请稍后再配置")
     async with pool.connection() as conn, conn.transaction():
         await change(conn)
+        await conn.execute("UPDATE agents SET config_sync_status='pending', config_sync_error=NULL WHERE id=%s",
+                           (agent_id,))
     try:
-        async with pool.connection() as conn:
-            env = await _profile_env(conn, box, agent_id)
-        await run_in_threadpool(runtime.ensure_running, agent["host"], agent["container_name"])
-        await run_in_threadpool(runtime.configure_profile, agent["host"], agent["container_name"],
-                                agent["profile"], env)
-    except ProfileError as exc:
-        logger.warning("configuring profile %s in %s: %s", agent["profile"], agent["container_name"], exc)
-        return f"配置已保存，但部分设置未能写入智能体：{str(exc)[-200:]}"
+        if not await apply_running_profile(pool, runtime, box, user.id, agent_id):
+            return "配置已保存，智能体恢复运行后生效。"
+    except ProfileError:
+        logger.warning("configuring profile %s in %s failed", agent["profile"], agent["container_name"])
+        return "配置已保存，但部分设置未能写入智能体，请重试。"
     except RuntimeUnavailable:
         logger.warning("configuring profile %s in %s failed", agent["profile"], agent["container_name"], exc_info=True)
         return "配置已保存，但智能体运行环境暂时不可用，配置尚未生效。请稍后重新保存。"
+    except ValueError:
+        logger.warning("Cannot read configuration for agent %s", agent_id)
+        return "配置已保存，但读取或解密配置失败，请联系管理员。"
     return None
 
 
-@router.put("/{agent_id}/model-config")
-async def put_model_config(agent_id: uuid.UUID, payload: ModelConfigIn, user: CurrentUserDep, pool: PoolDep,
-                           runtime: RuntimeDep, box: SecretBoxDep, terminals: TerminalsDep) -> ModelConfigOut:
-    """Save the endpoint, model and (optionally) token and write them into the agent's profile. An omitted
-    ``api_token`` keeps the stored one. Memory and earlier sessions are kept; the console starts a new
-    session, which uses the new model."""
-    token = payload.api_token if payload.api_token else KEEP_TOKEN
-
+@router.put("/{agent_id}/model")
+async def select_model(agent_id: uuid.UUID, payload: ModelSelection, user: CurrentUserDep, pool: PoolDep,
+                       runtime: RuntimeDep, box: SecretBoxDep, terminals: TerminalsDep):
     async def change(conn) -> None:
-        await save_model_config(conn, box, agent_id, payload.base_url, payload.model, token)
+        await _check_selection(conn, payload.selected_model_id)
+        await conn.execute("UPDATE agents SET selected_model_id=%s WHERE id=%s", (payload.selected_model_id, agent_id))
         await _next_console_session(conn, agent_id)
 
     apply_error = await _reconfigure(pool, runtime, box, user, agent_id, change)
     await terminals.stop(agent_id, "模型配置已更改", restart=True)
-    return await _model_config_out(pool, agent_id, applied=apply_error is None, apply_error=apply_error)
-
-
-@router.delete("/{agent_id}/model-config")
-async def delete_model_config_route(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep,
-                                    runtime: RuntimeDep, box: SecretBoxDep, terminals: TerminalsDep) -> ModelConfigOut:
-    """Remove the configuration from the database and from the agent's profile."""
-    async def change(conn) -> None:
-        await delete_model_config(conn, agent_id)
-        await _next_console_session(conn, agent_id)
-
-    apply_error = await _reconfigure(pool, runtime, box, user, agent_id, change)
-    await terminals.stop(agent_id, "模型配置已更改", restart=True)
-    return await _model_config_out(pool, agent_id, applied=apply_error is None, apply_error=apply_error)
+    return {"applied": apply_error is None, "apply_error": apply_error}
 
 
 async def _settings_out(pool: AsyncConnectionPool, agent_id: uuid.UUID, apply_error: str | None = None
@@ -642,6 +640,7 @@ async def put_agent_settings(agent_id: uuid.UUID, payload: AgentSettingsIn, user
     values, soul = _valid_settings(payload.settings, payload.soul)
 
     async def change(conn) -> None:
+        await _check_cap(conn, values)
         await save_agent_settings(conn, agent_id, values, soul)
         if payload.new_session:
             await _next_console_session(conn, agent_id)
@@ -691,7 +690,8 @@ async def send_message(agent_id: uuid.UUID, payload: MessageIn, user: CurrentUse
         raise api_error(409, "agent_paused", "该智能体已暂停，请先恢复")
     if agent["status"] != "running":
         raise api_error(409, "agent_not_ready", "智能体尚未就绪，无法执行命令")
-    busy_cutoff = _busy_cutoff(settings)
+    timeout = (agent["policy"] or {}).get("timeout", 900)
+    busy_cutoff = datetime.now(UTC) - timedelta(seconds=timeout + 60)
     try:
         async with pool.connection() as conn, conn.transaction():
             cur = await conn.execute(
@@ -720,7 +720,8 @@ async def _run_console(pool: AsyncConnectionPool, runtime: AgentRuntime, agent: 
     output: list[str] = []
     exit_code: int | None = None
     events = runtime.exec_stream(agent["host"], agent["container_name"],
-                                 hermes_console_command(agent["profile"], text, agent["console_session"]))
+                                 hermes_console_command(agent["profile"], text, agent["console_session"]),
+                                 timeout=(agent["policy"] or {}).get("timeout", 900))
     try:
         yield _line({"type": "start", "message_id": message_id})
         await run_in_threadpool(runtime.ensure_running, agent["host"], agent["container_name"])

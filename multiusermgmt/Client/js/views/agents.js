@@ -19,7 +19,7 @@ function agentCard(agent) {
     h('a', { class: 'agent-card', href: `#/app/agents/${agent.id}` },
       h('div', { class: 'agent-card-head' }, h('strong', { class: 'agent-name' }, agent.name), statusBadge(agent)),
       h('code', { class: 'agent-container' }, agentIds(agent)),
-      h('span', { class: 'agent-meta' }, modelSummaryText(agent.model)),
+      h('span', { class: 'agent-meta' }, modelSummaryText(agent)),
       h('span', { class: 'agent-meta' }, `创建于 ${formatTime(agent.created_at)}`),
       agent.error ? h('span', { class: 'agent-error' }, agent.error) : null));
 }
@@ -95,10 +95,8 @@ export function renderAgentConsole(pane, agentId) {
 
   modelButton.addEventListener('click', () => {
     openAgentConfigDialog(current, {
-      // The server restarts the console's program on a new conversation, which uses the new model.
-      onModel: (result) => {
+      onSessionChange: () => {
         if (disposed) return;
-        modelLine.textContent = modelSummaryText(result.config ?? result.platform_default);
         // A window closed for want of a model can connect now; an open one reattaches (the server restarted it).
         terminal?.dispose();
         terminal = null;
@@ -202,7 +200,7 @@ export function renderAgentConsole(pane, agentId) {
     heading.textContent = agent.name;
     showActions(agent);
     meta.textContent = agentIds(agent);
-    modelLine.textContent = modelSummaryText(agent.model);
+    modelLine.textContent = modelSummaryText(agent);
     if (agent.status === 'creating') {
       setStatus(status, '智能体正在创建，完成后会自动打开交互窗口…', 'info');
       await sleep(2000);

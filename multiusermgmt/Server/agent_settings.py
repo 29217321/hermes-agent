@@ -47,7 +47,7 @@ class SettingSpec:
 
 SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("agent.max_turns", "int", "单次任务最多轮数",
-                "每条指令最多调用工具的轮数；不设置为不限制", minimum=1, maximum=1000),
+                "每条指令最多调用工具的轮数；留空使用平台上限", minimum=1, maximum=500),
     SettingSpec("agent.reasoning_effort", "enum", "推理强度",
                 "支持推理的模型思考的深度；不设置为模型默认",
                 choices=("minimal", "low", "medium", "high", "xhigh")),
@@ -62,11 +62,6 @@ SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("compression.enabled", "bool", "上下文压缩", "对话过长时自动压缩早期内容"),
     SettingSpec("compression.threshold", "float", "压缩阈值",
                 "上下文占用达到模型窗口的这个比例时压缩", minimum=0.1, maximum=0.95),
-    SettingSpec("approvals.mode", "enum", "危险命令审批",
-                "manual：每次询问；smart：由模型判断；off：不审批", choices=("manual", "smart", "off")),
-    SettingSpec("approvals.single_query_mode", "enum", "网页控制台的危险命令",
-                "网页控制台无法当场审批：deny 拒绝并让智能体换个办法，approve 自动批准",
-                choices=("deny", "approve")),
     SettingSpec("timezone", "timezone", "时区", "IANA 时区，如 Asia/Shanghai"),
 )
 SPECS = {spec.key: spec for spec in SETTINGS}
