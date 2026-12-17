@@ -275,8 +275,13 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 }
 .term-bar-btn:hover { border-color: #4fc49a; color: #e2f5ee; }
 /* FitAddon measures the entire parent. Padding here would count as usable terminal cells. */
-.term-screen { min-height: 0; margin: .45rem 0 .2rem .6rem; overflow: hidden; contain: size; }
+.term-screen { position: relative; min-height: 0; margin: .45rem 0 .2rem .6rem; overflow: hidden; contain: size; }
 .term-screen .xterm { height: 100%; }
+.term-welcome {
+  position: absolute; inset: 0 .6rem 1.4rem 0; display: grid; place-content: center; gap: .3rem;
+  text-align: center; color: #b9d6cd; font: 14px/1.4 system-ui, sans-serif; pointer-events: none;
+}
+.term-welcome strong { color: #7fd8b8; font-size: clamp(15px, 2vw, 19px); }
 .term-notice { margin: 0; padding: .4rem .9rem; border-top: 1px solid #1f3733; background: #0f1e1c; color: #e9b949; font-size: .85rem; }
 .term-notice[data-tone="success"] { color: #7fd8b8; }
 .term-notice[data-tone="error"] { color: #ff8a7a; }
@@ -296,9 +301,20 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 }
 .term-key:hover { border-color: #4fc49a; color: #e2f5ee; }
 .term-inputline {
+  flex-wrap: wrap;
   display: flex; align-items: flex-end; gap: .5rem; padding: .25rem .75rem .65rem;
   background: #0f1e1c;
 }
+.file-tray { display: flex; flex: 0 0 100%; gap: .5rem; overflow-x: auto; min-width: 0; }
+.file-card { display: flex; align-items: center; gap: .45rem; color: #d8ece5; font-size: .8rem; white-space: nowrap; }
+.file-card span { max-width: 9rem; overflow: hidden; text-overflow: ellipsis; }
+.file-card img { width: 32px; height: 32px; object-fit: cover; border-radius: 5px; }
+.file-panel { width: min(32rem, 94vw); max-height: 85dvh; border: none; border-radius: 14px; overflow-wrap: anywhere; }
+.file-panel::backdrop { background: #081b1ba8; }
+.file-panel .btn, .file-card .btn { background: #e1f4ee; color: #125743; margin: .15rem; }
+.file-panel [role=alert] { color: #a32822; }
+.file-history { border-top: 1px solid var(--line); padding: .6rem 0; }
+.file-history small { display: block; color: var(--muted); }
 .term-input {
   flex: 1; min-width: 0; min-height: 38px; max-height: min(146px, calc(var(--app-height, 100dvh) * .2));
   resize: none; padding: 6px 10px; overflow-y: auto; background: #0b1716; border: 1px solid #365b54;

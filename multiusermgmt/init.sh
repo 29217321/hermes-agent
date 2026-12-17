@@ -701,7 +701,7 @@ remove_agent_containers() {
   info "their data under $root/users/ is no longer used; delete it with: podman unshare rm -rf ${root/#\~/$HOME}/users"
 }
 
-SERVICE_MODULES="fastapi, uvicorn, psycopg, psycopg_pool, podman, jwt, cryptography, acme"
+SERVICE_MODULES="fastapi, uvicorn, psycopg, psycopg_pool, podman, jwt, cryptography, acme, python_multipart, PIL, pypdf, defusedxml"
 modules_import() { (cd "$SERVER_DIR" && "$VENV/bin/python" -c "import $SERVICE_MODULES") >/dev/null 2>&1; }
 import_error() { (cd "$SERVER_DIR" && "$VENV/bin/python" -c "import $SERVICE_MODULES") 2>&1 | tail -n1 || true; }
 # A venv made while python3-venv was missing has bin/python but no pip: it must be made again.
@@ -1268,7 +1268,8 @@ SQL
              OR (table_name = 'platform_models' AND column_name IN ('id', 'token_ciphertext'))
              OR (table_name = 'agents' AND column_name IN ('selected_model_id', 'applied_config_version', 'config_sync_status',
                                                           'config_sync_at', 'config_sync_error'))
-             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 22 ]
+             OR (table_name = 'agent_attachments' AND column_name = 'expires_at')
+             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 23 ]
     }
     if schema_current; then ok "schema up to date"
     elif fix "create the tables (sql/01_schema.sql, safe to re-run)" apply_schema; then

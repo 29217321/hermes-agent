@@ -174,6 +174,21 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 CREATE INDEX IF NOT EXISTS agents_user_idx ON agents (user_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS agent_attachments (
+    id uuid PRIMARY KEY,
+    agent_id uuid NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    console_session integer NOT NULL,
+    original_name text NOT NULL,
+    mime_type text NOT NULL,
+    size_bytes integer NOT NULL CHECK (size_bytes > 0),
+    sha256 text NOT NULL,
+    status text NOT NULL CHECK (status IN ('pending','ready','attached','generated')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attachments_agent ON agent_attachments(agent_id,created_at);
+CREATE INDEX IF NOT EXISTS attachments_expiry ON agent_attachments(expires_at);
+
 -- Whitelisted Hermes config.yaml values (agent_settings.SETTINGS) and the agent's SOUL.md text, written
 -- into its profile (agent_runtime.PROFILE_SCRIPT).
 CREATE TABLE IF NOT EXISTS agent_settings (

@@ -230,6 +230,7 @@ class Viewer:
 @dataclass(eq=False)
 class TerminalSession:
     agent_id: uuid.UUID
+    generation: int = 0
     viewers: set[Viewer] = field(default_factory=set)
     scrollback: bytearray = field(default_factory=bytearray)
     cols: int = DEFAULT_COLS
@@ -313,7 +314,7 @@ class TerminalManager:
             session.viewers.discard(viewer)
             session.last_activity = time.monotonic()
 
-    async def write(self, agent_id: uuid.UUID, data: bytes) -> None:
+    async def write(self, agent_id: uuid.UUID, data: bytes, *, generation: int | None = None) -> None:
         """Input for the program; a program that ended is started again first (its conversation continues)."""
         session = self._sessions.get(agent_id)
         if session is None:
@@ -324,6 +325,8 @@ class TerminalManager:
             if not session.running:
                 await self._start(session)
                 session.broadcast({"type": "attached", "restarted": True, "cols": session.cols, "rows": session.rows})
+            if generation is not None and session.generation != generation:
+                raise InputRejected("对话已切换，请重新上传附件")
             session.writer.write(data)
             await session.writer.drain()
             session.last_activity = time.monotonic()
@@ -391,6 +394,7 @@ class TerminalManager:
             terminal_command(row["profile"], row["console_session"]), session.cols, session.rows)
         sock.setblocking(False)
         reader, writer = await asyncio.open_connection(sock=sock)
+        session.generation = row["console_session"]
         session.host, session.exec_id, session.writer = row["host"], exec_id, writer
         session.pump = asyncio.create_task(self._pump(session, reader, writer))
 

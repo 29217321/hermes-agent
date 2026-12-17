@@ -7,6 +7,7 @@ const statusLine = $("#status");
 const catalog = $("#models");
 const defaultModel = fields.default_model_id;
 const runtimeFields = ["memory_mb", "cpus", "pids", "timeout"];
+const storageFields = ["images_mb", "files_mb", "agent_mb", "user_mb", "draft_hours", "keep_days"];
 const toolsets = {
   web: "联网", search: "搜索", vision: "图像理解", image_gen: "图像生成", browser: "浏览器",
   terminal: "终端", file: "文件", code_execution: "代码执行", skills: "技能", memory: "记忆",
@@ -166,6 +167,9 @@ async function load() {
   refreshModels(data.default_model_id);
   for (const key of [...runtimeFields, "timezone", "approvals", "max_turns"]) fields[key].value = data[key];
   renderTools(data.disabled_toolsets);
+  fields.uploads.checked = data.storage.enabled;
+  fields.file_count.value = data.storage.count;
+  for (const key of storageFields) fields[key].value = data.storage[key];
   $("#updated").textContent = data.updated_at ? `V${data.config_version} · ${new Date(data.updated_at).toLocaleString()}` : "尚未发布";
   $("#welcome").hidden = true;
   $("#console").hidden = false;
@@ -268,6 +272,8 @@ form.onsubmit = async event => {
     disabled_toolsets: [...document.querySelectorAll("#tools input:checked")].map(input => input.value),
   };
   for (const key of runtimeFields) data[key] = fields[key].valueAsNumber;
+  data.storage = {enabled: fields.uploads.checked, count: fields.file_count.valueAsNumber};
+  for (const key of storageFields) data.storage[key] = fields[key].valueAsNumber;
   await runChange("正在保存并同步到智能体…", async () => {
     const result = await api("defaults", "PUT", data);
     for (const input of catalog.querySelectorAll("[data-field=api_token]")) input.value = "";

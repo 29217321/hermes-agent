@@ -35,6 +35,7 @@
         <small>HERMES AGENT</small>
         <button aria-controls="model" aria-current="page">模型管理</button>
         <button aria-controls="runtime">智能体运行环境配置</button>
+        <button aria-controls="storage">附件与存储管理</button>
         <button aria-controls="global">智能体全局配置</button>
         <button aria-controls="sync">配置同步</button>
       </nav>
@@ -88,6 +89,23 @@
               </div>
               <p>下方操作将已保存的资源限制部署到已有容器，可能中断正在运行的任务和对话。请先保存更改，并在低峰期操作。</p>
               <button type="button" id="deploy">部署到已有容器</button>
+            </article>
+          </section>
+          <section id="storage" hidden>
+            <h1>附件与存储管理</h1>
+            <article>
+              <label class="check"><input type="checkbox" name="uploads">允许上传、发送附件和导入生成文件</label>
+              <p>关闭后仍可下载或删除历史文件。图片需要模型支持图像理解，每次发送图片合计最多 30 MiB。</p>
+              <div class="grid">
+                <label>单张图片（MiB）<input name="images_mb" type="number" min="1" max="20" required></label>
+                <label>单份文档（MiB）<input name="files_mb" type="number" min="1" max="40" required></label>
+                <label>每条消息附件数<input name="file_count" type="number" min="1" max="10" required></label>
+                <label>每个智能体（MiB）<input name="agent_mb" type="number" min="1" max="1048576" required></label>
+                <label>每个用户（MiB）<input name="user_mb" type="number" min="1" max="1048576" required></label>
+                <label>未发送保留（小时）<input name="draft_hours" type="number" min="1" max="720" required></label>
+                <label>已发送及已导入保留（天）<input name="keep_days" type="number" min="1" max="365" required></label>
+              </div>
+              <p>保存后新附件使用新的期限，不改变历史文件的过期时间。配额仅统计平台管理的附件，不限制整个容器磁盘。</p>
             </article>
           </section>
           <section id="global" hidden>

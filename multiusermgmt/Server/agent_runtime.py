@@ -38,11 +38,13 @@ Every method is blocking; call it from a worker thread.
 from __future__ import annotations
 
 import codecs
+import io
 import json
 import logging
 import os
 import socket
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -352,6 +354,8 @@ def model_env(config: ModelConfig | None) -> dict[str, str]:
 
 class AgentRuntime(Protocol):
     """``host`` is a name from ``Settings.hosts()``; ``ContainerSpec.host`` says where a container lives."""
+
+    def profile_file(self, spec: ContainerSpec, profile: str, action: str, name: str, data: bytes = b"") -> bytes: ...
 
     @property
     def public_base_url(self) -> str: ...
@@ -706,6 +710,57 @@ class PodmanRuntime:
         config = next(h for h in self._settings.hosts() if h.name == host)
         if urlsplit(config.podman_url).scheme == "unix":
             Path(root).mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def profile_file(self, spec: ContainerSpec, profile: str, action: str, name: str, data: bytes = b"") -> bytes:
+        """Only transfer a fixed staging file, never unpack an archive in a user-controlled directory."""
+        if not profile.startswith("agent-") or "/" in profile:
+            raise ValueError("invalid profile")
+        data_root_of(spec)
+        install = self._settings.hermes_install
+        options = {"userns_mode": "keep-id"} if install else {"user": str(IMAGE_HERMES_UID)}
+        mounts = install.mounts() if install else []
+        mounts.append({"type": "bind", "source": spec.data_dir, "target": HELPER_ROOT, "read_only": False})
+        env = install.container_env() if install else {}
+        env["FILE_REQUEST"] = json.dumps([action, profile, name])
+        code = Path(__file__).with_name("profile_files.py").read_text(encoding="utf8")
+        if install:
+            env["MUM_HERMES_BOOT_PY"] = code
+            entry = ["/bin/sh", "-c", host_install.LAUNCHER]
+        else:
+            entry = ["python3", "-I", "-S", "-c", code]
+        with self._client(spec.host) as client:
+            helper = client.containers.create(
+                spec.image, entrypoint=entry, command=[], network_mode="none", environment=env, mounts=mounts,
+                security_opt=["no-new-privileges"], cap_drop=["ALL"], mem_limit=256 * 1024**2,
+                labels={"io.hermes.multiusermgmt.helper": "true"}, **options)
+            try:
+                if action == "put":
+                    archive = io.BytesIO()
+                    with tarfile.open(fileobj=archive, mode="w") as tar:
+                        item = tarfile.TarInfo("upload")
+                        item.size = len(data)
+                        tar.addfile(item, io.BytesIO(data))
+                    if not helper.put_archive("/tmp", archive.getvalue()):
+                        raise RuntimeUnavailable("cannot stage attachment")
+                helper.start()
+                if helper.wait() != 0:
+                    raise RuntimeUnavailable(f"attachment helper failed: {action}")
+                if action in ("delete", "put"):
+                    return b""
+                chunks, _ = helper.get_archive("/tmp/result")
+                try:
+                    with tarfile.open(fileobj=io.BytesIO(b"".join(chunks)), mode="r:*") as tar:
+                        item = next((entry for entry in tar if entry.isfile()), None)
+                        if not item or item.size > 40 * 1024**2:
+                            raise RuntimeUnavailable("invalid attachment response")
+                        stream = tar.extractfile(item)
+                        if stream is None:
+                            raise RuntimeUnavailable("missing attachment data")
+                        return stream.read()
+                except tarfile.TarError as exc:
+                    raise RuntimeUnavailable("invalid attachment archive") from exc
+            finally:
+                helper.remove(force=True)
 
     def _run_helper(self, client: PodmanClient, image: str, root: str | None, script: str, env: dict[str, str],
                     *, mounts: list[dict] | None = None, keep_id: bool = False) -> str:

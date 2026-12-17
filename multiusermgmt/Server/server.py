@@ -30,6 +30,7 @@ from psycopg_pool import AsyncConnectionPool
 
 import account_routes
 import agents_routes
+import attachments
 import auth_routes
 import connector_routes
 import console_routes
@@ -48,7 +49,7 @@ from secretbox import SecretBox
 logger = logging.getLogger("multiusermgmt")
 
 # style-src 'unsafe-inline': xterm.js sizes its cells with <style> elements; user data is never inserted as HTML.
-_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
+_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; "
         "connect-src 'self' {ws_origin}; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; "
         "base-uri 'none'; form-action 'self'")
 
@@ -67,8 +68,9 @@ async def _check_schema(pool: AsyncConnectionPool) -> None:
                  (table_name = 'agents' AND column_name IN ('applied_config_version', 'config_sync_status',
                                                             'config_sync_at', 'config_sync_error')) OR
                  (table_name = 'agent_connectors' AND column_name = 'secrets') OR
+                 (table_name = 'agent_attachments' AND column_name = 'expires_at') OR
                  (table_name = 'user_containers' AND column_name = 'container_name'))""")
-        current = (await cur.fetchone())["n"] == 16
+        current = (await cur.fetchone())["n"] == 17
     if not current:
         raise RuntimeError("the database tables are missing or do not match sql/01_schema.sql: "
                            "run ./init.sh (it offers to recreate them)")
@@ -90,9 +92,11 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
             await pool.close()
             raise
         app.state.pool = pool
+        app.state.file_slots = asyncio.Semaphore(3)
         app.state.http = http_client or httpx.AsyncClient(timeout=10, follow_redirects=False)
         # In the background: stopping revived containers can take a while and must not delay start-up.
         background = [asyncio.create_task(agents_routes.stop_paused_containers(pool, app.state.runtime)),
+                      asyncio.create_task(attachments.cleanup(pool, app.state.runtime)),
                       asyncio.create_task(agents_routes.finish_interrupted_deletes(pool, app.state.runtime)),
                       asyncio.create_task(placement.watch_hosts(app.state.runtime, settings, app.state.host_health))]
         try:
@@ -156,7 +160,7 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
         return {"status": "ok"}
 
     # connector_routes first: its /api/agents/connectors-schema would otherwise match /api/agents/{agent_id}.
-    for module in (auth_routes, sso, connector_routes, agents_routes, console_routes, account_routes, relay):
+    for module in (auth_routes, sso, connector_routes, agents_routes, console_routes, account_routes, relay, attachments):
         app.include_router(module.router)
 
     if settings.client_dir.is_dir():

@@ -8,6 +8,7 @@
 import { Terminal } from '../vendor/xterm/xterm.js';
 import { FitAddon } from '../vendor/xterm/addon-fit.js';
 import { api } from './api.js';
+import { attachments } from './attachments.js';
 import { h } from './dom.js';
 
 const RETRY_DELAYS = [1000, 2000, 5000, 10000, 20000];
@@ -25,6 +26,56 @@ const THEME = {
   black: '#0b1716', brightBlack: '#5d7d74', green: '#4fc49a', brightGreen: '#8ee6c4', yellow: '#e9b949',
   red: '#e2635a', blue: '#6fa8dc', cyan: '#7fd8b8', magenta: '#c391e6', white: '#d8ece5',
 };
+
+// Hermes redraws its composer in place with ANSI cursor movements. Leave the PTY and
+// xterm buffer intact so redraws, menu selection and scrollback keep their coordinates.
+function installChatView(term, screen, profile) {
+  const rows = screen.querySelector('.xterm-rows');
+  if (!rows || !profile) return;
+  const prefix = `${profile} ❯`;
+  const welcome = h('div', { class: 'term-welcome', hidden: true },
+    h('strong', {}, '欢迎使用您的云端智能体-唐狗'), h('span', {}, '我能帮您做什么？'));
+  screen.append(welcome);
+  let hidden = new Set();
+  term.onRender(() => {
+    const buffer = term.buffer.active;
+    const line = index => buffer.getLine(buffer.viewportY + index)?.translateToString(true).trim() ?? '';
+    const hide = new Set();
+    let empty = false;
+    const y = buffer.baseY + buffer.cursorY - buffer.viewportY;
+    if (buffer.type === 'normal' && y > 0 && y < term.rows) {
+      const prompt = line(y);
+      const top = line(y - 1);
+      const normal = prompt.startsWith(prefix);
+      const working = /^☤(?: ❯|$)/.test(prompt);
+      const menu = /^(?:⚠|✎|\?)(?: ❯|$)/.test(prompt);
+      const bottom = /^─+$/.test(line(y + 1));
+      const status = line(y + (bottom ? 2 : 1));
+      if ((normal || working || menu) && /^─{4,}(?: web-console(?:-\d+)? ─)?$/.test(top)
+          && /^☤\s/.test(status) && buffer.viewportY === buffer.baseY) {
+        hide.add(y - 1);
+        // Leave recalled history, typed choices and interactive prompts visible.
+        const idle = normal && buffer.cursorX <= prefix.length + 1;
+        if (idle || (working && /^☤(?: ❯)?$/.test(prompt))) hide.add(y);
+        if (bottom) hide.add(y + 1);
+        empty = idle && buffer.viewportY === buffer.baseY && /^─+(?: web-console(?:-\d+)? ─)?$/.test(top);
+        for (let i = y - 2; empty && i >= 0; i--) {
+          const text = line(i);
+          if (text && !/^⚠️?\s*update available$/i.test(text)) empty = false;
+        }
+        if (empty) for (let i = 0; i < y - 1; i++) if (line(i)) hide.add(i);
+      }
+    }
+    for (const i of hidden) {
+      if (!hide.has(i) && rows.children[i]) rows.children[i].style.visibility = '';
+    }
+    for (const i of hide) {
+      if (rows.children[i]) rows.children[i].style.visibility = 'hidden';
+    }
+    hidden = hide;
+    welcome.hidden = !empty;
+  });
+}
 
 export function consolePrefs(agent) {
   try {
@@ -133,6 +184,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     sendJson({ type: 'key', key });
   }
   function submit() {
+    if (files.submit(sendJson)) return;
     const text = input.value;
     if (!text.trim()) {
       sendKey('enter');  // an empty line confirms the highlighted choice of a menu
@@ -194,12 +246,20 @@ export function createTerminal(agent, { readOnly = false } = {}) {
       sentSize = `${message.cols}x${message.rows}`;
       refit();
     } else if (message.type === 'reset') {
+      files.reset();
       term.reset();
       showNotice('已开始新话题。之前的对话仍保存在智能体的历史中，长期记忆不受影响。', 'success');
     } else if (message.type === 'exited') {
       state.textContent = '已退出';
       local('[智能体程序已退出，按回车或发送内容即可重新启动，对话会接着之前的继续]');
+    } else if (message.type === 'submitted') {
+      files.reset();
+      input.value = '';
+      autosize();
+      term.scrollToBottom();
+      showNotice('');
     } else if (message.type === 'rejected') {
+      files.release();
       showNotice(message.message, 'warning');
     } else if (message.type === 'closed') {
       showNotice(message.reason, 'warning');
@@ -207,6 +267,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   }
 
   function onClose(event) {
+    files.release();
     ws = null;
     if (closed) return;
     if (FINAL_CLOSE.has(event.code)) {
@@ -300,13 +361,15 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   const element = h('section', { class: 'terminal', 'aria-label': `${agent.name} 交互窗口` },
     h('div', { class: 'term-bar' },
       h('span', { class: 'term-dots', 'aria-hidden': 'true' }, h('i', {}), h('i', {}), h('i', {})),
-      h('span', { class: 'term-title' }, `${agent.profile}@${agent.container_name}`), newChat, state),
+      h('span', { class: 'term-title' }, agent.name), newChat, state),
     screen, notice, keys, form);
+  const files = attachments(agent, element, form, input, showNotice);
 
   // xterm measures its cell size when opened: open once the element is in the page.
   requestAnimationFrame(() => {
     if (disposed) return;
     term.open(screen);
+    installChatView(term, screen, agent.profile);
     term.textarea.readOnly = true;
     term.textarea.tabIndex = -1;
     term.textarea.inputMode = 'none';
@@ -333,6 +396,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     },
     focus: () => { if (!form.hidden && !mobile.matches) input.focus({ preventScroll: true }); },
     dispose: () => {
+      files.reset();
       closed = true;
       disposed = true;
       clearTimeout(retryTimer);

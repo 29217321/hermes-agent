@@ -382,6 +382,96 @@ def test_model_config_key_must_be_32_bytes(key):
 MODEL = {"base_url": "https://llm.example.com/v1/", "model": "qwen-max", "api_token": "sk-secret-123456789"}
 
 
+def test_attachment_policy_and_expiry(env, admin_client):
+    import attachments
+
+    c, auth = env.client, register_and_verify(env)
+    admin_login(c)
+    config = {**DEFAULTS, "storage": {"agent_mb": 1, "user_mb": 1}}
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=config).status_code == 200
+    agent = c.post("/api/agents", json={"name": "first"}, headers=auth).json()
+    second = c.post("/api/agents", json={"name": "second"}, headers=auth).json()
+    url = f"/api/agents/{agent['id']}/attachments"
+    other = f"/api/agents/{second['id']}/attachments"
+    rejected = c.post(url, files={"file": ("test.png", b"image")}, headers=auth)
+    assert rejected.json()["detail"]["code"] == "no_vision"
+    body = {"file": ("note.txt", b"x" * (1024 * 1024))}
+    result = c.post(url, files=body, headers=auth)
+    assert result.status_code == 201
+    key = result.json()["id"]
+    assert c.delete(other + "/" + key, headers=auth).status_code == 404
+    assert c.post(other, files={"file": ("test.txt", b"x")}, headers=auth).status_code == 413
+    with psycopg.connect(env.database_url) as conn:
+        conn.execute("UPDATE agent_attachments SET expires_at=now()-interval '1 minute' WHERE id=%s", (key,))
+    assert c.get(url + "/" + key, headers=auth).status_code == 404
+    c.portal.call(attachments.remove_expired, c.app.state.pool, env.runtime)
+    assert not env.runtime.files
+    assert c.post(other, files={"file": ("test.txt", b"x")}, headers=auth).status_code == 201
+
+
+def test_console_attachments(env, admin_client, monkeypatch):
+    from PIL import Image
+
+    c, auth = env.client, register_and_verify(env)
+    admin_login(c)
+    config = {**DEFAULTS, "models": [{**FIRST, "supports_vision": True}, SECOND], "storage": {"count": 3}}
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=config).status_code == 200
+    agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
+    base = f"/api/agents/{agent['id']}"
+    url = base + "/attachments"
+    profile = env.runtime.profiles[agent["container_name"]][agent["profile"]]
+    assert "model.supports_vision=true" in profile["MUM_CONFIG_SET"]
+    image = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(image, "PNG")
+
+    def upload(name, data):
+        return c.post(url, files={"file": (name, data)}, headers=auth)
+
+    assert upload("bad.png", b"text").status_code == 422
+    assert upload("../test.txt", b"text").status_code == 422
+    files = [upload("picture.png", image.getvalue()), upload("second.png", image.getvalue()),
+             upload("note.txt", b"visible in relay")]
+    assert [r.status_code for r in files] == [201] * 3
+    ids = [r.json()["id"] for r in files]
+    assert c.get(url, headers=auth).json()["limits"]["count"] == 3
+    other = register_and_verify(env, "other@example.com")
+    assert c.get(url + "/" + ids[0], headers=other).status_code == 404
+    assert c.get(url + "/" + ids[0], headers=auth).content == image.getvalue()
+    ticket = c.post(base + "/console/ticket", headers=auth).json()["ticket"]
+    with c.websocket_connect(base + "/console/terminal?ticket=" + ticket, headers={"origin": "https://testserver"}) as ws:
+        _read_until(ws, lambda out, ev: ev)
+        for text, selected, expected in [("/model", ids, "rejected"), ("", ids * 2, "rejected"),
+                                         ("", ids, "submitted"), ("", ids, "rejected")]:
+            ws.send_json({"type": "line", "text": text, "attachment_ids": selected})
+            _, events = _read_until(ws, lambda out, ev: ev)
+            assert events[0]["type"] == expected, events
+
+    async def send(request, **kwargs):
+        parts = json.loads(request.content)["messages"][0]["content"]
+        assert sum(p["type"] == "image_url" for p in parts) == 2
+        assert any("visible in relay" in p.get("text", "") for p in parts)
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=b"data: [DONE]\n\n")
+
+    monkeypatch.setattr(env.http, "send", send)
+    received = env.runtime.terminals[0].received
+    wait_until(lambda: received.endswith(b"\x1b[201~\r"))
+    submitted = received.decode().removeprefix("\x1b[200~").removesuffix("\x1b[201~\r")
+    assert "visible in relay" not in submitted and "note.txt" in submitted
+    body = {"model": profile["MUM_MODEL_NAME"], "stream": True,
+            "messages": [{"role": "user", "content": submitted}]}
+    headers = {"Authorization": "Bearer " + profile["MUM_MODEL_TOKEN"]}
+    assert c.post("/api/relay/v1/chat/completions", headers=headers, json=body).status_code == 200
+    assert c.post(base + "/console/new-session", headers=auth).status_code == 200
+    assert c.post("/api/relay/v1/chat/completions", headers=headers, json=body).status_code == 422
+    assert c.delete(url + "/" + ids[0], headers=auth).status_code == 204
+    assert len(env.runtime.files) == 2
+    assert c.get(url + "/exports", headers=auth).json() == ["report.txt"]
+    assert c.post(url + "?export=../config.yaml", headers=auth).status_code == 422
+    result = c.post(url + "?export=report.txt", headers=auth).json()
+    assert result["status"] == "generated"
+    assert c.get(url + "/" + result["id"], headers=auth).content == b"report"
+
+
 def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_client, monkeypatch, caplog):
     c, auth = env.client, register_and_verify(env)
     admin_login(c)

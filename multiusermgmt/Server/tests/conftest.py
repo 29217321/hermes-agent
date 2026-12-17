@@ -60,6 +60,20 @@ class FakeTerminalProgram(threading.Thread):
 class FakeRuntime:
     public_base_url = "https://testserver/AgentService"
 
+    def profile_file(self, spec, profile, action, name, data=b""):
+        key = (spec.host, spec.container_name, profile, name)
+        if action == "put":
+            self.files[key] = data
+        elif action == "delete":
+            self.files.pop(key, None)
+        elif action == "list":
+            return json.dumps(["report.txt"]).encode()
+        elif action == "export":
+            return b"report"
+        else:
+            return self.files[key]
+        return b""
+
     def publish_policy(self, spec):
         self.policy = spec.policy
 
@@ -69,6 +83,7 @@ class FakeRuntime:
     """Podman stand-in: one container per user (by name), the agents' profiles in it."""
 
     def __init__(self) -> None:
+        self.files = {}
         self.hosts: dict[str, str] = {}  # container name -> host it was created on
         self.down: set[str] = set()      # hosts whose Podman is unreachable
         self.containers: dict[str, ContainerInfo] = {}

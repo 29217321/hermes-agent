@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+import attachments
 from agent_runtime import RuntimeUnavailable
 from agents_routes import has_model
 from config import Settings
@@ -139,7 +140,7 @@ async def console_terminal(websocket: WebSocket, agent_id: uuid.UUID, ticket: st
         await websocket.close(code=CLOSE_RUNTIME, reason="runtime unavailable")
         return
     tasks = [asyncio.create_task(_to_browser(websocket, viewer)),
-             asyncio.create_task(_from_browser(websocket, viewer, terminals, agent_id))]
+             asyncio.create_task(_from_browser(websocket, viewer, terminals, agent_id, user_id))]
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
@@ -162,7 +163,8 @@ async def _to_browser(websocket: WebSocket, viewer: Viewer) -> None:
             await websocket.send_json(item)
 
 
-async def _from_browser(websocket: WebSocket, viewer: Viewer, terminals: TerminalManager, agent_id: uuid.UUID) -> None:
+async def _from_browser(websocket: WebSocket, viewer: Viewer, terminals: TerminalManager,
+                        agent_id: uuid.UUID, user_id: uuid.UUID) -> None:
     while True:
         text = await websocket.receive_text()
         if len(text.encode()) > MAX_MESSAGE_BYTES:
@@ -171,7 +173,11 @@ async def _from_browser(websocket: WebSocket, viewer: Viewer, terminals: Termina
         try:
             message = json.loads(text)
             kind = message.get("type") if isinstance(message, dict) else None
-            if kind == "line":
+            if kind == "line" and "attachment_ids" in message:
+                await attachments.submit(websocket.app.state.pool, terminals, agent_id, user_id,
+                                         message.get("text", ""), message["attachment_ids"])
+                viewer.send({"type": "submitted", "attachment_ids": message["attachment_ids"]})
+            elif kind == "line":
                 await terminals.write(agent_id, line_input(message.get("text")))
             elif kind == "key":
                 await terminals.write(agent_id, key_input(message.get("key")))

@@ -134,6 +134,7 @@ async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, box: Secr
     if selected:
         length = agent["capabilities"]["context_length"]
         settings.append(f"model.context_length={length}")
+        settings.append("model.supports_vision=" + str(agent["capabilities"]["supports_vision"]).lower())
     if env.get("MUM_CONFIG_SET"):
         settings.append(env["MUM_CONFIG_SET"])
     env["MUM_CONFIG_SET"] = "\n".join(settings)

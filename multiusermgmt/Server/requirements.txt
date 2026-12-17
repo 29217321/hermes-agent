@@ -9,3 +9,7 @@ podman>=5.0,<6
 cryptography>=42,<52
 # Built-in HTTPS: automatic Let's Encrypt certificates (TLS_MODE=acme).
 acme>=3,<6
+python-multipart>=0.0.22,<1
+Pillow>=12.2,<13
+pypdf>=6.10,<7
+defusedxml>=0.7,<1

@@ -9,6 +9,7 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
+import attachments
 from deps import CurrentUserDep, PoolDep, SecretBoxDep, api_error
 from policy import alias
 
@@ -65,6 +66,7 @@ async def completions(request: Request, pool: PoolDep, box: SecretBoxDep, payloa
         raise api_error(403, "model_unavailable", "模型不可用或已切换，请重新启动对话")
     if not isinstance(payload.get("messages"), list):
         raise api_error(422, "invalid_messages", "缺少消息列表")
+    await attachments.expand(pool, request.app.state, agent_id, payload["messages"])
     if not row["attributes"]["supports_tools"]:
         for field in ("tools", "tool_choice", "parallel_tool_calls"):
             payload.pop(field, None)

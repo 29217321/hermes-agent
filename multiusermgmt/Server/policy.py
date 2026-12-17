@@ -40,7 +40,20 @@ class CatalogEntry(ModelConfigIn):
         return self
 
 
+class Storage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = True
+    images_mb: int = Field(10, ge=1, le=20)
+    files_mb: int = Field(20, ge=1, le=40)
+    agent_mb: int = Field(500, ge=1, le=1048576)
+    user_mb: int = Field(2048, ge=1, le=1048576)
+    count: int = Field(5, ge=1, le=10)
+    draft_hours: int = Field(24, ge=1, le=720)
+    keep_days: int = Field(30, ge=1, le=365)
+
+
 class Policy(BaseModel):
+    storage: Storage = Field(default_factory=Storage)
     model_config = ConfigDict(extra="forbid")
     config_version: int = Field(default=0, ge=0)
     models: list[CatalogEntry] = Field(default_factory=list, max_length=100)

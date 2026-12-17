@@ -63,17 +63,32 @@ export function refreshSession() {
   return refreshing;
 }
 
-async function send(path, { method = 'GET', body, signal } = {}, retry = true) {
+function upload(path, headers, body, signal, progress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', path);
+    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = e => { if (e.lengthComputable) progress(Math.round(e.loaded * 100 / e.total)); };
+    xhr.onload = () => resolve(new Response(xhr.responseText, { status: xhr.status }));
+    xhr.onerror = () => reject(new Error('上传失败，请检查网络'));
+    xhr.onabort = () => reject(new DOMException('已取消', 'AbortError'));
+    signal?.throwIfAborted();
+    signal?.addEventListener('abort', () => xhr.abort(), { once: true });
+    xhr.send(body);
+  });
+}
+
+async function send(path, { method = 'GET', body, signal, progress } = {}, retry = true) {
   const headers = {};
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (body !== undefined && !progress) headers['Content-Type'] = 'application/json';
   if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
-  const response = await fetch(path, {
+  const response = progress ? await upload(path, headers, body, signal, progress) : await fetch(path, {
     method, headers, signal, credentials: 'same-origin',
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   // An expired access token: refresh once and replay; if that fails, the session is over.
   if (response.status === 401 && retry && accessToken !== null) {
-    if (await refreshSession()) return send(path, { method, body, signal }, false);
+    if (await refreshSession()) return send(path, { method, body, signal, progress }, false);
     forget();
     signedOutListeners.forEach((listener) => listener());
   }
@@ -83,6 +98,7 @@ async function send(path, { method = 'GET', body, signal } = {}, retry = true) {
 export async function api(path, options) {
   const response = await send(path, options);
   if (!response.ok) throw await toError(response);
+  if (options?.download) return response.blob();
   return response.status === 204 ? null : response.json();
 }
 
