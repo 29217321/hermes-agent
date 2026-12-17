@@ -128,9 +128,15 @@ async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, box: Secr
         if not (agent["capabilities"] or {}).get("supports_reasoning"):
             values.pop("agent.reasoning_effort", None)
     env = {**model_env(model), **settings_env(values, soul)}
+    # Hermes checks the raw profile (not Managed Scope) for an explicit, current answer.
+    settings = ["telemetry.shared_metrics.enabled=false", "telemetry.shared_metrics.send=false",
+                "telemetry.shared_metrics.offer_version=2"]
     if selected:
         length = agent["capabilities"]["context_length"]
-        env["MUM_CONFIG_SET"] = f"model.context_length={length}\n" + env.get("MUM_CONFIG_SET", "")
+        settings.append(f"model.context_length={length}")
+    if env.get("MUM_CONFIG_SET"):
+        settings.append(env["MUM_CONFIG_SET"])
+    env["MUM_CONFIG_SET"] = "\n".join(settings)
     await run_in_threadpool(runtime.configure_profile, agent["host"], agent["container_name"], agent["profile"], env)
     await conn.execute("""UPDATE agents SET applied_config_version=%s, config_sync_status='applied',
                           config_sync_at=clock_timestamp(), config_sync_error=NULL WHERE id=%s""",

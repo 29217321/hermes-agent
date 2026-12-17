@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import io
 import json
@@ -381,7 +382,7 @@ def test_model_config_key_must_be_32_bytes(key):
 MODEL = {"base_url": "https://llm.example.com/v1/", "model": "qwen-max", "api_token": "sk-secret-123456789"}
 
 
-def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_client, monkeypatch):
+def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_client, monkeypatch, caplog):
     c, auth = env.client, register_and_verify(env)
     admin_login(c)
     assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).status_code == 200
@@ -390,6 +391,7 @@ def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_
     assert len(catalog.json()["models"]) == 2 and "base_url" not in catalog.text
     agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
     profile = env.runtime.profiles[agent["container_name"]][agent["profile"]]
+    assert "model.context_length=65536" in profile["MUM_CONFIG_SET"].splitlines()
     for data in (catalog.text, str(agent), str(profile), str(env.runtime.policy)):
         assert MODEL["api_token"] not in data and "llm.example.com" not in data
     with psycopg.connect(env.database_url) as conn:
@@ -404,6 +406,8 @@ def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_
         assert data["model"] == MODEL["model"]
         if data.get("stream"):
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=b"data: [DONE]\n\n")
+        if data["messages"]:
+            return httpx.Response(400, json={"error": {"code": "context_length_exceeded", "message": MODEL["api_token"]}})
         return httpx.Response(400, json={"error": MODEL["api_token"]})
 
     monkeypatch.setattr(env.http, "send", send)
@@ -415,6 +419,11 @@ def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_
     assert c.post(url, json=body, headers=headers).text == "data: [DONE]\n\n"
     failed = c.post(url, json={**body, "stream": False}, headers=headers)
     assert failed.status_code == 502 and MODEL["api_token"] not in failed.text
+    overflow = c.post(url, json={**body, "stream": False, "messages": [{"role": "user", "content": "private-text"}]},
+                      headers=headers)
+    assert overflow.status_code == 400 and overflow.json()["detail"]["code"] == "context_length_exceeded"
+    assert "upstream_status=400 context_overflow=True" in caplog.text
+    assert MODEL["api_token"] not in overflow.text + caplog.text and "private-text" not in caplog.text
     c.post(f"/api/agents/{agent['id']}/pause", headers=auth)
     assert c.post(url, json=body, headers=headers).status_code == 403
 
@@ -614,14 +623,16 @@ def test_agent_settings_api_writes_the_profile_and_new_sessions_reach_the_consol
     agent = c.post("/api/agents", json={"name": "a", "settings": {"agent.max_turns": 50}, "soul": "你是小唐"},
                    headers=auth).json()
     url, name, profile = f"/api/agents/{agent['id']}/settings", agent["container_name"], agent["profile"]
-    assert env.runtime.profiles[name][profile] == {"MUM_CONFIG_SET": "agent.max_turns=50", "MUM_SOUL": "你是小唐"}
+    consent = ("telemetry.shared_metrics.enabled=false\ntelemetry.shared_metrics.send=false\n"
+               "telemetry.shared_metrics.offer_version=2")
+    assert env.runtime.profiles[name][profile] == {"MUM_CONFIG_SET": consent + "\nagent.max_turns=50", "MUM_SOUL": "你是小唐"}
 
     assert c.put(url, json={"settings": {"approvals.single_query_mode": "approve"}}, headers=auth).status_code == 422
     saved = c.put(url, json={"settings": {"timezone": "UTC"}, "new_session": True},
                   headers=auth).json()
     assert (saved["settings"], saved["soul"], saved["applied"], saved["console_session"]) == (
         {"timezone": "UTC"}, None, True, 1)
-    assert env.runtime.profiles[name][profile] == {"MUM_CONFIG_SET": "timezone=UTC"}
+    assert env.runtime.profiles[name][profile] == {"MUM_CONFIG_SET": consent + "\ntimezone=UTC"}
     c.post(f"/api/agents/{agent['id']}/messages", json={"text": "hi"}, headers=auth)
     assert env.runtime.commands[-1][1] == hermes_console_command(profile, "hi", 1)
     assert "--continue=web-console-1" in env.runtime.commands[-1][1]
@@ -633,7 +644,7 @@ def test_agent_settings_api_writes_the_profile_and_new_sessions_reach_the_consol
     assert c.get(url, headers=other).status_code == 404 and c.put(url, json={}, headers=other).status_code == 404
 
     cleared = c.delete(url, headers=auth).json()
-    assert cleared["settings"] == {} and env.runtime.profiles[name][profile] == {}
+    assert cleared["settings"] == {} and env.runtime.profiles[name][profile] == {"MUM_CONFIG_SET": consent}
     assert c.get(url, headers=auth).json()["updated_at"] is None
 
 
@@ -664,7 +675,8 @@ def test_console_input_passes_text_and_menu_keys_but_not_hermes_commands():
             line_input(refused)
     assert line_input("fix the bug! then 1/2 of it") == b"\x1b[200~fix the bug! then 1/2 of it\x1b[201~\r"
     assert [key_input(k) for k in ("enter", "up", "interrupt", "3")] == [b"\r", b"\x1b[A", b"\x03", b"3"]
-    for refused in ("tab", "ctrl-a", "/", "0", None):
+    assert [key_input(k) for k in ("space", "0")] == [b" ", b"0"]
+    for refused in ("tab", "ctrl-a", "/", "left", "right", "backspace", None):
         with pytest.raises(InputRejected):
             key_input(refused)
     assert clamp_size(9999, 1) == (500, 5)
@@ -686,6 +698,35 @@ def _read_until(ws, done, limit=100):
         if done(bytes(output), events):
             return bytes(output), events
     raise AssertionError(f"not seen: {bytes(output)!r} {events}")
+
+
+@pytest.mark.parametrize("banner", [
+    "██╗  ██╗███████╗\r\n╭── Hermes Agent v1 ──╮\r\n│ Available Tools │\r\n╰────╯\r\n",
+    "╔════╗\r\n║ ☤ NOUS HERMES ║\r\n║ Hermes Agent v1 ║\r\n╚════╝\r\n  ● tanggou-abc · 20 tools\r\n",
+])
+def test_console_startup_output(banner):
+    from terminal_sessions import StartupOutput
+
+    async def run():
+        startup = StartupOutput()
+        reader = asyncio.StreamReader()
+        empty = "Session local-abcdef found but has no messages. Starting fresh.\r\n"
+        history = "\x1b[33mWarning: approval required\x1b[0m\r\n历史对话\r\n"
+        welcome = ("Welcome to Hermes Agent! Type your message\r\nor /help for commands.\r\n"
+                   "\x1b[2;33m✦ Tip: Try this\x1b[0m\r\n\x1b[2;33mon mobile\x1b[0m\r\n")
+        data = ("\r\n\x1b[2J\x1b[H" + banner + history + empty + welcome + "❯ ").encode()
+        task = asyncio.create_task(startup.read(reader))
+        for offset in range(0, len(data), 7):
+            reader.feed_data(data[offset:offset+7])
+            await asyncio.sleep(0)
+        assert await asyncio.wait_for(task, 1) == (history + "❯ ").encode()
+        reply = "☤ Hermes\r\n✦ Tip: part of the reply\r\n你好"
+        reader.feed_data((empty + reply).encode())
+        reader.feed_eof()
+        assert await startup.read(reader) == reply.encode()
+        assert StartupOutput().filter(b"Error: cannot start") == b"Error: cannot start"
+
+    asyncio.run(run())
 
 
 def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin_client):
@@ -765,7 +806,7 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin
 
 ADMIN = "https://testserver/ManagementConsole/api/"
 ADMIN_HEADERS = {"Origin": "https://testserver", "X-Management": "1"}
-FIRST = {**MODEL, "id": "ab18405d-0c87-41dd-be29-ff9027000031", "name": "Test", "version": "1"}
+FIRST = {**MODEL, "id": "ab18405d-0c87-41dd-be29-ff9027000031", "name": "Test", "version": "1", "context_length": 65536}
 SECOND = {**FIRST, "id": "a018405d-0c87-41dd-be29-ff9027000032", "version": "2", "model": "other"}
 DEFAULTS = {"models": [FIRST, SECOND], "default_model_id": FIRST["id"], "timezone": "Asia/Shanghai",
             "approvals": "manual", "config_version": 0}
@@ -866,6 +907,17 @@ def test_config_sync_versions_retry_and_resume(env, admin_client):
     for item in report["items"]:
         assert item["applied_config_version"] == 2 and item["config_sync_error"] is None
         assert "timezone=UTC" in env.runtime.profiles[first["container_name"]][item["profile"]]["MUM_CONFIG_SET"]
+
+
+@pytest.mark.parametrize("model,window", [("", 1_000_000), ("other", 32768)])
+def test_prompt_model_only_presets_qwen_window(monkeypatch, model, window):
+    import policy_setup
+
+    answers = iter(["", "", model, MODEL["base_url"], "", "", "", *(["32768"] if model else []), "", "", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    monkeypatch.setattr(policy_setup, "token", lambda: MODEL["api_token"])
+    entry = policy_setup.prompt_model()
+    assert (entry["model"], entry["context_length"]) == (model or "qwen4-max", window)
 
 
 def test_policy_installation_publish_and_disabled_models(env, admin_client, monkeypatch):

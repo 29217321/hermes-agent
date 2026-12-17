@@ -40,6 +40,8 @@ function trackViewport() {
   if (!viewport) return;
   const update = () => {
     document.documentElement.style.setProperty('--app-height', `${Math.round(viewport.height)}px`);
+    document.documentElement.classList.toggle('short-viewport', viewport.height < 600);
+    document.documentElement.classList.toggle('tiny-viewport', viewport.height < 350);
     if (viewport.offsetTop) window.scrollTo(0, 0);
   };
   viewport.addEventListener('resize', update);

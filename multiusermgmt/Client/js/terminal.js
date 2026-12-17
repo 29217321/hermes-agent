@@ -3,7 +3,7 @@
 // reloading it or losing the network leaves the program and its task running; reattaching replays the
 // recent output, then follows live. Typed text goes through the input line at the bottom of the terminal
 // (each line is checked by the server before Hermes sees it, so raw keystrokes never reach Hermes); only a few
-// keys pass directly (Enter, ↑/↓, Esc, Ctrl-C, digits) for Hermes' menus and for stopping a task.
+// keys pass directly (Enter, ↑/↓, Space, Esc, digits) for Hermes' menus.
 
 import { Terminal } from '../vendor/xterm/xterm.js';
 import { FitAddon } from '../vendor/xterm/addon-fit.js';
@@ -20,24 +20,35 @@ const CLOSE_REASONS = {
   4503: '与智能体的连接中断，正在重新连接…',
 };
 const FINAL_CLOSE = new Set([4403, 4409, 4412]);
-// What a key typed in the terminal sends; everything else typed there moves to the input line.
-const TERMINAL_KEYS = {
-  '\r': 'enter', '\x1b[A': 'up', '\x1bOA': 'up', '\x1b[B': 'down', '\x1bOB': 'down', '\x1b': 'esc', '\x03': 'interrupt',
-};
 const THEME = {
-  background: '#0b1716', foreground: '#d8ece5', cursor: '#7fd8b8', selectionBackground: '#2d4a43',
+  background: '#0b1716', foreground: '#d8ece5', cursor: 'transparent', selectionBackground: '#2d4a43',
   black: '#0b1716', brightBlack: '#5d7d74', green: '#4fc49a', brightGreen: '#8ee6c4', yellow: '#e9b949',
   red: '#e2635a', blue: '#6fa8dc', cyan: '#7fd8b8', magenta: '#c391e6', white: '#d8ece5',
 };
 
-export function createTerminal(agent, { readOnly = false, showKeys = false } = {}) {
+export function consolePrefs(agent) {
+  try {
+    return {
+      layout: agent.show_console_keys ? 'open' : localStorage.getItem(`console:${agent.id}:layout`) || 'auto',
+      follow: localStorage.getItem(`console:${agent.id}:follow`) !== 'off',
+    };
+  } catch (error) {
+    if (error.name !== 'SecurityError') throw error;
+    console.warn('浏览器已禁用本地存储，无法读取控制台偏好。');
+    return { layout: agent.show_console_keys ? 'open' : 'auto', follow: true };
+  }
+}
+
+export function createTerminal(agent, { readOnly = false } = {}) {
+  const mobile = window.matchMedia('(max-width: 760px)');
+  let prefs = consolePrefs(agent);
   let ws = null;
   let closed = false;
   let disposed = false;
   let connecting = false;
   let retries = 0;
   let retryTimer = null;
-  let fitTimer = null;
+  let fitFrame = null;
   let sentSize = '';
 
   const screen = h('div', { class: 'term-screen' });
@@ -55,29 +66,52 @@ export function createTerminal(agent, { readOnly = false, showKeys = false } = {
   // Always shown: the obvious way to submit, also where Enter on a soft keyboard only adds a line break.
   const send = h('button', { class: 'btn btn-primary btn-small term-send', type: 'submit',
     title: '发送（Enter）；输入为空时相当于按回车，确认菜单中的当前选项' }, '发送');
-  const form = h('form', { class: 'term-inputline' }, h('span', { class: 'term-prompt', 'aria-hidden': 'true' }, '❯'), input, send);
-  // Optional (配置智能体 → 控制台窗口): moving through and answering Hermes' menus without a keyboard.
+  const form = h('form', { class: 'term-inputline' }, input, send);
   const keyButton = (label, key, title) => h('button', {
-    class: 'term-key', type: 'button', title, onClick: () => { sendKey(key); input.focus(); },
+    class: 'term-key', type: 'button', title, onClick: () => sendKey(key),
   }, label);
-  const keys = h('div', { class: 'term-keys', role: 'toolbar', 'aria-label': '终端按键' },
+  const digits = h('div', { class: 'term-digits', hidden: true },
+    [...'1234567890'].map(n => keyButton(n, n, `发送按键 ${n}`)));
+  const numbers = h('button', { class: 'term-key', type: 'button', 'aria-expanded': 'false',
+    onClick: () => {
+      digits.hidden = !digits.hidden;
+      numbers.setAttribute('aria-expanded', String(!digits.hidden));
+      if (!digits.hidden) keys.scrollLeft = keys.scrollWidth;
+    } }, '123');
+  const controls = h('div', { class: 'term-controls' },
     keyButton('↑', 'up', '上一个选项 / 上一条输入'), keyButton('↓', 'down', '下一个选项 / 下一条输入'),
-    keyButton('确认', 'enter', '选定当前选项（回车）'), keyButton('取消', 'esc', '取消当前选择（Esc）'));
-  keys.hidden = !showKeys;
-  // Ctrl+C for the current task only; the agent stays running (unlike 暂停, which stops the whole agent).
-  const stopTask = h('button', {
-    class: 'term-bar-btn', type: 'button',
-    title: '停止智能体正在执行的这一个任务（相当于 Ctrl+C）。智能体本身继续运行，可以接着交代新任务；“暂停”则会停止整个智能体。',
-    onClick: () => sendKey('interrupt'),
-  }, '停止任务');
+    keyButton('空格', 'space', '切换勾选'), keyButton('确认', 'enter', '确认（Enter）'),
+    keyButton('取消', 'esc', '取消（Esc）'), numbers);
+  const toggle = h('button', { class: 'term-key', type: 'button',
+    onClick: () => expandKeys(controls.hidden) }, '功能键');
+  const latest = h('button', { class: 'term-key term-latest', type: 'button', hidden: true,
+    onClick: () => term.scrollToBottom() }, '↓ 最新');
+  const keys = h('div', { class: 'term-keys', role: 'group', 'aria-label': '终端按键' },
+    toggle, controls, latest, digits);
+  function expandKeys(open) {
+    toggle.setAttribute('aria-expanded', String(open));
+    controls.hidden = !open;
+    digits.hidden = true;
+    numbers.setAttribute('aria-expanded', 'false');
+  }
+  function applyLayout() {
+    expandKeys(prefs.layout === 'open' || (prefs.layout === 'auto' && !mobile.matches));
+  }
+  applyLayout();
 
   const term = new Terminal({
-    cursorBlink: true, scrollback: 10000, convertEol: false, allowProposedApi: false, theme: THEME,
-    fontSize: window.matchMedia('(max-width: 760px)').matches ? 13 : 14,
+    disableStdin: true, cursorBlink: false, cursorInactiveStyle: 'none', altClickMovesCursor: false,
+    scrollback: 10000, convertEol: false, allowProposedApi: false, theme: THEME,
+    fontSize: mobile.matches ? 13 : 14,
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", "Microsoft YaHei Mono", monospace',
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
+  function updateLatest() {
+    const buffer = term.buffer.active;
+    latest.hidden = buffer.viewportY >= buffer.baseY;
+  }
+  term.onScroll(updateLatest);
 
   const showNotice = (text, tone = 'info') => {
     notice.textContent = text;
@@ -104,56 +138,49 @@ export function createTerminal(agent, { readOnly = false, showKeys = false } = {
       sendKey('enter');  // an empty line confirms the highlighted choice of a menu
       return;
     }
-    if (/^\s*[1-9]\s*$/.test(text)) {
-      // A menu choice by its number (phones have no key bar by default).
-      if (sendJson({ type: 'key', key: text.trim() })) { input.value = ''; autosize(); }
-      return;
-    }
     if (sendJson({ type: 'line', text })) {
+      term.scrollToBottom();
       input.value = '';
       autosize();
       showNotice('');
     }
   }
 
-  term.onData((data) => {
-    const key = TERMINAL_KEYS[data] ?? (/^[1-9]$/.test(data) ? data : null);
-    if (key) {
-      sendJson({ type: 'key', key });
-      return;
-    }
-    if (data.startsWith('\x1b')) return;  // other keys (←, →, F1, …) are not passed on
-    // Text typed or pasted in the terminal goes to the input line, where it is sent as a checked line.
-    const text = data.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, '');
-    if (!text || form.hidden) return;
-    input.value += text;
-    autosize();
-    input.focus();
-  });
-  // The input line is where typing goes: a click on the terminal (not a text selection) moves there.
-  screen.addEventListener('mouseup', () => { if (!term.hasSelection() && !form.hidden) input.focus(); });
-
   // ---------- size ----------
   function refit() {
-    clearTimeout(fitTimer);
-    fitTimer = setTimeout(() => {
+    if (disposed || fitFrame !== null) return;
+    fitFrame = requestAnimationFrame(() => {
+      fitFrame = null;
       if (!screen.isConnected || !screen.clientWidth || !screen.clientHeight) return;
       fit.fit();
+      updateLatest();
       const size = `${term.cols}x${term.rows}`;
       if (size !== sentSize && ws?.readyState === WebSocket.OPEN) {
         sentSize = size;
         ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
       }
-    }, 120);
+    });
   }
   const resizeObserver = new ResizeObserver(refit);
-  const onViewport = () => refit();
+  const onViewport = () => { autosize(); refit(); };
+  const onBreakpoint = () => {
+    term.options.fontSize = mobile.matches ? 13 : 14;
+    applyLayout();
+    onViewport();
+  };
   const onVisible = () => { if (document.visibilityState === 'visible') { refit(); if (!ws && !closed) connect(); } };
 
   // ---------- connection ----------
   function onMessage(event) {
     if (typeof event.data !== 'string') {
-      term.write(new Uint8Array(event.data));
+      // xterm follows output only at the bottom. When pinned, retain the current row even there.
+      const buffer = term.buffer.active;
+      const pinned = !prefs.follow && buffer.viewportY === buffer.baseY ? buffer.viewportY : null;
+      term.write(new Uint8Array(event.data), () => {
+        if (disposed) return;
+        if (pinned !== null && buffer.viewportY === buffer.baseY) term.scrollToLine(pinned);
+        updateLatest();
+      });
       return;
     }
     let message;
@@ -224,7 +251,8 @@ export function createTerminal(agent, { readOnly = false, showKeys = false } = {
   // ---------- input line ----------
   function autosize() {
     input.style.height = 'auto';
-    input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
+    input.style.height = `${input.scrollHeight + input.offsetHeight - input.clientHeight}px`;
+    refit();
   }
   form.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -233,14 +261,14 @@ export function createTerminal(agent, { readOnly = false, showKeys = false } = {
   input.addEventListener('input', autosize);
   input.addEventListener('keydown', (event) => {
     // isComposing: Enter that confirms a Chinese IME candidate must not send the message.
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
-      submit();
+      if (!event.repeat) submit();
     } else if (!input.value && ['ArrowUp', 'ArrowDown', 'Escape'].includes(event.key)) {
       // On an empty input line the arrows and Esc work Hermes' menus and input history.
       event.preventDefault();
       sendKey({ ArrowUp: 'up', ArrowDown: 'down', Escape: 'esc' }[event.key]);
-      input.focus();
     }
   });
   newChat.addEventListener('click', startNewSession);
@@ -265,7 +293,6 @@ export function createTerminal(agent, { readOnly = false, showKeys = false } = {
     form.hidden = true;
     keys.hidden = true;
     newChat.hidden = true;
-    stopTask.hidden = true;
     state.textContent = label;
     if (message) showNotice(message, 'info');
   }
@@ -273,13 +300,17 @@ export function createTerminal(agent, { readOnly = false, showKeys = false } = {
   const element = h('section', { class: 'terminal', 'aria-label': `${agent.name} 交互窗口` },
     h('div', { class: 'term-bar' },
       h('span', { class: 'term-dots', 'aria-hidden': 'true' }, h('i', {}), h('i', {}), h('i', {})),
-      h('span', { class: 'term-title' }, `${agent.profile}@${agent.container_name}`), stopTask, newChat, state),
+      h('span', { class: 'term-title' }, `${agent.profile}@${agent.container_name}`), newChat, state),
     screen, notice, keys, form);
 
   // xterm measures its cell size when opened: open once the element is in the page.
   requestAnimationFrame(() => {
     if (disposed) return;
     term.open(screen);
+    term.textarea.readOnly = true;
+    term.textarea.tabIndex = -1;
+    term.textarea.inputMode = 'none';
+    mobile.addEventListener('change', onBreakpoint);
     refit();
     resizeObserver.observe(screen);
     window.visualViewport?.addEventListener('resize', onViewport);
@@ -294,13 +325,19 @@ export function createTerminal(agent, { readOnly = false, showKeys = false } = {
     element,
     lock,
     startNewSession,
-    setShowKeys: (show) => { keys.hidden = !show || form.hidden; refit(); },
-    focus: () => { if (!form.hidden) input.focus(); },
+    setPrefs: (next) => {
+      prefs = next;
+      applyLayout();
+      if (prefs.follow) term.scrollToBottom();
+      refit();
+    },
+    focus: () => { if (!form.hidden && !mobile.matches) input.focus({ preventScroll: true }); },
     dispose: () => {
       closed = true;
       disposed = true;
       clearTimeout(retryTimer);
-      clearTimeout(fitTimer);
+      cancelAnimationFrame(fitFrame);
+      mobile.removeEventListener('change', onBreakpoint);
       resizeObserver.disconnect();
       window.visualViewport?.removeEventListener('resize', onViewport);
       window.removeEventListener('orientationchange', onViewport);

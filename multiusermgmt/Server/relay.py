@@ -1,6 +1,8 @@
 """OpenAI chat-only relay. The selected model, destination and upstream credential are server-owned."""
 
 import hmac
+import json
+import logging
 from uuid import UUID
 
 import httpx
@@ -11,6 +13,25 @@ from deps import CurrentUserDep, PoolDep, SecretBoxDep, api_error
 from policy import alias
 
 router = APIRouter(prefix="/api", tags=["models"])
+logger = logging.getLogger(__name__)
+
+
+async def _context_error(response: httpx.Response) -> bool:
+    """Recognize structured provider errors without logging or forwarding their text."""
+    if response.status_code not in (400, 422):
+        return False
+    body = bytearray()
+    try:
+        async for chunk in response.aiter_bytes():
+            if len(body) + len(chunk) > 65536:
+                return False
+            body.extend(chunk)
+        document = json.loads(body)
+    except (httpx.HTTPError, ValueError, RecursionError):
+        logger.warning("Cannot decode model error response (HTTP %s)", response.status_code)
+        return False
+    error = document.get("error") if isinstance(document, dict) else None
+    return isinstance(error, dict) and error.get("code") in ("context_length_exceeded", "context_window_exceeded")
 
 
 @router.get("/models")
@@ -64,13 +85,23 @@ async def completions(request: Request, pool: PoolDep, box: SecretBoxDep, payloa
     outgoing = httpx.Request("POST", row["base_url"] + "/chat/completions", json=payload,
                              headers={"Authorization": f"Bearer {key}"},
                              extensions={"timeout": httpx.Timeout(300, connect=10).as_dict()})
+    logger.info("Model relay agent=%s model=%s context=%s request_bytes=%d messages=%d",
+                agent_id, row["id"], row["attributes"]["context_length"], len(outgoing.content), len(payload["messages"]))
     try:
         upstream = await request.app.state.http.send(outgoing, stream=True, follow_redirects=False)
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        logger.warning("Model relay agent=%s model=%s transport=%s", agent_id, row["id"], type(exc).__name__)
         raise api_error(502, "model_unavailable", "模型服务连接失败") from None
     media = upstream.headers.get("content-type", "").partition(";")[0].strip().lower()
     if not upstream.is_success or media not in ("text/event-stream", "application/json"):
-        await upstream.aclose()
+        try:
+            overflow = media == "application/json" and await _context_error(upstream)
+        finally:
+            await upstream.aclose()
+        logger.warning("Model relay agent=%s model=%s upstream_status=%d context_overflow=%s",
+                       agent_id, row["id"], upstream.status_code, overflow)
+        if overflow:
+            raise api_error(400, "context_length_exceeded", "请求超过模型上下文窗口，请联系管理员核对模型配置")
         raise api_error(429 if upstream.status_code == 429 else 502, "model_error", "模型服务请求失败")
 
     async def content():

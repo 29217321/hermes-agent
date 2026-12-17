@@ -22,7 +22,7 @@ class CatalogEntry(ModelConfigIn):
     name: str = Field(min_length=1, max_length=80)
     version: str = Field(min_length=1, max_length=64)
     description: str = Field(default="", max_length=500)
-    context_length: int = Field(default=8192, ge=1, le=10_000_000)
+    context_length: int = Field(ge=1, le=10_000_000)
     supports_vision: bool = False
     supports_tools: bool = True
     supports_reasoning: bool = False

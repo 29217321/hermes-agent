@@ -70,7 +70,8 @@ export function renderAgentConsole(pane, agentId) {
   const meta = h('code', { class: 'agent-container' });
   const body = h('div', { class: 'console-body' });
   const modelLine = h('span', { class: 'agent-meta console-model' });
-  const pauseButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '暂停');
+  const pauseButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button',
+    title: '关闭控制台，暂停该智能体及其定时任务。恢复后可继续使用。' }, '暂停智能体');
   const resumeButton = h('button', { class: 'btn btn-primary btn-small', type: 'button' }, '恢复');
   const deleteButton = h('button', { class: 'btn btn-danger btn-small', type: 'button' }, '删除');
   const modelButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '配置智能体');
@@ -102,9 +103,9 @@ export function renderAgentConsole(pane, agentId) {
         terminal = null;
         show();
       },
-      onConsolePrefs: (updated) => {
-        current.show_console_keys = updated.show_console_keys;
-        terminal?.setShowKeys(updated.show_console_keys);
+      onConsolePrefs: (prefs) => {
+        current.show_console_keys = prefs.layout === 'open';
+        terminal?.setPrefs(prefs);
       },
     }).catch((error) => { if (!disposed) setStatus(status, error.message, 'error'); });
   });
@@ -160,7 +161,7 @@ export function renderAgentConsole(pane, agentId) {
     const first = await confirmDialog({
       title: `删除「${name}」？`,
       body: '将永久删除这个智能体的全部数据：记忆、会话、技能、配置和对话记录，此操作无法撤销，且已扣除的费用不退还！！'
-        + '如果你之后还想使用，请改用“暂停”。',
+        + '如果你之后还想使用，请改用“暂停智能体”。',
       confirmLabel: '继续删除',
     });
     if (!first || disposed) return;
@@ -218,7 +219,7 @@ export function renderAgentConsole(pane, agentId) {
     const paused = agent.status === 'paused';
     if (paused) showPaused(agent);
     else setStatus(status, '');
-    terminal = createTerminal(agent, { readOnly: paused, showKeys: agent.show_console_keys });
+    terminal = createTerminal(agent, { readOnly: paused });
     body.replaceChildren(terminal.element);
     terminal.focus();
   };

@@ -1,6 +1,7 @@
 import { api } from '../api.js';
 import { h, setStatus, statusLine } from '../dom.js';
 import { modelFields } from './model-config.js';
+import { consolePrefs } from '../terminal.js';
 
 const TABS = [
   { key: 'connectors', label: '连接器' },
@@ -328,25 +329,42 @@ function settingsPanels(agent, onSessionChange) {
 
 function consolePanel(agent, onConsolePrefs) {
   const status = statusLine();
-  const keys = h('input', { type: 'checkbox', checked: Boolean(agent.show_console_keys) });
-  keys.addEventListener('change', async () => {
-    keys.disabled = true;
+  const prefs = consolePrefs(agent);
+  const layout = h('select', {},
+    h('option', { value: 'auto' }, '自动（桌面展开，手机收起）'),
+    h('option', { value: 'open' }, '始终展开'),
+    h('option', { value: 'closed' }, '默认收起'));
+  layout.value = prefs.layout;
+  const follow = h('input', { type: 'checkbox', checked: prefs.follow });
+  async function save() {
+    layout.disabled = follow.disabled = true;
     try {
-      const updated = await api(`api/agents/${agent.id}/console-prefs`, {
-        method: 'PUT', body: { show_console_keys: keys.checked } });
-      agent.show_console_keys = updated.show_console_keys;
-      onConsolePrefs?.(updated);
+      const open = layout.value === 'open';
+      if (open !== agent.show_console_keys) {
+        const updated = await api(`api/agents/${agent.id}/console-prefs`, {
+          method: 'PUT', body: { show_console_keys: open } });
+        agent.show_console_keys = updated.show_console_keys;
+      }
+      localStorage.setItem(`console:${agent.id}:layout`, layout.value === 'closed' ? 'closed' : 'auto');
+      localStorage.setItem(`console:${agent.id}:follow`, follow.checked ? 'on' : 'off');
+      prefs.layout = layout.value;
+      prefs.follow = follow.checked;
+      onConsolePrefs?.(prefs);
       setStatus(status, '已保存。', 'success');
     } catch (error) {
-      keys.checked = !keys.checked;
+      layout.value = prefs.layout;
+      follow.checked = prefs.follow;
       setStatus(status, error.message, 'error');
     } finally {
-      keys.disabled = false;
+      layout.disabled = follow.disabled = false;
     }
-  });
+  }
+  layout.addEventListener('change', save);
+  follow.addEventListener('change', save);
   return h('div', { class: 'model-form' },
-    h('label', { class: 'field field-check' }, keys, h('span', {}, '在输入行上方显示按键栏（↑ ↓ 确认 取消）')),
-    h('p', { class: 'field-hint' }, '智能体请你从几个选项中选择（例如是否允许执行某个命令）时，用 ↑ ↓ 移动、“确认”选定、“取消”放弃。'
-      + '不显示按键栏时：在输入行为空时按键盘的 ↑ ↓、回车和 Esc 效果相同；在手机上也可以直接发送选项前的数字，例如 1。'),
+    h('label', { class: 'field' }, '功能键显示方式', layout),
+    h('label', { class: 'field field-check' }, follow, h('span', {}, '自动跟随最新输出（向上滚动时暂停）')),
+    h('p', { class: 'field-hint' }, '“始终展开”跨设备生效；其他偏好保存在本浏览器。随时点“功能键”切换。'
+      + '用 ↑ ↓ 移动、空格勾选、确认或取消；数字快捷键在“123”中。输入框里的数字按消息发送。'),
     status);
 }

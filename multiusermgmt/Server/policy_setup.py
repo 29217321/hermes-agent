@@ -29,12 +29,12 @@ def yes(label: str, default: bool = False) -> bool:
     return ask(f"{label} (y/n)", "y" if default else "n", ("y", "n")) == "y"
 
 
-def number(label: str, default: int | float, low: int | float, high: int | None = None):
+def number(label: str, default: int | float | None, low: int | float, high: int | None = None):
     bounds = f"{low}–{high}" if high is not None else f"≥{low}"
     while True:
-        raw = ask(f"{label}（{bounds}）", str(default))
+        raw = ask(f"{label}（{bounds}）", None if default is None else str(default))
         try:
-            value = type(default)(raw)
+            value = float(raw) if isinstance(default, float) else int(raw)
         except ValueError:
             print("    请输入有效数字。")
             continue
@@ -57,14 +57,15 @@ def token() -> str:
 def prompt_model() -> dict:
     return {
         "id": uuid4(),
-        "name": ask("显示名称（用户选模型时看到的名称）"),
-        "version": ask("版本（帮助用户区分同名模型）"),
-        "model": ask("上游模型 ID（请求中的 model，须与供应商一致）"),
+        "name": ask("显示名称（用户选模型时看到的名称）", "通义千问"),
+        "version": ask("版本（帮助用户区分同名模型）", "Qwen4-Max"),
+        "model": (model := ask("上游模型 ID（请求中的 model，须与供应商一致）", "qwen4-max")),
         "base_url": ask("接口根地址（请求和密钥发往此处，如 https://api.example.com/v1）"),
         "api_token": token(),
         "enabled": yes("启用模型（启用后用户才可选择）", True),
         "description": ask("模型说明（帮助用户选择，回车留空）", ""),
-        "context_length": number("上下文长度（token，过小会提前压缩历史，勿超过模型上限）", 8192, 1),
+        "context_length": number("上下文窗口（tokens，按部署实际值填写，非最大输出；系统提示和工具也占用窗口）",
+                                 1_000_000 if model == "qwen4-max" else None, 1, 10_000_000),
         "supports_vision": yes("支持视觉（允许发送图片）"),
         "supports_tools": yes("支持工具调用（允许模型操作工具）", True),
         "supports_reasoning": yes("支持推理（允许使用模型的推理能力）"),

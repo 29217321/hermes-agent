@@ -8,7 +8,7 @@ the user submitted runs to its end. Every attach first receives the recent outpu
 then the live output; the terminal takes the size the latest browser reported.
 
 What a browser may send is limited (``line_input``, ``key_input``): text, checked here and pasted into Hermes
-as one bracketed paste followed by Enter, and a few keys (Enter, ↑/↓, Esc, Ctrl-C, digits) for menus, history
+as one bracketed paste followed by Enter, and a few keys (Enter, ↑/↓, Space, Esc, Ctrl-C, digits) for menus, history
 and interrupting. No line may start with ``/`` (Hermes' commands) or ``!`` (Hermes' shell mode), so neither is
 reachable from the console; ``EDITOR`` is /bin/false in the terminal as well (editors run shell commands).
 
@@ -44,12 +44,113 @@ MAX_LINE_CHARS = 16_000
 
 KEYS = {
     "enter": b"\r", "up": b"\x1b[A", "down": b"\x1b[B", "esc": b"\x1b", "interrupt": b"\x03",
-    **{str(n): str(n).encode() for n in range(1, 10)},  # Hermes' numbered approval / question choices
+    "space": b" ",
+    **{str(n): str(n).encode() for n in range(10)},  # Hermes' numbered approval / question choices
 }
 _PASTE_START, _PASTE_END = b"\x1b[200~", b"\x1b[201~"
 # What Hermes' input cleaning may remove from the start of a line (paste markers like [200~ / 00~ / ^[[200~,
 # mouse and cursor reports like <1;2;3M / [12;5R), taken as broadly as possible.
 _JUNK_PREFIX = re.compile(r"^[\s^\[\]~<;0-9MmR]*")
+
+
+_CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+_WELCOME = "WelcometoHermesAgent!Typeyourmessageor/helpforcommands."
+_EMPTY_SESSION = re.compile(r"Session(local-[0-9a-f]+)foundbuthasnomessages\.Startingfresh\.")
+
+
+class StartupOutput:
+    """Match only Hermes decorations. Forward original bytes, including terminal controls, otherwise."""
+
+    def __init__(self) -> None:
+        self.banner = True
+        self.panel = ""
+        self.starting = True
+        self.empty_session: str | None = None
+
+    async def read(self, reader: asyncio.StreamReader) -> bytes:
+        while data := await reader.read(65536):
+            if not self.starting and not self.empty_session:
+                return data
+            # Rich can split one print across PTY reads. Never wait for a newline on a live prompt.
+            batch = bytearray(data)
+            while len(batch) < 65536:
+                try:
+                    more = await asyncio.wait_for(reader.read(65536), 0.025)
+                except asyncio.TimeoutError:
+                    break
+                if not more:
+                    break
+                batch.extend(more)
+            if visible := self.filter(bytes(batch)):
+                return visible
+        return b""
+
+    def _decoration(self, line: str) -> bool:
+        if self.panel:
+            if line.startswith(self.panel):
+                return True
+            bottom = "╰─" if self.panel == "│" else "╚═"
+            self.panel = ""
+            if line.startswith(bottom):
+                self.banner = bottom == "╚═"
+                return True
+        if line.startswith("╭") and "Hermes Agent" in line and line.endswith("╮"):
+            self.panel = "│"
+            return True
+        if line.startswith("╔═") and line.endswith("╗"):
+            self.panel = "║"
+            return True
+        if line.startswith("● tanggou-"):
+            self.banner = False
+            return True
+        return line.startswith("☤ NOUS HERMES") or bool(re.fullmatch(r"[█╔╗╚╝═║ ]+", line))
+
+    def _notice_end(self, text: list[str], start: int) -> int:
+        # Rich wraps even the session id on narrow terminals.
+        joined = ""
+        for j in range(start, min(start + 18, len(text))):
+            joined += "".join(text[j].split())
+            match = _EMPTY_SESSION.fullmatch(joined)
+            if match and (self.starting or match[1] == self.empty_session):
+                self.empty_session = match[1] if self.starting else None
+                return j + 1
+            if self.starting and joined == _WELCOME:
+                self.banner = False
+                return j + 1
+        return start
+
+    def filter(self, data: bytes) -> bytes:
+        lines = data.splitlines(keepends=True)
+        text = [_CSI.sub(b"", line).decode("utf-8", "replace").strip() for line in lines]
+        output = bytearray()
+        i = 0
+        while i < len(lines):
+            line, raw = text[i], lines[i]
+            i += 1
+            if self.starting and self.banner and (not raw.strip() or self._decoration(line)):
+                if line.startswith("● tanggou-"):
+                    while i < len(lines) and text[i].startswith(("·", "provider:", "auth:", "tools")):
+                        i += 1
+                continue
+            if line.startswith("Session local-") or (self.starting and line.startswith("Welcome to")):
+                end = self._notice_end(text, i - 1)
+                if end >= i:
+                    i = end
+                    continue
+            if self.starting and line.startswith("✦ Tip:"):
+                # Rich repeats the same SGR style on wrapped rows of the tip.
+                style = re.match(rb"(?:\x1b\[[0-9;]+m)+", raw)
+                if style:
+                    while i < len(lines) and lines[i].startswith(style[0]) and text[i]:
+                        i += 1
+                self.starting = False
+                continue
+            if line.startswith(("❯", "☤ Hermes")):
+                self.starting = False
+                if "☤ Hermes" in line:
+                    self.empty_session = None
+            output.extend(raw)
+        return bytes(output)
 
 
 class InputRejected(ValueError):
@@ -294,8 +395,9 @@ class TerminalManager:
         session.pump = asyncio.create_task(self._pump(session, reader, writer))
 
     async def _pump(self, session: TerminalSession, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        startup = StartupOutput()
         try:
-            while data := await reader.read(65536):
+            while data := await startup.read(reader):
                 session.remember(data)
                 session.broadcast(data)
                 session.last_activity = time.monotonic()
