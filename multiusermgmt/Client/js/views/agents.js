@@ -75,14 +75,16 @@ export function renderAgentConsole(pane, agentId) {
   const resumeButton = h('button', { class: 'btn btn-primary btn-small', type: 'button' }, '恢复');
   const deleteButton = h('button', { class: 'btn btn-danger btn-small', type: 'button' }, '删除');
   const modelButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '配置智能体');
-  for (const button of [pauseButton, resumeButton, deleteButton, modelButton]) button.hidden = true;
+  const switchButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button',
+    onClick: () => terminal?.toggleMode() }, '切换Console');
+  for (const button of [pauseButton, resumeButton, deleteButton, modelButton, switchButton]) button.hidden = true;
   let current = null;
 
   pane.replaceChildren(h('section', { class: 'panel panel-console' },
     h('a', { class: 'back-link', href: '#/app/agents' }, '← 我的智能体列表'),
     h('header', { class: 'panel-head' },
       h('div', { class: 'console-heading' }, h('div', { class: 'console-title' }, heading, badgeSlot, modelLine), meta),
-      h('div', { class: 'console-actions' }, modelButton, pauseButton, resumeButton, deleteButton)),
+      h('div', { class: 'console-actions' }, modelButton, switchButton, pauseButton, resumeButton, deleteButton)),
     status, body));
 
   // Which actions the agent's state allows: running → pause; paused → resume; anything settled → delete.
@@ -219,7 +221,7 @@ export function renderAgentConsole(pane, agentId) {
     const paused = agent.status === 'paused';
     if (paused) showPaused(agent);
     else setStatus(status, '');
-    terminal = createTerminal(agent, { readOnly: paused });
+    terminal = createTerminal(agent, { readOnly: paused, switchButton });
     body.replaceChildren(terminal.element);
     terminal.focus();
   };

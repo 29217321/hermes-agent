@@ -98,6 +98,13 @@ Commands (one per run)
                 Existing agent containers keep the old image until they are recreated.
       Changes:  this user's Podman image store; installs debootstrap (apt) if missing.
 
+  ./init.sh --enable-quota [GiB]
+      Host:     local master, ext4. Default 5 GiB per user on first activation.
+      Does:     checks project/quota features, offers a backed-up fstab change with explicit confirmation.
+                Never modifies filesystem features, remounts or reboots. Rerun after reboot.
+      Changes:  installs quota/nftables, a root-owned helper and a restricted sudoers rule.
+                Sets AGENT_PROJECT_QUOTA_GIB only after verification; restarts the running service.
+
   ./init.sh --check [--role slave]
       Host:     master (or a slave, with --role slave).
       Does:     runs the checks of ./init.sh (or of the slave command) and changes nothing. What that
@@ -167,6 +174,8 @@ ADD_SLAVE_NAME=""
 ADD_SLAVE_URL=""
 MAX_AGENTS_ARG=""
 HERMES_DIR_ARG=""
+QUOTA_GIB=""
+QUOTA_HELPER=/usr/local/libexec/tanggou-isolation.py
 
 usage_error() { echo "init.sh: $1 (see ./init.sh --help)" >&2; exit 2; }
 set_command() {
@@ -186,6 +195,9 @@ while [ $# -gt 0 ]; do
       [ -n "${2:-}" ] || usage_error "--set-hermes-dir needs a directory"
       HERMES_DIR_ARG="$2"; shift ;;
     --build-base-image) set_command build-base-image ;;
+    --enable-quota)
+      set_command enable-quota
+      if [[ ${2:-} =~ ^[0-9]+$ ]]; then QUOTA_GIB="$2"; shift; fi ;;
     --role) ROLE="${2:-}"; shift ;;
     --master-key) MASTER_KEY="${2:-}"; shift ;;
     --master-key-file) MASTER_KEY="$(cat "${2:?--master-key-file needs a file}")"; shift ;;
@@ -1259,6 +1271,7 @@ SQL
       [ "$(psql "$DB_URL" -qtAc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND
             ((table_name = 'agents' AND column_name IN ('profile', 'paused_at', 'console_session', 'show_console_keys'))
              OR (table_name = 'agent_connectors' AND column_name = 'secrets')
+             OR (table_name = 'native_console_grants' AND column_name = 'user_id')
              OR (table_name = 'user_containers' AND column_name IN ('host', 'container_name', 'data_dir'))
              OR (table_name = 'agent_settings' AND column_name = 'soul')
              OR (table_name = 'admin_users' AND column_name = 'password_hash')
@@ -1269,7 +1282,7 @@ SQL
              OR (table_name = 'agents' AND column_name IN ('selected_model_id', 'applied_config_version', 'config_sync_status',
                                                           'config_sync_at', 'config_sync_error'))
              OR (table_name = 'agent_attachments' AND column_name = 'expires_at')
-             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 23 ]
+             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 24 ]
     }
     if schema_current; then ok "schema up to date"
     elif fix "create the tables (sql/01_schema.sql, safe to re-run)" apply_schema; then
@@ -1563,6 +1576,76 @@ step_master_key() {
 # ---------------------------------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------------------------------
+step_quota() {
+  local gib
+  gib="$(env_value AGENT_PROJECT_QUOTA_GIB)"
+  section "Local ext4 project quotas"
+  if [ "${gib:-0}" = 0 ]; then
+    info "disabled; run ./init.sh --enable-quota 5 before creating local agents to enable (required for native Console)"
+    return 0
+  fi
+  if [[ "$gib" =~ ^[1-9][0-9]{0,4}$ ]] &&
+      findmnt -n -t ext4 -O prjquota -T "$DATA_ROOT" >/dev/null &&
+      cmp -s "$SERVER_DIR/isolation.py" "$QUOTA_HELPER" &&
+      printf '%s\n%s\n' "$DATA_ROOT" "$gib" | sudo -n /usr/bin/python3 -I "$QUOTA_HELPER" check; then
+    ok "per-user quota: $gib GiB"
+  else
+    bad "quota setup incomplete; run ./init.sh --enable-quota"
+  fi
+}
+
+cmd_enable_quota() {
+  local device mount options features saved source persistent
+  section "Local ext4 project quotas"
+  saved="$(env_value AGENT_PROJECT_QUOTA_GIB)"
+  [ "${saved:-0}" != 0 ] || saved=5
+  QUOTA_GIB="${QUOTA_GIB:-$saved}"
+  [[ "$QUOTA_GIB" =~ ^[1-9][0-9]{0,4}$ ]] && (( QUOTA_GIB <= 65536 )) || die "expected 1–65536 GiB"
+  DATA_ROOT="$(env_value AGENT_DATA_ROOT)"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
+  [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ] && [ "$(realpath "$DATA_ROOT")" = "$DATA_ROOT" ] ||
+    die "run ./init.sh first; AGENT_DATA_ROOT must be an existing absolute directory owned by $ME"
+  [ "$(findmnt -n -o FSTYPE -T "$DATA_ROOT")" = ext4 ] || die "AGENT_DATA_ROOT requires ext4"
+  device="$(findmnt -n -o SOURCE -T "$DATA_ROOT")"
+  mount="$(findmnt -n -o TARGET -T "$DATA_ROOT")"
+  options="$(findmnt -n -o OPTIONS -T "$DATA_ROOT")"
+  [ -b "$device" ] || die "expected a local block device, got $device"
+  info "$DATA_ROOT: $device mounted at $mount ($options)"
+  CURRENT_STEP="enable project quotas"
+  need_sudo || die "administrator required"
+  sudo apt-get install -y quota nftables e2fsprogs
+  features="$(sudo env LC_ALL=C tune2fs -l "$device" | sed -n 's/^Filesystem features: *//p')"
+  if [[ " $features " != *" project "* || " $features " != *" quota "* ]]; then
+    info "Back up first. In rescue mode, verify the device and unmount it before maintenance:"
+    info "  e2fsck -f $device"
+    info "  tune2fs -O project,quota -Q prjquota $device"
+    info "  e2fsck -f $device"
+    die "Missing ext4 features. Do NOT run these on a mounted filesystem. Boot normally and rerun --enable-quota $QUOTA_GIB."
+  fi
+  if ! sudo env LC_ALL=C tune2fs -l "$device" | grep -E '^Project quota inode: +[1-9]' >/dev/null; then
+    die "Missing project quota inode. Back up and use tune2fs -Q prjquota on the unmounted device in rescue mode, then rerun."
+  fi
+  source="$(findmnt --fstab --evaluate -n -o SOURCE --mountpoint "$mount" || true)"
+  [ -b "$source" ] && [ "$(realpath "$source")" = "$(realpath "$device")" ] ||
+    die "fstab does not uniquely match the live ext4 mount; verify it manually"
+  persistent="$(findmnt --fstab -n -o OPTIONS --mountpoint "$mount")"
+  if [[ ",$persistent," != *,prjquota,* ]]; then
+    info "Append prjquota to the $mount ext4 entry in /etc/fstab (with backup and validation)."
+    [ "$(ask 'Type ENABLE to confirm' no)" = ENABLE ] || die "fstab unchanged"
+    sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" fstab "$mount"
+    sudo systemctl daemon-reload
+  fi
+  [[ ",$options," == *,prjquota,* ]] ||
+    die "Schedule a reboot and rerun ./init.sh --enable-quota $QUOTA_GIB; quota is not active yet"
+  sudo install -d -o root -g root -m 700 /var/lib/tanggou-projects
+  sudo install -D -o root -g root -m 644 "$SERVER_DIR/isolation.py" "$QUOTA_HELPER"
+  sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" policy "$DATA_ROOT" "$MY_UID" "$QUOTA_GIB"
+  printf '%s\n%s\n' "$DATA_ROOT" "$QUOTA_GIB" | sudo -k -n /usr/bin/python3 -I "$QUOTA_HELPER" check
+  ensure_env_file
+  env_set AGENT_PROJECT_QUOTA_GIB "$QUOTA_GIB"
+  restart_service_if_running "project quota enabled"
+  finish "local user quota enabled: $QUOTA_GIB GiB"
+}
+
 cmd_setup_master() {
   info "Master setup. Needs root once: apt packages, subuid/subgid, linger, cgroup delegation, sysctl for"
   info "ports < 1024, ufw rules, the base image build, PostgreSQL role/database. Everything else runs as $ME."
@@ -1580,6 +1663,7 @@ cmd_setup_master() {
   step_env
   DATA_ROOT="$(env_value AGENT_DATA_ROOT)"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
   step_data_root
+  step_quota
   step_tls
   step_smtp
   step_ports
@@ -1702,4 +1786,5 @@ case "$COMMAND" in
   add-slave)        cmd_add_slave ;;
   set-hermes-dir)   cmd_set_hermes_dir ;;
   build-base-image) cmd_build_base_image ;;
+  enable-quota)     cmd_enable_quota ;;
 esac

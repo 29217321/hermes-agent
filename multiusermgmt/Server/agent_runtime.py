@@ -42,6 +42,7 @@ import io
 import json
 import logging
 import os
+import re
 import socket
 import subprocess
 import tarfile
@@ -376,6 +377,7 @@ class AgentRuntime(Protocol):
     def exec_stream(self, host: str, container_name: str, argv: list[str], timeout: int = 900) -> Iterator[ExecEvent]: ...
     def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
                       rows: int) -> tuple[str, socket.socket]: ...
+    def check_native_console(self, host: str, container_name: str, user_id: uuid.UUID) -> str: ...
     def resize_terminal(self, host: str, exec_id: str, cols: int, rows: int) -> None: ...
     def ping(self, host: str) -> None: ...
     def probe(self, host: str) -> dict: ...
@@ -578,6 +580,16 @@ class PodmanRuntime:
     def ensure_container(self, spec: ContainerSpec) -> str:
         """The user's container, running: created (with its data directory) when missing, started when
         stopped. Returns Podman's container id. Idempotent."""
+        if self._settings.agent_project_quota_gib and spec.host == LOCAL_HOST:
+            from isolation import ensure_quota
+
+            root = data_root_of(spec)
+            if root != self._settings.data_root(spec.host):
+                raise RuntimeUnavailable("Unexpected quota data root")
+            try:
+                ensure_quota(Path(root), spec.owner_id, self._settings.agent_project_quota_gib)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise RuntimeUnavailable(f"Cannot enforce user project quota: {exc}") from exc
         with self._client(spec.host) as client:
             try:
                 container = client.containers.get(spec.container_name)
@@ -629,6 +641,7 @@ class PodmanRuntime:
             env = s.hermes_install.container_env()
             script = host_install.PRELUDE + BOOT_SCRIPT
             options = {"mounts": s.hermes_install.mounts(), "userns_mode": "keep-id", "init": True,
+                       "read_only": True, "read_write_tmpfs": True,
                        "cap_drop": ["ALL"], "working_dir": AGENT_DATA_DIR}
         env["HERMES_MANAGED_DIR"] = "/etc/hermes"
         managed = spec.data_dir.rsplit("/", 1)[0] + "/managed"
@@ -647,7 +660,7 @@ class PodmanRuntime:
             cpu_period=CPU_PERIOD_US,
             cpu_quota=round(spec.policy.cpus * CPU_PERIOD_US),
             pids_limit=spec.policy.pids,
-            security_opt=["no-new-privileges"],
+            no_new_privileges=True,
             **options,
         )
 
@@ -731,7 +744,7 @@ class PodmanRuntime:
         with self._client(spec.host) as client:
             helper = client.containers.create(
                 spec.image, entrypoint=entry, command=[], network_mode="none", environment=env, mounts=mounts,
-                security_opt=["no-new-privileges"], cap_drop=["ALL"], mem_limit=256 * 1024**2,
+                no_new_privileges=True, cap_drop=["ALL"], mem_limit=256 * 1024**2,
                 labels={"io.hermes.multiusermgmt.helper": "true"}, **options)
             try:
                 if action == "put":
@@ -775,7 +788,7 @@ class PodmanRuntime:
         helper = client.containers.create(
             image, entrypoint=["/bin/sh", "-c"], command=[script],
             environment={"HELPER_ROOT": HELPER_ROOT, **env}, mounts=all_mounts,
-            network_mode="none", security_opt=["no-new-privileges"],
+            network_mode="none", no_new_privileges=True,
             labels={"io.hermes.multiusermgmt.helper": "true"}, **options)
         try:
             helper.start()
@@ -894,6 +907,38 @@ class PodmanRuntime:
             return ["sh", "-c", host_install.LAUNCHER, "hermes", *argv[1:]]
         return argv
 
+    def _terminal_user(self, client: PodmanClient, container_name: str) -> str:
+        if client.info().get("host", {}).get("security", {}).get("rootless") is not True:
+            raise RuntimeUnavailable("Console requires rootless Podman")
+        if self._settings.hermes_install is None:
+            return str(IMAGE_HERMES_UID)
+        attrs = client.containers.get(container_name).attrs
+        user = attrs["Config"].get("User") or ""
+        if not re.fullmatch(r"[1-9][0-9]*(?::[1-9][0-9]*)?", user):
+            raise RuntimeUnavailable("Console requires a non-root numeric keep-id user")
+        return user
+
+    def check_native_console(self, host: str, container_name: str, user_id: uuid.UUID) -> str:
+        from isolation import verify_host
+
+        if (not hasattr(os, "getuid") or not self._settings.hermes_install or host != LOCAL_HOST
+                or not self._settings.agent_project_quota_gib
+                or urlsplit(self._hosts[host].podman_url).scheme != "unix"):
+            raise RuntimeUnavailable("Native Console requires a local host install with project quotas")
+        with self._client(host) as client:
+            user = self._terminal_user(client, container_name)
+            attrs = client.containers.get(container_name).attrs
+            config = attrs["HostConfig"]
+            if (attrs["Config"]["Labels"].get(LABEL_OWNER) != str(user_id)
+                    or config.get("Privileged") is not False or config.get("ReadonlyRootfs") is not True
+                    or config.get("NetworkMode", "").split(":")[0] != "slirp4netns"
+                    or int(user.split(":")[0]) != os.getuid()):
+                raise RuntimeUnavailable("Unexpected container identity")
+            try:
+                return verify_host(user_id, attrs["State"]["Pid"], Path(self._settings.data_root(host)))
+            except (OSError, ValueError, KeyError) as exc:
+                raise RuntimeUnavailable("Linux isolation not verified") from exc
+
     def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
                       rows: int) -> tuple[str, socket.socket]:
         """Start ``argv`` in the container on a pseudo-terminal and return (exec id, the connection carrying it).
@@ -901,14 +946,19 @@ class PodmanRuntime:
         Like ``podman exec -it``: the exec is created through the API, then started on a raw connection to the
         Podman socket, which Podman takes over. From then on the socket carries the terminal's input one way
         and its output the other, both raw bytes. Closing the socket hangs the terminal up. No shell is
-        involved unless ``argv`` names one."""
+        involved in interpreting user input."""
         config = self._hosts.get(host)
         if config is None:
             raise RuntimeUnavailable(f"agent host {host!r} is not configured (AGENT_HOSTS_FILE)")
         with self._client(host) as client:
+            user = self._terminal_user(client, container_name)
+            command = ["/bin/sh", "-c",
+                       'test "$(/usr/bin/id -u)" = "$1" || exit 126; shift; exec "$@"',
+                       "console", user.split(":")[0], *self._container_argv(argv)]
             created = client.api.post(f"/containers/{container_name}/exec", data=json.dumps(
                 {"AttachStdin": True, "AttachStdout": True, "AttachStderr": True, "Tty": True,
-                 "Env": [f"{k}={v}" for k, v in TERMINAL_ENV.items()], "Cmd": self._container_argv(argv)}))
+                 "User": user, "Privileged": False,
+                 "Env": [f"{k}={v}" for k, v in TERMINAL_ENV.items()], "Cmd": command}))
             created.raise_for_status()
             exec_id = created.json()["Id"]
         try:

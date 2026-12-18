@@ -819,6 +819,120 @@ def test_console_startup_output(banner):
     asyncio.run(run())
 
 
+def test_console_pty_requires_rootless_and_non_root_keep_id():
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, podman_url="unix:///run/test.sock")
+    runtime = PodmanRuntime(dataclasses.replace(settings, hermes_install=SimpleNamespace()))
+    attrs = {"Config": {"User": "1000:1000"}}
+    security = {"rootless": False}
+    client = SimpleNamespace(info=lambda: {"host": {"security": security}},
+                             containers=SimpleNamespace(get=lambda name: SimpleNamespace(attrs=attrs)))
+    with pytest.raises(RuntimeUnavailable, match="rootless"):
+        runtime._terminal_user(client, "agent")
+    security["rootless"] = True
+    assert runtime._terminal_user(client, "agent") == "1000:1000"
+    for user in ("", "0", "0:0", "root", "1000:0"):
+        attrs["Config"]["User"] = user
+        with pytest.raises(RuntimeUnavailable, match="non-root"):
+            runtime._terminal_user(client, "agent")
+
+
+def test_project_quota_edits_only_the_matching_mount_once():
+    from quota_setup import quota_fstab
+
+    original = "# / ext4\nUUID=abc /  ext4 defaults,errors=remount-ro 0 1 # root\n/dev/sdb /data ext4 defaults 0 2\n"
+    updated = quota_fstab(original, "/")
+    assert updated == original.replace("remount-ro 0", "remount-ro,prjquota 0")
+    assert quota_fstab(updated, "/") == updated
+    for invalid in (original * 2, original.replace(" / ", " /other "), original.replace("defaults", "noquota")):
+        with pytest.raises(ValueError):
+            quota_fstab(invalid, "/")
+
+
+def test_project_quota_failure_blocks_container_creation(monkeypatch):
+    import isolation
+
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, podman_url="unix:///run/test.sock",
+                        agent_data_root="/srv/data", agent_project_quota_gib=5)
+    runtime = PodmanRuntime(settings, client_factory=lambda host: pytest.fail("Podman reached without quota"))
+    spec = ContainerSpec(CONTAINER_UUID, OWNER_UUID, "hermes-x", settings.container_image(),
+                         data_dir=f"/srv/data/users/{OWNER_UUID}/containers/{CONTAINER_UUID}/hermes-home")
+
+    def unavailable(root, owner, gib):
+        assert (root, owner, gib) == (Path("/srv/data"), OWNER_UUID, 5)
+        raise ValueError("quota unavailable")
+
+    monkeypatch.setattr(isolation, "ensure_quota", unavailable)
+    with pytest.raises(RuntimeUnavailable, match="quota unavailable"):
+        runtime.ensure_container(spec)
+
+
+def test_project_quota_invalid_candidate_leaves_fstab_untouched(tmp_path):
+    from quota_setup import install
+
+    path = tmp_path / "fstab"
+    path.write_text("UUID=abc / ext4 defaults 0 1\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        install(path, "invalid", 0o600, [sys.executable, "-c", "raise SystemExit(1)"], backup=True)
+    assert path.read_text() == "UUID=abc / ext4 defaults 0 1\n"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_console_native_requires_grant_isolation_and_exclusive_input(env, admin_client, monkeypatch):
+    c, auth = env.client, register_and_verify(env)
+    uid = c.get("/api/account", headers=auth).json()["user_id"]
+    grant = ADMIN + "native-console/" + uid
+    assert c.put(grant, headers={**auth, **ADMIN_HEADERS}, json={"enabled": True}).status_code == 401
+    admin_login(c)
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).status_code == 200
+    agent = c.post("/api/agents", json={"name": "native"}, headers=auth).json()
+    base = f"/api/agents/{agent['id']}/console"
+
+    def connect():
+        ticket = c.post(base + "/ticket", headers=auth).json()["ticket"]
+        return c.websocket_connect(base + "/terminal?ticket=" + ticket, headers={"origin": "https://testserver"})
+
+    def event(ws, **fields):
+        ws.send_json(fields)
+        return _read_until(ws, lambda out, ev: ev)[1][0]
+
+    def check(host, name, owner):
+        assert name == agent["container_name"] and str(owner) == uid
+        if not ready:
+            raise RuntimeUnavailable("missing quota")
+        return "verified"
+
+    ready = False
+    monkeypatch.setattr(env.runtime, "check_native_console", check, raising=False)
+    assert not c.post(base + "/ticket", headers=auth).json()["native_allowed"]
+    with connect() as ws, connect() as second:
+        for connection in (ws, second):
+            _read_until(connection, lambda out, ev: ev)
+        assert event(ws, type="mode", native=True)["type"] == "rejected"
+        assert event(ws, type="input", data="blocked")["type"] == "rejected"
+        assert c.put(grant, headers=ADMIN_HEADERS, json={"enabled": True}).status_code == 200
+        assert c.get(ADMIN + "native-console?search=" + uid).json()["items"][0]["enabled"]
+        assert event(ws, type="mode", native=True)["type"] == "rejected"
+        ready = True
+        assert event(ws, type="mode", native=True) == {"type": "mode", "native": True}
+        assert _read_until(second, lambda out, ev: ev)[1] == [{"type": "readonly", "active": True}]
+        assert event(second, type="mode", native=True)["type"] == "rejected"
+        assert event(second, type="key", key="enter")["type"] == "rejected"
+        raw = "你好\x1b[D\r"
+        ws.send_json({"type": "input", "data": raw})
+        wait_until(lambda: env.runtime.terminals[0].received == raw.encode())
+        assert event(ws, type="mode", native=False) == {"type": "mode", "native": False}
+        assert _read_until(second, lambda out, ev: ev)[1] == [{"type": "readonly", "active": False}]
+        assert event(ws, type="input", data="blocked")["type"] == "rejected"
+        assert event(second, type="mode", native=True)["native"]
+        assert len(env.runtime.terminals) == 1
+        assert c.put(grant, headers=ADMIN_HEADERS, json={"enabled": False}).status_code == 200
+        wait_until(lambda: not env.runtime.terminals[0].is_alive())
+    stale = connect()
+    assert c.post("/api/auth/logout", headers=FETCH).status_code == 204
+    with stale as ws:
+        assert ws.receive()["type"] == "websocket.close"
+
+
 def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin_client):
     from agent_runtime import terminal_command
     from starlette.websockets import WebSocketDisconnect
@@ -1784,7 +1898,8 @@ def test_host_install_is_mounted_read_only_and_hermes_runs_as_the_service_user(t
 
     install, _ = fake_host_install(tmp_path)
     install.check()
-    settings = Settings(database_url="unused", jwt_secret="t" * 48, hermes_install=install)
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, hermes_install=install,
+                        podman_url="unix:///run/test.sock")
     created = {}
 
     class FakeClient:
@@ -1825,6 +1940,7 @@ def test_host_install_is_mounted_read_only_and_hermes_runs_as_the_service_user(t
         runtime.ensure_container(spec)
     assert created["image"] == "docker.io/library/ubuntu:24.04"
     assert created["userns_mode"] == "keep-id" and created["cap_drop"] == ["ALL"] and created["init"] is True
+    assert created["no_new_privileges"] and created["read_only"] and created["read_write_tmpfs"]
     assert {(m["source"], m["target"], m["read_only"]) for m in created["mounts"]} == {
         *((str(p.resolve()), str(p.resolve()), True) for p in (install.root, install.state_dir, install.tools_dir)),
         (data_dir.rsplit("/", 1)[0] + "/managed", "/etc/hermes", True),

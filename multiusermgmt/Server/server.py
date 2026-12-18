@@ -69,8 +69,9 @@ async def _check_schema(pool: AsyncConnectionPool) -> None:
                                                             'config_sync_at', 'config_sync_error')) OR
                  (table_name = 'agent_connectors' AND column_name = 'secrets') OR
                  (table_name = 'agent_attachments' AND column_name = 'expires_at') OR
+                 (table_name = 'native_console_grants' AND column_name = 'user_id') OR
                  (table_name = 'user_containers' AND column_name = 'container_name'))""")
-        current = (await cur.fetchone())["n"] == 17
+        current = (await cur.fetchone())["n"] == 18
     if not current:
         raise RuntimeError("the database tables are missing or do not match sql/01_schema.sql: "
                            "run ./init.sh (it offers to recreate them)")

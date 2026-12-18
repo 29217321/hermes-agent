@@ -7,10 +7,11 @@ Closing the page, reloading it or losing the network therefore never touches the
 the user submitted runs to its end. Every attach first receives the recent output (``SCROLLBACK_BYTES``),
 then the live output; the terminal takes the size the latest browser reported.
 
-What a browser may send is limited (``line_input``, ``key_input``): text, checked here and pasted into Hermes
+In controlled mode input is limited (``line_input``, ``key_input``): text, checked here and pasted into Hermes
 as one bracketed paste followed by Enter, and a few keys (Enter, ↑/↓, Space, Esc, Ctrl-C, digits) for menus, history
 and interrupting. No line may start with ``/`` (Hermes' commands) or ``!`` (Hermes' shell mode), so neither is
 reachable from the console; ``EDITOR`` is /bin/false in the terminal as well (editors run shell commands).
+Native mode is an exclusive writer for an authorized, host-verified user. Its input is not command filtered.
 
 A session ends when its agent is paused, deleted or reconfigured, after ``IDLE_SECONDS`` with no viewer
 and no output, or when this server stops. The conversation itself lives in Hermes: the next session
@@ -211,6 +212,7 @@ class Viewer:
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     backlog: int = 0
     close_code: int | None = None
+    native: bool = False
 
     def send(self, item: bytes | dict) -> bool:
         if isinstance(item, bytes):
@@ -241,6 +243,8 @@ class TerminalSession:
     pump: asyncio.Task | None = None
     last_activity: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    native_owner: Viewer | None = None
+    used_native: bool = False
 
     @property
     def running(self) -> bool:
@@ -254,11 +258,21 @@ class TerminalSession:
             newline = self.scrollback.find(b"\n", cut)
             del self.scrollback[: newline + 1 if newline != -1 else cut]
 
+    def change_owner(self, viewer: Viewer, enabled: bool) -> None:
+        self.native_owner = viewer if enabled else None
+        self.used_native |= enabled
+        viewer.native = enabled
+        for other in self.viewers:
+            if other is not viewer:
+                other.send({"type": "readonly", "active": enabled})
+
     def broadcast(self, item: bytes | dict) -> None:
         for viewer in list(self.viewers):
             if not viewer.send(item):
                 logger.info("dropping a console viewer of %s that fell behind", self.agent_id)
                 self.viewers.discard(viewer)
+                if self.native_owner is viewer:
+                    self.change_owner(viewer, False)
                 viewer.close(4429)
 
 
@@ -290,7 +304,8 @@ class TerminalManager:
             async with session.lock:
                 if self._sessions.get(agent_id) is not session:
                     continue  # stop() removed it while this waited for the lock: use the current one
-                session.cols, session.rows = cols, rows
+                if not session.native_owner:
+                    session.cols, session.rows = cols, rows
                 restarted = not session.running
                 if restarted:
                     try:
@@ -299,11 +314,13 @@ class TerminalManager:
                         if not session.viewers:
                             self._sessions.pop(agent_id, None)
                         raise
-                elif session.exec_id:
+                elif session.exec_id and not session.native_owner:
                     await self._resize(session)
                 # No await between the snapshot and joining: nothing is missed or sent twice.
                 viewer.send({"type": "attached", "restarted": restarted, "cols": session.cols, "rows": session.rows})
                 viewer.send(bytes(session.scrollback))
+                if session.native_owner:
+                    viewer.send({"type": "readonly", "active": True})
                 session.viewers.add(viewer)
                 session.last_activity = time.monotonic()
                 return
@@ -311,10 +328,30 @@ class TerminalManager:
     def detach(self, agent_id: uuid.UUID, viewer: Viewer) -> None:
         session = self._sessions.get(agent_id)
         if session is not None:
+            if session.native_owner is viewer:
+                session.change_owner(viewer, False)
             session.viewers.discard(viewer)
             session.last_activity = time.monotonic()
 
-    async def write(self, agent_id: uuid.UUID, data: bytes, *, generation: int | None = None) -> None:
+    async def revoke_native(self, agent_id: uuid.UUID) -> None:
+        session = self._sessions.get(agent_id)
+        if session and session.used_native:
+            await self.stop(agent_id, "原生 Console 授权已撤销，终端已关闭。")
+
+    def set_native(self, agent_id: uuid.UUID, viewer: Viewer, enabled: bool) -> None:
+        session = self._sessions.get(agent_id)
+        if not session or viewer not in session.viewers or (enabled and viewer.close_code):
+            raise AgentNotRunning
+        if session.native_owner and session.native_owner is not viewer:
+            raise InputRejected("另一窗口正在使用原生 Console，请先在该窗口切回受控模式。")
+        if enabled and not session.running:
+            raise InputRejected("请先在受控模式重启智能体终端。")
+        if viewer.native != enabled:
+            session.change_owner(viewer, enabled)
+        viewer.send({"type": "mode", "native": enabled})
+
+    async def write(self, agent_id: uuid.UUID, data: bytes, *, generation: int | None = None,
+                    native: Viewer | None = None) -> None:
         """Input for the program; a program that ended is started again first (its conversation continues)."""
         session = self._sessions.get(agent_id)
         if session is None:
@@ -322,7 +359,11 @@ class TerminalManager:
         async with session.lock:
             if self._sessions.get(agent_id) is not session:
                 raise RuntimeUnavailable("console session replaced")  # closed with 4503: the page reconnects
+            if session.native_owner is not native or (native and (not native.native or native.close_code)):
+                raise InputRejected("当前窗口没有终端输入权。")
             if not session.running:
+                if native:
+                    raise InputRejected("终端已退出，请切回受控模式。")
                 await self._start(session)
                 session.broadcast({"type": "attached", "restarted": True, "cols": session.cols, "rows": session.rows})
             if generation is not None and session.generation != generation:
@@ -331,9 +372,11 @@ class TerminalManager:
             await session.writer.drain()
             session.last_activity = time.monotonic()
 
-    async def resize(self, agent_id: uuid.UUID, cols: int, rows: int) -> None:
+    async def resize(self, agent_id: uuid.UUID, cols: int, rows: int, *, viewer: Viewer | None = None) -> None:
         session = self._sessions.get(agent_id)
         if session is None or (session.cols, session.rows) == (cols, rows):
+            return
+        if session.native_owner and session.native_owner is not viewer:
             return
         session.cols, session.rows = cols, rows
         if session.exec_id:
@@ -347,6 +390,8 @@ class TerminalManager:
             return
         async with session.lock:
             await self._hang_up(session)
+            if session.native_owner:
+                self.set_native(agent_id, session.native_owner, False)
             session.scrollback.clear()
             if restart and session.viewers:
                 session.broadcast({"type": "reset"})
@@ -410,6 +455,8 @@ class TerminalManager:
         finally:
             if session.writer is writer:  # not replaced by a restart meanwhile
                 session.writer = session.exec_id = None
+                if session.native_owner:
+                    self.set_native(session.agent_id, session.native_owner, False)
                 session.broadcast({"type": "exited"})
             writer.close()
 

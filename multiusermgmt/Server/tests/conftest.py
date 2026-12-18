@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 import sys
@@ -252,6 +253,7 @@ def env(database_url):
     with psycopg.connect(database_url, autocommit=True) as conn:
         conn.execute(f"TRUNCATE {', '.join(TABLES)} CASCADE")
     settings = Settings(database_url=database_url, jwt_secret="t" * 48, public_base_url="https://testserver",
+                        podman_url="unix:///run/test/podman.sock",
                         verification_resend_seconds=0, qq_app_id="101", qq_app_key="qq-key",
                         wechat_app_id="wx-web", wechat_app_secret="wx-web-secret",
                         wechat_mp_app_id="wx-mp", wechat_mp_app_secret="wx-mp-secret",
@@ -267,6 +269,7 @@ def env(database_url):
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(providers))
     app = create_app(settings, runtime=runtime, http_client=http, mailer=mailer)
-    with TestClient(app) as client:
+    # Psycopg async connections require a selector event loop on Windows.
+    with TestClient(app, backend_options={"loop_factory": asyncio.SelectorEventLoop}) as client:
         yield SimpleNamespace(client=client, mailer=mailer, runtime=runtime, database_url=database_url,
                               settings=settings, http=http, wechat_people=wechat_people)

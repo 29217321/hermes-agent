@@ -38,6 +38,7 @@
         <button aria-controls="storage">附件与存储管理</button>
         <button aria-controls="global">智能体全局配置</button>
         <button aria-controls="sync">配置同步</button>
+        <button aria-controls="native">原生 Console 授权</button>
       </nav>
       <main>
         <small>平台配置 / HERMES AGENT</small>
@@ -130,6 +131,16 @@
           <footer><button>保存全部配置</button><span id="updated"></span></footer>
           <p>一并保存前三页的更改，立即同步运行中智能体的配置文件。暂停的智能体恢复时同步。已有容器的资源限制需单独部署。</p>
         </form>
+        <section id="native" hidden>
+          <h1>原生 Console 授权</h1>
+          <p>默认关闭。授权覆盖该用户的所有智能体，允许 Hermes 命令和容器内 Shell。主机还须通过隔离检查。撤销会中断使用过原生模式的终端。</p>
+          <form id="native-search">
+            <label>搜索用户<input id="native-query" placeholder="邮箱、昵称或用户 ID"></label>
+            <button>查询</button>
+          </form>
+          <p id="native-note" role="status"></p>
+          <div id="native-users"></div>
+        </section>
         <section id="sync" hidden>
           <h1>配置同步 <span id="version"></span></h1>
           <p>按最新平台版本统计。已同步表示配置脚本执行成功，不代表运行中的对话已重新加载。</p>

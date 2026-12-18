@@ -8,7 +8,8 @@ JSON text frames: ``attached`` (program started anew or not, terminal size), ``e
 the next input starts it again), ``reset`` (a new conversation: clear the screen), ``rejected`` (an input
 refused, with the reason) and ``closed`` (before the server closes the connection, with the reason). The
 browser sends JSON text frames only: ``{"type": "line", "text"}``, ``{"type": "key", "key"}`` and
-``{"type": "resize", "cols", "rows"}`` (checked by terminal_sessions.line_input / key_input). Close codes 4401 (ticket),
+``{"type": "resize", "cols", "rows"}``. An approved ``mode`` switch grants exclusive ``input`` frames.
+Close codes 4401 (ticket),
 4403 (origin), 4409 (agent not running), 4412 (no model configured), 4429 (too many windows / fell behind) and 4503 (runtime) tell the
 page what happened.
 """
@@ -49,6 +50,7 @@ CLOSE_NO_MODEL = 4412
 class ConsoleTicketOut(BaseModel):
     ticket: str
     expires_in: int
+    native_allowed: bool
 
 
 class ConsoleTickets:
@@ -56,21 +58,22 @@ class ConsoleTickets:
     header there). Kept in memory: the service runs one process."""
 
     def __init__(self) -> None:
-        self._tickets: dict[str, tuple[uuid.UUID, uuid.UUID, float]] = {}
+        self._tickets: dict[str, tuple[uuid.UUID, uuid.UUID, uuid.UUID, float]] = {}
 
-    def issue(self, user_id: uuid.UUID, agent_id: uuid.UUID) -> str:
+    def issue(self, user_id: uuid.UUID, agent_id: uuid.UUID, session_id: uuid.UUID) -> str:
         now = time.monotonic()
-        self._tickets = {k: v for k, v in self._tickets.items() if v[2] > now}
+        self._tickets = {k: v for k, v in self._tickets.items() if v[3] > now}
         ticket = secrets.token_urlsafe(32)
-        self._tickets[hashlib.sha256(ticket.encode()).hexdigest()] = (user_id, agent_id, now + TICKET_TTL_SECONDS)
+        self._tickets[hashlib.sha256(ticket.encode()).hexdigest()] = (
+            user_id, agent_id, session_id, now + TICKET_TTL_SECONDS)
         return ticket
 
-    def redeem(self, ticket: str, agent_id: uuid.UUID) -> uuid.UUID | None:
+    def redeem(self, ticket: str, agent_id: uuid.UUID) -> tuple[uuid.UUID, uuid.UUID] | None:
         """The user the ticket was issued to, if it is fresh and for this agent; it cannot be used again."""
         entry = self._tickets.pop(hashlib.sha256(ticket.encode()).hexdigest(), None)
-        if entry is None or entry[2] < time.monotonic() or entry[1] != agent_id:
+        if entry is None or entry[3] < time.monotonic() or entry[1] != agent_id:
             return None
-        return entry[0]
+        return entry[0], entry[2]
 
 
 def _origin(url: str) -> str:
@@ -81,14 +84,57 @@ def _origin(url: str) -> str:
 @router.post("/{agent_id}/console/ticket")
 async def console_ticket(agent_id: uuid.UUID, request: Request, user: CurrentUserDep, pool: PoolDep) -> ConsoleTicketOut:
     async with pool.connection() as conn:
-        cur = await conn.execute("SELECT status FROM agents WHERE id = %s AND user_id = %s", (agent_id, user.id))
+        cur = await conn.execute("""SELECT a.status, g.user_id IS NOT NULL AS native_allowed FROM agents a
+                                    LEFT JOIN native_console_grants g ON g.user_id=a.user_id
+                                    WHERE a.id = %s AND a.user_id = %s""", (agent_id, user.id))
         agent = await cur.fetchone()
     if agent is None:
         raise api_error(404, "agent_not_found", "智能体不存在")
     if agent["status"] != "running":
         raise api_error(409, "agent_not_ready", "智能体未在运行，无法打开交互窗口")
     tickets: ConsoleTickets = request.app.state.console_tickets
-    return ConsoleTicketOut(ticket=tickets.issue(user.id, agent_id), expires_in=TICKET_TTL_SECONDS)
+    return ConsoleTicketOut(ticket=tickets.issue(user.id, agent_id, user.session_id),
+                            expires_in=TICKET_TTL_SECONDS, native_allowed=agent["native_allowed"])
+
+
+async def _access(conn, agent_id, user_id, session_id):
+    cur = await conn.execute(
+        """SELECT a.status, c.host, c.container_name, g.user_id IS NOT NULL AS native_allowed
+           FROM agents a JOIN users u ON u.id=a.user_id JOIN auth_sessions s ON s.user_id=u.id
+           JOIN user_containers c ON c.user_id=u.id
+           LEFT JOIN native_console_grants g ON g.user_id=u.id
+           WHERE a.id=%s AND u.id=%s AND u.status='active' AND s.id=%s
+             AND s.revoked_at IS NULL AND s.expires_at>now()""", (agent_id, user_id, session_id))
+    return await cur.fetchone()
+
+
+async def _check_native(app, agent_id, user_id, session_id):
+    async with app.state.pool.connection() as conn:
+        row = await _access(conn, agent_id, user_id, session_id)
+    if not row or row["status"] != "running" or not row["native_allowed"]:
+        raise InputRejected("未获原生 Console 授权，请联系管理员。")
+    try:
+        await asyncio.to_thread(app.state.runtime.check_native_console, row["host"], row["container_name"], user_id)
+    except RuntimeUnavailable as exc:
+        logger.warning("Native isolation check failed for %s: %s", agent_id, exc)
+        raise InputRejected("主机隔离检查未通过，请管理员检查磁盘配额并重新应用网络规则。") from exc
+
+
+async def _watch_access(app, viewer, agent_id, user_id, session_id):
+    while True:
+        await asyncio.sleep(15)
+        if viewer.native:
+            try:
+                await _check_native(app, agent_id, user_id, session_id)
+            except InputRejected as exc:
+                viewer.close(CLOSE_FORBIDDEN, {"type": "closed", "reason": str(exc)})
+                return
+        else:
+            async with app.state.pool.connection() as conn:
+                row = await _access(conn, agent_id, user_id, session_id)
+            if not row or row["status"] != "running":
+                viewer.close(CLOSE_UNAUTHORIZED)
+                return
 
 
 def _size(websocket: WebSocket) -> tuple[int, int]:
@@ -109,15 +155,13 @@ async def console_terminal(websocket: WebSocket, agent_id: uuid.UUID, ticket: st
     if origin is not None and origin.lower() != _origin(settings.public_base_url):
         await websocket.close(code=CLOSE_FORBIDDEN, reason="origin")
         return
-    user_id = app.state.console_tickets.redeem(ticket, agent_id)
-    if user_id is None:
+    identity = app.state.console_tickets.redeem(ticket, agent_id)
+    if identity is None:
         await websocket.close(code=CLOSE_UNAUTHORIZED, reason="ticket")
         return
+    user_id, session_id = identity
     async with app.state.pool.connection() as conn:
-        cur = await conn.execute(
-            """SELECT a.status FROM agents a JOIN users u ON u.id = a.user_id
-                WHERE a.id = %s AND a.user_id = %s AND u.status = 'active'""", (agent_id, user_id))
-        agent = await cur.fetchone()
+        agent = await _access(conn, agent_id, user_id, session_id)
         model = agent is not None and await has_model(conn, agent_id)
     if agent is None or agent["status"] != "running":
         await websocket.close(code=CLOSE_NOT_READY, reason="not running")
@@ -140,9 +184,14 @@ async def console_terminal(websocket: WebSocket, agent_id: uuid.UUID, ticket: st
         await websocket.close(code=CLOSE_RUNTIME, reason="runtime unavailable")
         return
     tasks = [asyncio.create_task(_to_browser(websocket, viewer)),
-             asyncio.create_task(_from_browser(websocket, viewer, terminals, agent_id, user_id))]
+             asyncio.create_task(_from_browser(websocket, viewer, terminals, agent_id, user_id, session_id)),
+             asyncio.create_task(_watch_access(app, viewer, agent_id, user_id, session_id))]
     try:
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            if not task.cancelled() and (error := task.exception()) and not isinstance(error, WebSocketDisconnect):
+                logger.error("Console connection failed for %s", agent_id, exc_info=error)
+                viewer.close_code = CLOSE_RUNTIME
     finally:
         terminals.detach(agent_id, viewer)
         for task in tasks:
@@ -164,7 +213,7 @@ async def _to_browser(websocket: WebSocket, viewer: Viewer) -> None:
 
 
 async def _from_browser(websocket: WebSocket, viewer: Viewer, terminals: TerminalManager,
-                        agent_id: uuid.UUID, user_id: uuid.UUID) -> None:
+                        agent_id: uuid.UUID, user_id: uuid.UUID, session_id: uuid.UUID) -> None:
     while True:
         text = await websocket.receive_text()
         if len(text.encode()) > MAX_MESSAGE_BYTES:
@@ -173,7 +222,31 @@ async def _from_browser(websocket: WebSocket, viewer: Viewer, terminals: Termina
         try:
             message = json.loads(text)
             kind = message.get("type") if isinstance(message, dict) else None
-            if kind == "line" and "attachment_ids" in message:
+            if kind == "mode":
+                enabled = message.get("native")
+                if not isinstance(enabled, bool):
+                    raise InputRejected("Console 模式无效")
+                if enabled:
+                    await _check_native(websocket.app, agent_id, user_id, session_id)
+                    # Serialize ownership assignment with a revocation during the host check.
+                    async with websocket.app.state.pool.connection() as conn:
+                        grant = await conn.execute(
+                            "SELECT 1 FROM native_console_grants WHERE user_id=%s FOR SHARE", (user_id,))
+                        if not await grant.fetchone():
+                            raise InputRejected("原生 Console 授权已撤销。")
+                        terminals.set_native(agent_id, viewer, True)
+                else:
+                    terminals.set_native(agent_id, viewer, False)
+            elif kind == "resize":
+                await terminals.resize(agent_id, *clamp_size(message.get("cols"), message.get("rows")), viewer=viewer)
+            elif kind == "input" and viewer.native:
+                data = message.get("data")
+                if not isinstance(data, str) or not data:
+                    raise InputRejected("原生终端输入无效")
+                await terminals.write(agent_id, data.encode("utf-8"), native=viewer)
+            elif viewer.native:
+                raise InputRejected("请切回受控模式发送消息或附件。")
+            elif kind == "line" and "attachment_ids" in message:
                 await attachments.submit(websocket.app.state.pool, terminals, agent_id, user_id,
                                          message.get("text", ""), message["attachment_ids"])
                 viewer.send({"type": "submitted", "attachment_ids": message["attachment_ids"]})
@@ -181,8 +254,8 @@ async def _from_browser(websocket: WebSocket, viewer: Viewer, terminals: Termina
                 await terminals.write(agent_id, line_input(message.get("text")))
             elif kind == "key":
                 await terminals.write(agent_id, key_input(message.get("key")))
-            elif kind == "resize":
-                await terminals.resize(agent_id, *clamp_size(message.get("cols"), message.get("rows")))
+            else:
+                raise InputRejected("当前模式不支持该输入。")
         except (ValueError, InputRejected) as exc:
             viewer.send({"type": "rejected", "message": str(exc) if isinstance(exc, InputRejected) else "消息格式不正确"})
         except AgentNotRunning:

@@ -1,9 +1,7 @@
 // Web console: xterm.js showing the agent's Hermes command-line chat, which runs on a pseudo-terminal kept by
 // the server (Server/terminal_sessions.py). This page only attaches to it over a WebSocket: closing the page,
 // reloading it or losing the network leaves the program and its task running; reattaching replays the
-// recent output, then follows live. Typed text goes through the input line at the bottom of the terminal
-// (each line is checked by the server before Hermes sees it, so raw keystrokes never reach Hermes); only a few
-// keys pass directly (Enter, ↑/↓, Space, Esc, digits) for Hermes' menus.
+// recent output, then follows live. Only a server-approved native writer sends xterm input directly.
 
 import { Terminal } from '../vendor/xterm/xterm.js';
 import { FitAddon } from '../vendor/xterm/addon-fit.js';
@@ -14,7 +12,7 @@ import { h } from './dom.js';
 const RETRY_DELAYS = [1000, 2000, 5000, 10000, 20000];
 const CLOSE_REASONS = {
   4401: '连接凭证已过期，正在重新连接…',
-  4403: '当前网址不被允许连接，请从平台首页进入。',
+  4403: '来源、授权或主机隔离检查未通过，请刷新页面或联系管理员。',
   4409: '智能体未在运行。',
   4412: '暂无可用模型。请在“配置智能体 → 模型选择”中选择其他模型或联系管理员。',
   4429: '该智能体打开的窗口过多（刚断开的连接可能尚未释放），稍后自动重试…',
@@ -47,7 +45,7 @@ function hideSessionTitle(row) {
 
 // Hermes redraws its composer in place with ANSI cursor movements. Leave the PTY and
 // xterm buffer intact so redraws, menu selection and scrollback keep their coordinates.
-function installChatView(term, screen, profile) {
+function installChatView(term, screen, profile, isNative) {
   const rows = screen.querySelector('.xterm-rows');
   if (!rows || !profile) return;
   const prefix = `${profile} ❯`;
@@ -62,7 +60,7 @@ function installChatView(term, screen, profile) {
     const hide = new Set();
     let empty = false;
     const y = buffer.baseY + buffer.cursorY - buffer.viewportY;
-    if (buffer.type === 'normal' && y > 0 && y < term.rows) {
+    if (!isNative() && buffer.type === 'normal' && y > 0 && y < term.rows) {
       const prompt = line(y);
       const top = line(y - 1);
       const normal = prompt.startsWith(prefix);
@@ -120,7 +118,7 @@ export function consolePrefs(agent) {
   }
 }
 
-export function createTerminal(agent, { readOnly = false } = {}) {
+export function createTerminal(agent, { readOnly = false, switchButton } = {}) {
   const mobile = window.matchMedia('(max-width: 760px)');
   let prefs = consolePrefs(agent);
   let ws = null;
@@ -131,6 +129,9 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   let retryTimer = null;
   let fitFrame = null;
   let sentSize = '';
+  let native = false;
+  let readOnly = false;
+  let switching = false;
 
   const screen = h('div', { class: 'term-screen' });
   const state = h('span', { class: 'term-state' }, '连接中…');
@@ -210,10 +211,42 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     ws.send(JSON.stringify(message));
     return true;
   };
+  function setMode(enabled) {
+    native = enabled;
+    switching = false;
+    if (switchButton) {
+      switchButton.disabled = false;
+      switchButton.setAttribute('aria-pressed', String(native));
+      switchButton.title = native ? '切换到受控 Console' : '切换到原生 Console（允许容器内 Shell）';
+    }
+    form.hidden = keys.hidden = native || closed;
+    state.textContent = native ? '原生 Console' : '就绪';
+    term.options.disableStdin = !native;
+    term.options.cursorInactiveStyle = native ? 'outline' : 'none';
+    term.options.theme = { ...THEME, cursor: native ? THEME.foreground : 'transparent' };
+    term.textarea.readOnly = !native;
+    term.textarea.tabIndex = native ? 0 : -1;
+    term.textarea.inputMode = native ? 'text' : 'none';
+    term.refresh(0, term.rows - 1);
+    sentSize = '';
+    refit();
+  }
+  term.onData(data => {
+    if (!native || switching || closed || !data) return;
+    // Bound JSON size even when control characters require six-byte escapes.
+    for (let i = 0; i < data.length;) {
+      let end = Math.min(i + 8192, data.length);
+      if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1])) end--;
+      if (!sendJson({ type: 'input', data: data.slice(i, end) })) break;
+      i = end;
+    }
+  });
   function sendKey(key) {
+    if (native || switching || readOnly) return;
     sendJson({ type: 'key', key });
   }
   function submit() {
+    if (native || switching || readOnly) return;
     if (files.submit(sendJson)) return;
     const text = input.value;
     if (!text.trim()) {
@@ -257,7 +290,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     if (typeof event.data !== 'string') {
       // xterm follows output only at the bottom. When pinned, retain the current row even there.
       const buffer = term.buffer.active;
-      const pinned = !prefs.follow && buffer.viewportY === buffer.baseY ? buffer.viewportY : null;
+      const pinned = !native && !prefs.follow && buffer.viewportY === buffer.baseY ? buffer.viewportY : null;
       term.write(new Uint8Array(event.data), () => {
         if (disposed) return;
         if (pinned !== null && buffer.viewportY === buffer.baseY) term.scrollToLine(pinned);
@@ -267,9 +300,23 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     }
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
-    if (message.type === 'attached') {
+    if (message.type === 'mode') {
+      setMode(message.native);
+      showNotice('');
+      if (native) term.focus();
+      else if (!mobile.matches) input.focus({ preventScroll: true });
+    } else if (message.type === 'readonly') {
+      readOnly = message.active;
+      form.hidden = keys.hidden = readOnly || closed;
+      if (switchButton) switchButton.disabled = readOnly || switching;
+      state.textContent = readOnly ? '只读 · 另一窗口正在使用原生 Console' : '就绪';
+      sentSize = '';
+      refit();
+    } else if (message.type === 'attached') {
       // The output that follows starts with the server's scrollback: a fresh screen avoids showing it twice.
       term.reset();
+      readOnly = false;
+      setMode(false);
       retries = 0;
       state.textContent = '就绪';
       showNotice('');
@@ -289,6 +336,8 @@ export function createTerminal(agent, { readOnly = false } = {}) {
       term.scrollToBottom();
       showNotice('');
     } else if (message.type === 'rejected') {
+      switching = false;
+      if (switchButton) switchButton.disabled = readOnly;
       files.release();
       showNotice(message.message, 'warning');
     } else if (message.type === 'closed') {
@@ -300,6 +349,8 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     files.release();
     ws = null;
     if (closed) return;
+    if (switchButton) switchButton.hidden = true;
+    if (native || switching) setMode(false);
     if (FINAL_CLOSE.has(event.code)) {
       lock(CLOSE_REASONS[event.code], '已断开');
       return;
@@ -317,10 +368,15 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     connecting = true;
     let ticket;
     try {
-      ticket = (await api(`api/agents/${agent.id}/console/ticket`, { method: 'POST' })).ticket;
+      const access = await api(`api/agents/${agent.id}/console/ticket`, { method: 'POST' });
+      ticket = access.ticket;
+      if (!closed && switchButton) {
+        switchButton.hidden = !access.native_allowed;
+        switchButton.disabled = true;
+      }
     } catch (error) {
       if (closed) return;
-      if (error.status === 409 || error.status === 404) { lock(error.message, '已断开'); return; }
+      if ([401, 409, 404].includes(error.status)) { lock(error.message, '已断开'); return; }
       onClose({ code: 0 });
       return;
     } finally {
@@ -378,6 +434,8 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   // Read-only: no connection, the input line goes away.
   function lock(message, label = '已暂停') {
     closed = true;
+    if (switchButton) switchButton.hidden = true;
+    if (native || switching) setMode(false);
     clearTimeout(retryTimer);
     ws?.close(1000, 'locked');
     ws = null;
@@ -399,7 +457,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
   requestAnimationFrame(() => {
     if (disposed) return;
     term.open(screen);
-    installChatView(term, screen, agent.profile);
+    installChatView(term, screen, agent.profile, () => native);
     term.textarea.readOnly = true;
     term.textarea.tabIndex = -1;
     term.textarea.inputMode = 'none';
@@ -416,6 +474,13 @@ export function createTerminal(agent, { readOnly = false } = {}) {
 
   return {
     element,
+    toggleMode: () => {
+      if (closed || switching || switchButton?.hidden || switchButton?.disabled) return;
+      if (sendJson({ type: 'mode', native: !native })) {
+        switching = true;
+        if (switchButton) switchButton.disabled = true;
+      }
+    },
     lock,
     startNewSession,
     setPrefs: (next) => {
@@ -426,6 +491,7 @@ export function createTerminal(agent, { readOnly = false } = {}) {
     },
     focus: () => { if (!form.hidden && !mobile.matches) input.focus({ preventScroll: true }); },
     dispose: () => {
+      if (switchButton) switchButton.hidden = true;
       files.reset();
       closed = true;
       disposed = true;

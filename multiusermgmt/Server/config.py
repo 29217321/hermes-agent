@@ -107,6 +107,7 @@ class Settings:
     podman_url: str = field(default_factory=_default_podman_url)
     # User container data on each host: <root>/users/<user id>/containers/<container id>/hermes-home (see agent_runtime).
     agent_data_root: str = str(Path.home() / "multiusermgmt_data")
+    agent_project_quota_gib: int = 0
     # From AGENT_HOSTS_FILE; empty means one unlimited host "local" at podman_url (see hosts()).
     agent_hosts: tuple[HostConfig, ...] = ()
     agent_image: str = "docker.io/nousresearch/hermes-agent:latest"
@@ -336,6 +337,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         podman_url=text("PODMAN_URL", _default_podman_url()),
         agent_hosts=agent_hosts,
         agent_data_root=agent_data_root,
+        agent_project_quota_gib=_int(env, "AGENT_PROJECT_QUOTA_GIB", 0),
         agent_image=_require_qualified_image(text("HERMES_AGENT_IMAGE", "docker.io/nousresearch/hermes-agent:latest")),
         hermes_install=hermes_install,
         agent_base_image=_require_qualified_image(text("AGENT_BASE_IMAGE", "docker.io/library/ubuntu:24.04"), "AGENT_BASE_IMAGE"),
