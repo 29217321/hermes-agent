@@ -1,4 +1,5 @@
-import { onSignedOut, refreshSession, session } from './api.js';
+import { ApiError, onSignedOut, refreshSession, session } from './api.js';
+import { h, statusLine } from './dom.js';
 import { setupPwa } from './pwa.js';
 import { currentRoute, navigate } from './router.js';
 import { renderAuth } from './views/auth.js';
@@ -50,9 +51,17 @@ function trackViewport() {
 }
 
 async function boot() {
-  setupPwa();
-  trackViewport();
-  await refreshSession(); // restores a session from the HttpOnly cookie (reload, SSO return)
+  root.setAttribute('aria-busy', 'true');
+  root.replaceChildren(h('p', { class: 'boot-text' }, '正在加载…'));
+  try {
+    await refreshSession();
+  } catch (error) {
+    root.removeAttribute('aria-busy');
+    const message = error instanceof ApiError ? error.message : '无法检查登录状态，请检查网络后重试。';
+    root.replaceChildren(h('div', {}, statusLine(message, 'error'),
+      h('button', { class: 'btn btn-primary', onclick: boot }, '重新加载')));
+    return;
+  }
   onSignedOut(() => navigate('/login?expired=1'));
   window.addEventListener('hashchange', render);
   root.classList.remove('boot');
@@ -60,4 +69,6 @@ async function boot() {
   render();
 }
 
+setupPwa();
+trackViewport();
 boot();

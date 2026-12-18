@@ -118,7 +118,7 @@ export function consolePrefs(agent) {
   }
 }
 
-export function createTerminal(agent, { readOnly = false, switchButton } = {}) {
+export function createTerminal(agent, { readOnly: paused = false, switchButton } = {}) {
   const mobile = window.matchMedia('(max-width: 760px)');
   let prefs = consolePrefs(agent);
   let ws = null;
@@ -468,7 +468,7 @@ export function createTerminal(agent, { readOnly = false, switchButton } = {}) {
     window.addEventListener('orientationchange', onViewport);
     document.addEventListener('visibilitychange', onVisible);
     document.fonts?.ready.then(refit);
-    if (readOnly) lock('智能体已暂停，恢复后可以继续对话并查看之前的记录。');
+    if (paused) lock('智能体已暂停，恢复后可以继续对话并查看之前的记录。');
     else connect();
   });
 

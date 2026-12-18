@@ -1391,6 +1391,15 @@ step_write_env() {
   info "Back up MODEL_CONFIG_KEY from Server/.env: without it, saved model tokens cannot be decrypted."
 }
 
+wait_for_health() {
+  local url="$1"
+  for _ in $(seq 1 30); do
+    if grep -q '"ok"' <<<"$(curl -fsk --max-time 3 "$url" 2>/dev/null || true)"; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
 step_service() {
   [ "$USER_MANAGER" = 1 ] || return 0
   section "Service ($UNIT_NAME)"
@@ -1434,10 +1443,7 @@ WantedBy=default.target"
   fi
   if systemctl --user is-active --quiet "$UNIT_NAME"; then
     healthy=0
-    for _ in $(seq 1 30); do
-      if grep -q '"ok"' <<<"$(curl -fsk --max-time 3 "$SCHEME://127.0.0.1:$PORT/api/health" 2>/dev/null || true)"; then healthy=1; break; fi
-      sleep 1
-    done
+    if wait_for_health "$SCHEME://127.0.0.1:$PORT/api/health"; then healthy=1; fi
     if [ "$healthy" = 1 ]; then ok "health check: $SCHEME://127.0.0.1:$PORT/api/health"; else
       bad "service is not answering on port $PORT"
       todo "$ME reads why: journalctl --user -u $UNIT_NAME -n 50"
@@ -1678,7 +1684,7 @@ check_loop_source() {
 }
 
 cmd_enable_loop_quota() {
-  local service_state
+  local service_state restart=0
   quota_settings
   [[ "$LOOP_GIB" =~ ^[1-9][0-9]{0,4}$ ]] && (( LOOP_GIB > QUOTA_GIB && LOOP_GIB <= 65536 )) ||
     die "expected USER_GiB < TOTAL_GiB <= 65536"
@@ -1698,19 +1704,27 @@ cmd_enable_loop_quota() {
   sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" loop "$MY_UID" "$LOOP_GIB" "$QUOTA_GIB"
   sudo systemctl daemon-reload
   service_state="$(systemctl --user show -p ActiveState --value "$UNIT_NAME")"
-  if [ "$service_state" = active ]; then
-    systemctl --user stop "$UNIT_NAME"
-    trap 'systemctl --user start "$UNIT_NAME" || echo "Failed to start $UNIT_NAME" >&2' EXIT
-  elif [ "$service_state" != inactive ] && [ "$service_state" != failed ]; then
-    die "unexpected $UNIT_NAME state: $service_state; retry after the service settles"
-  fi
+  case "$service_state" in
+    active|activating|reloading)
+      # A synchronous stop also cancels a pending Restart=on-failure retry.
+      info "Stopping $UNIT_NAME ($service_state) for storage cutover"
+      systemctl --user stop "$UNIT_NAME"
+      restart=1
+      trap 'systemctl --user start "$UNIT_NAME" || echo "Failed to start $UNIT_NAME" >&2' EXIT ;;
+    inactive|failed) info "Leaving $UNIT_NAME stopped ($service_state)" ;;
+    *) die "unexpected $UNIT_NAME state: $service_state; retry after the service settles" ;;
+  esac
   check_loop_source
   DATA_ROOT="$LOOP_ROOT"
   install_quota
   env_set AGENT_DATA_ROOT "$DATA_ROOT"
-  if [ "$service_state" = active ]; then
+  if [ "$restart" = 1 ]; then
     trap - EXIT
-    systemctl --user start "$UNIT_NAME"
+    if ! systemctl --user start "$UNIT_NAME" ||
+       ! wait_for_health http://127.0.0.1:8443/api/health ||
+       ! systemctl --user is-active --quiet "$UNIT_NAME"; then
+      die "Storage configured, but $UNIT_NAME is not healthy. Run: journalctl --user -u $UNIT_NAME -n 50 --no-pager"
+    fi
   fi
   finish "loop storage ready: $LOOP_GIB GiB, $QUOTA_GIB GiB per user at $DATA_ROOT"
 }

@@ -49,17 +49,29 @@ async function toError(response) {
 }
 
 export function refreshSession() {
-  refreshing ??= fetch('api/auth/refresh', { method: 'POST', credentials: 'same-origin', headers: FETCH_HEADER })
+  if (refreshing) return refreshing;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  refreshing = fetch('api/auth/refresh', {
+    method: 'POST', credentials: 'same-origin', headers: FETCH_HEADER, signal: controller.signal,
+  })
     .then(async (response) => {
-      if (!response.ok) {
+      if (response.status === 401) {
         forget();
         return false;
       }
+      if (!response.ok) throw await toError(response);
       accept(await response.json());
       return true;
     })
-    .catch(() => false)
-    .finally(() => { refreshing = null; });
+    .catch((error) => {
+      if (controller.signal.aborted) throw new ApiError(0, 'refresh_timeout', '登录状态检查超时，请检查网络后重试。');
+      throw error;
+    })
+    .finally(() => {
+      clearTimeout(timeout);
+      refreshing = null;
+    });
   return refreshing;
 }
 
@@ -86,7 +98,7 @@ async function send(path, { method = 'GET', body, signal, progress } = {}, retry
     method, headers, signal, credentials: 'same-origin',
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  // An expired access token: refresh once and replay; if that fails, the session is over.
+  // Only a rejected session signs the user out; a temporary network error does not.
   if (response.status === 401 && retry && accessToken !== null) {
     if (await refreshSession()) return send(path, { method, body, signal, progress }, false);
     forget();
