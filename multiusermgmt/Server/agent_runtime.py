@@ -82,9 +82,14 @@ CPU_PERIOD_US = 100_000
 # decides at boot whether it serves every profile; an explicit setting is used as is, so a user whose
 # first agent is being created gets a gateway that also picks up the profiles added later.
 BOOT_SCRIPT = """\
-hermes config set gateway.multiplex_profiles true </dev/null >/dev/null \\
+if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
+  set -- /bin/sh -c "$MUM_HERMES_LAUNCHER" hermes
+else
+  set -- hermes
+fi
+"$@" config set gateway.multiplex_profiles true </dev/null >/dev/null \\
   || echo "[multiusermgmt] could not enable gateway.multiplex_profiles" >&2
-exec hermes gateway run
+exec "$@" gateway run
 """
 
 # Runs through ``podman exec`` in a user's running container (``PodmanRuntime.configure_profile``): creates
@@ -636,21 +641,21 @@ class PodmanRuntime:
         s = self._settings
         env: dict[str, str] = {}
         options: dict = {"mounts": []}
-        script = BOOT_SCRIPT
         if s.hermes_install is not None:
             env = s.hermes_install.container_env()
-            script = host_install.PRELUDE + BOOT_SCRIPT
             options = {"mounts": s.hermes_install.mounts(), "userns_mode": "keep-id", "init": True,
                        "read_only": True, "read_write_tmpfs": True,
                        "cap_drop": ["ALL"], "working_dir": AGENT_DATA_DIR}
         env["HERMES_MANAGED_DIR"] = "/etc/hermes"
         managed = spec.data_dir.rsplit("/", 1)[0] + "/managed"
-        options["mounts"] = [*options["mounts"],
-                             {"type": "bind", "source": spec.data_dir, "target": AGENT_DATA_DIR, "read_only": False},
-                             {"type": "bind", "source": managed, "target": "/etc/hermes", "read_only": True}]
+        # podman-py preserves these bind flags through extended_mode, not mounts[].options.
+        options["volumes"] = {
+            spec.data_dir: {"bind": AGENT_DATA_DIR, "mode": "rw", "extended_mode": ["noexec", "nosuid", "nodev"]},
+            managed: {"bind": "/etc/hermes", "mode": "ro", "extended_mode": ["noexec", "nosuid", "nodev"]},
+        }
         return client.containers.create(
             spec.image,
-            command=["sh", "-c", script],
+            command=["sh", "-c", BOOT_SCRIPT],
             name=spec.container_name,
             hostname="hermes-agent",
             labels=_labels(spec),
@@ -903,7 +908,7 @@ class PodmanRuntime:
 
     def _container_argv(self, argv: list[str]) -> list[str]:
         if self._settings.hermes_install is not None and argv[:1] == ["hermes"]:
-            # Not the launcher file in the user's volume: the user can change that one.
+            # Start the trusted launcher without looking up a command in the user's workspace.
             return ["sh", "-c", host_install.LAUNCHER, "hermes", *argv[1:]]
         return argv
 

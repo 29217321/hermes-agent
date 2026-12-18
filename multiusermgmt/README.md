@@ -68,6 +68,7 @@ cd ~/hermes-mum/multiusermgmt
 | `./init.sh --add-slave NAME URL [--data-root DIR] [--max-agents N]` | Master | 核对 Slave 主机指纹，经 SSH 隧道检查 Slave，加入主机清单 | `~/.ssh/known_hosts`、`Server/hosts.json`、`.env` 的 `AGENT_HOSTS_FILE`，重启服务 |
 | `./init.sh --set-hermes-dir DIR` | Master | 检查 DIR 是完整的 Hermes 安装后，让 Agent 使用它（默认 `~/.hermes/hermes-agent`，装在别处时在 `./init.sh` 之前运行） | `.env` 的 `HERMES_INSTALL_DIR`（`.env` 不存在时先创建），服务运行中时重启 |
 | `./init.sh --build-base-image` | Master 或 Slave | 即使镜像已存在也重新构建，然后运行测试容器 | 当前用户的 Podman 镜像；缺少时安装 debootstrap |
+| `./init.sh --enable-loop-quota 50 5` | 单机 Master | 为全新部署创建 50 GiB ext4 镜像，每用户 5 GiB | 预分配镜像、挂载、备份并更新 fstab、安装配额助手、更新 `.env`，短暂停服切换 |
 | `./init.sh --check [--role slave]` | Master（或 Slave） | 执行 `./init.sh`（或 Slave 准备命令）的全部检查，不做修改。`./init.sh` 能以当前用户自行完成的项目（`Server/.venv` 及依赖、`Server/.env`、数据目录、`podman.socket`、单元文件、启动服务；当前用户有 sudo 时还包括创建数据库）标为 ↻，不算问题，在汇总中列出；只有需要 sudo 的步骤、管理员或手动处理的问题才使退出码为 1。在 Master 上还会经 SSH 隧道重新检查每台 Slave，包括 Hermes 版本是否与 Master 相同；`--check --role slave` 不检查 Hermes（路径只有 Master 知道） | 无 |
 
 `./init.sh` 在 Master 上依次检查和准备：
@@ -260,19 +261,52 @@ AGENT_BASE_IMAGE=localhost/hermes-agent-base:24.04
 
 ### 3b. 本机 ext4 用户配额与原生 Console
 
-在**创建第一个智能体之前**，以运行服务的普通用户在 `multiusermgmt` 执行：
+初次 `./init.sh` 完成后，在**创建第一个智能体之前**，以服务用户在 `multiusermgmt` 选择下面一种方式。两者都用 ext4 项目配额，覆盖本机 `local` 上同一用户的所有智能体、附件和工作区，不含容器日志、临时文件系统或 Slave。`AGENT_PROJECT_QUOTA_GIB=0` 表示不自动分配。**只改 `.env` 不能开启内核配额。**
+
+#### 方式 A：Loop 镜像（单机，系统分区未启用 project 时推荐）
+
+普通安装和 `./init.sh --check` 会检查数据挂载与镜像所在文件系统的可用空间，未配置时给出建议，**不会自行分配磁盘**。默认每用户 5 GiB，给宿主机保留至少 10 GiB，建议镜像最大 50 GiB。例如空闲 32 GiB 时建议 22 GiB；不足 16 GiB 时提示空间不足。多主机部署仅提示各节点单独配置，不自动分配 Slave 用户额度。
+
+```bash
+df -h /var/lib
+./init.sh --enable-loop-quota 50 5
+```
+
+第一个数字是共享镜像容量，第二个是每用户硬限额，单位 GiB。首次默认 50 和 5。输入 `ENABLE` 确认后，脚本预分配 `/var/lib/tanggou-storage/agents.ext4`，要求分配后至少还剩 10 GiB。仅格式化新文件，不重分区、不修改根文件系统特性，无需重启主机。文件系统元数据及保留空间占用部分容量，不能保证十个用户都写满 5 GiB。
+
+脚本挂载到 `/srv/tanggou-agents`，核对 Loop 后端文件和 `prjquota,noexec,nosuid,nodev`，备份并更新 `/etc/fstab` 供开机挂载。服务切换时会短暂停止，验证后设置 `AGENT_DATA_ROOT=/srv/tanggou-agents/data` 和 `AGENT_PROJECT_QUOTA_GIB=5`。原目录 `users/` 非空时拒绝切换，不迁移、不删除已有数据。已配置多主机时不支持该命令。
+
+容器的 `/opt/data` 和只读的 `/etc/hermes` 绑定挂载也显式设置 `noexec,nosuid,nodev`。分别禁止直接执行该挂载上的程序、忽略 setuid/setgid 及文件 capabilities、不把该挂载上的设备节点当作设备使用。原生 Console 的 `protect` 步骤检查容器内实际数据挂载。`noexec` **不能阻止解释器读取脚本**，也不限制其他挂载；不能替代容器、网络和权限隔离。不要把这三个选项施加到系统根目录。
+
+宿主机安装模式的网关和 PTY 通过只读运行环境启动，不在用户数据中创建可执行文件。基础镜像内的 `/usr/local/bin/hermes` 提供交互式 CLI 入口；已有本地基础镜像时，先执行 `./init.sh --build-base-image` 再创建测试容器。
+
+```bash
+findmnt --mountpoint /srv/tanggou-agents
+df -h /srv/tanggou-agents/data
+./init.sh --check
+# 创建测试用户的第一个智能体后：
+sudo repquota -P /srv/tanggou-agents
+```
+
+重复执行时使用原镜像容量，例如 `./init.sh --enable-loop-quota 50 8` 调整每用户额度，下次确保容器运行时应用，不批量调整正在运行的容器。不会重建已有镜像或自动扩容。启动时挂载失败不会阻止系统启动；恢复镜像并重新挂载后再启动服务。备份时要保证文件系统一致性，不要直接复制使用中的镜像作为唯一备份。
+
+#### 方式 B：直接使用现有 ext4 分区
 
 ```bash
 ./init.sh --enable-quota 5
 ```
 
-`AGENT_DATA_ROOT` 只指定数据位置。`Server/.env` 的 `AGENT_PROJECT_QUOTA_GIB=0` 表示不自动分配；上述命令首次省略数字时用 5 GiB，之后省略沿用已设置的大小。**仅改 `.env` 不能开启内核配额。** 配额覆盖本机 `local` 上同一用户的全部智能体、附件、工作区等持久数据，不包括镜像、容器日志、临时内存文件系统或远程 Slave。不另建卷。
+此方式保留原 `AGENT_DATA_ROOT`。首次省略数字时用 5 GiB，之后省略沿用已设置的大小。
 
 1. 脚本用 `findmnt` 确认数据目录所在的 ext4 设备、挂载点和选项，安装 `quota`、`nftables`、`e2fsprogs`。`rw,relatime` 没有显示 `prjquota`，不能据此认定已限额。
 2. 缺 `project`、`quota` 特性或项目配额 inode 时会停下，打印维护提示。若是系统根分区，先备份并确认可用救援控制台，在维护窗口从救援系统启动，重新核实设备和卸载状态，按提示离线检查、启用特性。**不要在已挂载的根分区执行这些维护命令**。正常启动后重新运行上面的命令。
 3. 特性就绪但 `/etc/fstab` 缺少 `prjquota` 时，脚本要求输入 `ENABLE`。只处理与当前设备匹配的单一 ext4 条目，先用 `findmnt --verify` 校验候选文件，备份原文件并打印备份路径，然后替换。不自动重挂载或重启。若当前挂载仍无 `prjquota`，安排重启后**再执行同一命令**。启动异常时在救援环境恢复备份。
-4. 验证当前挂载和内核配额查询后才写入 `.env`，重启正在运行的服务。`./init.sh --check` 检查已启用的配置。`/etc/tanggou-quota.json` 保存由管理员确认的目录、UID 和大小；`/var/lib/tanggou-projects/` 持久保存用户和项目号的对应关系，应随数据备份。`/etc/sudoers.d/tanggou-quota` 只允许服务 UID 免密执行固定的 `check` 和 `provision` 命令，不授权任意参数、网络规则管理或通用 sudo。
-5. 创建本机容器前，服务提交用户 UUID，由 root 安装的助手为新空目录设置项目硬限额和继承标志，并复核内核报告的容量；失败则拒绝创建。重复使用同一项目号，改额度后在下次 `ensure_container` 时应用，不批量更新运行中的用户。**不接管已有非空数据目录**。用全新测试账号创建智能体后，可检查 `df -h "$HOME/multiusermgmt_data/users/<用户UUID>"`（按实际数据目录替换）及 `sudo repquota -P /`（按实际挂载点替换）。
+
+#### 两种方式共用的配额与隔离检查
+
+验证当前挂载和内核配额查询后才写入 `.env`，重启正在运行的服务。`./init.sh --check` 检查已启用的配置。`/etc/tanggou-quota.json` 保存由管理员确认的目录、UID 和大小；`/var/lib/tanggou-projects/` 持久保存用户和项目号的对应关系，应随数据备份。`/etc/sudoers.d/tanggou-quota` 只允许服务 UID 免密执行固定的 `check` 和 `provision` 命令，不授权任意参数、网络规则管理或通用 sudo。
+
+创建本机容器前，服务提交用户 UUID，由 root 安装的助手为新空目录设置项目硬限额和继承标志，并复核内核报告的容量；失败则拒绝创建。重复使用同一项目号，改额度后在下次 `ensure_container` 时应用，不批量更新运行中的用户。**不接管已有非空数据目录**。用全新测试账号创建智能体后，可检查 `df -h "$HOME/multiusermgmt_data/users/<用户UUID>"`（按实际数据目录替换）及 `sudo repquota -P /`（按实际挂载点替换）。
 
 **原生 Console 还需要单独设置网络隔离。** 仅支持本机 Unix socket、宿主机安装模式、rootless Podman、keep-id、只读根文件系统、slirp4netns 和统一 cgroup v2。`/opt/data` 可写；临时文件使用 Podman 的可写 tmpfs，受内存限制。管理控制台 →「原生 Console 授权」搜索账号，复制用户 UUID、数据库容器 UUID（不是 Podman ID）和容器名。以服务用户获取运行中的 PID：
 

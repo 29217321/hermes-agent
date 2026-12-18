@@ -81,6 +81,9 @@ def _filesystem(directory: Path) -> str:
     device, fs, options = subprocess.check_output(
         ["findmnt", "-n", "-o", "SOURCE,FSTYPE,OPTIONS", "-T", str(directory)], text=True).split()
     _require(fs == "ext4" and "prjquota" in options.split(","), "ext4 with prjquota required")
+    if directory == Path("/srv/tanggou-agents/data"):
+        _require({"noexec", "nodev", "nosuid"} <= set(options.split(",")),
+                 "Loop storage requires noexec,nodev,nosuid")
     _require(os.stat(device).st_rdev == directory.stat().st_dev, "Unexpected filesystem device")
     return device
 
@@ -193,7 +196,11 @@ def protect(directory: Path, args):
              and int(status["CapEff"], 16) == 0 and int(status["CapBnd"], 16) == 0,
              "Expected unprivileged keep-id container with all capabilities dropped")
     home = directory / "containers" / str(args.container) / "hermes-home"
-    _require(home.samefile(proc / "root/opt/data"), "The container does not mount this user's data")
+    mounted = proc / "root/opt/data"
+    _require(home.samefile(mounted), "The container does not mount this user's data")
+    required = os.ST_NOEXEC | os.ST_NODEV | os.ST_NOSUID
+    _require(os.statvfs(mounted).f_flag & required == required,
+             "Container /opt/data requires noexec,nodev,nosuid")
     fd = os.open(home, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         _project(fd, args.project)

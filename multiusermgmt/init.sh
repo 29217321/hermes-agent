@@ -98,6 +98,14 @@ Commands (one per run)
                 Existing agent containers keep the old image until they are recreated.
       Changes:  this user's Podman image store; installs debootstrap (apt) if missing.
 
+  ./init.sh --enable-loop-quota [TOTAL_GiB [USER_GiB]]
+      Host:     single local master. Defaults: 50 GiB preallocated, 5 GiB per user.
+      Does:     creates a new ext4 image under /var/lib/tanggou-storage and mounts it at
+                /srv/tanggou-agents with prjquota,noexec,nosuid,nodev. Reserves 10 GiB for the host.
+                Setup and --check recommend a size without allocating storage.
+      Changes:  adds a backed-up fstab entry; sets AGENT_DATA_ROOT and AGENT_PROJECT_QUOTA_GIB.
+                No partition changes, migration, formatting of existing images or resizing.
+
   ./init.sh --enable-quota [GiB]
       Host:     local master, ext4. Default 5 GiB per user on first activation.
       Does:     checks project/quota features, offers a backed-up fstab change with explicit confirmation.
@@ -175,6 +183,8 @@ ADD_SLAVE_URL=""
 MAX_AGENTS_ARG=""
 HERMES_DIR_ARG=""
 QUOTA_GIB=""
+LOOP_GIB=50
+LOOP_ROOT=/srv/tanggou-agents/data
 QUOTA_HELPER=/usr/local/libexec/tanggou-isolation.py
 
 usage_error() { echo "init.sh: $1 (see ./init.sh --help)" >&2; exit 2; }
@@ -197,6 +207,10 @@ while [ $# -gt 0 ]; do
     --build-base-image) set_command build-base-image ;;
     --enable-quota)
       set_command enable-quota
+      if [[ ${2:-} =~ ^[0-9]+$ ]]; then QUOTA_GIB="$2"; shift; fi ;;
+    --enable-loop-quota)
+      set_command enable-loop-quota
+      if [[ ${2:-} =~ ^[0-9]+$ ]]; then LOOP_GIB="$2"; shift; fi
       if [[ ${2:-} =~ ^[0-9]+$ ]]; then QUOTA_GIB="$2"; shift; fi ;;
     --role) ROLE="${2:-}"; shift ;;
     --master-key) MASTER_KEY="${2:-}"; shift ;;
@@ -603,6 +617,9 @@ build_base_image() {
   if sudo debootstrap --variant=minbase --components=main,universe --include="$BASE_IMAGE_PACKAGES" \
        "$suite" "$rootfs" "$mirror" >"$rootfs.log" 2>&1; then
     printf 'deb %s %s main universe\n' "$mirror" "$suite" | sudo tee "$rootfs/etc/apt/sources.list" >/dev/null
+    # Keep the CLI entry point on the read-only image, never on the noexec user data mount.
+    printf '%s\n' '#!/bin/sh' 'exec /bin/sh -c "${MUM_HERMES_LAUNCHER:?}" hermes "$@"' \
+      | sudo install -D -m 755 /dev/stdin "$rootfs/usr/local/bin/hermes" || return 1
     sudo rm -rf "$rootfs"/var/lib/apt/lists/* "$rootfs"/var/cache/apt/archives/*.deb "$rootfs"/etc/hostname
     # Root-owned files become the container's root (= this user) in the rootless store.
     sudo tar -C "$rootfs" --numeric-owner -c . \
@@ -645,6 +662,10 @@ step_base_image() {
 step_data_root() {
   section "Agent data directory"
   case "$DATA_ROOT" in /*) ;; *) die "the agent data root must be an absolute path: $DATA_ROOT" ;; esac
+  if [ "$DATA_ROOT" = "$LOOP_ROOT" ] && ! mountpoint -q "${LOOP_ROOT%/data}"; then
+    bad "loop storage is not mounted; check the image and rerun --enable-loop-quota with its original size"
+    return 0
+  fi
   if [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ]; then
     ok "$DATA_ROOT (owned by $ME)"
   else
@@ -1576,12 +1597,39 @@ step_master_key() {
 # ---------------------------------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------------------------------
+storage_advice() {
+  local gib="$1" free size reserve
+  read -r free size reserve < <(python3 -I "$SERVER_DIR/quota_setup.py" recommend "$gib") ||
+    { bad "cannot determine free space for isolated storage"; return 0; }
+  warn "Use a dedicated agent data filesystem with prjquota,noexec,nosuid,nodev (user quota and upload isolation)."
+  info "Image storage: $free GiB available; keep at least $reserve GiB free for the host."
+  if [ "$ROLE" = slave ] || [ -n "$(env_value AGENT_HOSTS_FILE)" ]; then
+    info "Multi-host: configure each data filesystem and user limits on its host; the loop installer is single-master only."
+  elif [ "$size" = 0 ]; then
+    info "No suitable image size for $gib GiB per user with this reserve; provide more space or a separate data filesystem."
+  elif [ -d "$DATA_ROOT/users" ] && [ -n "$(find "$DATA_ROOT/users" -mindepth 1 -print -quit)" ]; then
+    info "Existing user data detected; do not switch storage in place. Set up isolated storage on a fresh deployment."
+  else
+    info "Before creating agents, run as $ME: ./init.sh --enable-loop-quota $size $gib"
+    info "This reserves $size GiB for all agents and limits each user to $gib GiB. No changes without confirmation."
+  fi
+}
+
 step_quota() {
-  local gib
+  local gib options flag
+  section "Agent storage isolation and project quotas"
+  if [ "$ROLE" = slave ]; then
+    if findmnt -n -t ext4 -O prjquota,noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null; then
+      ok "slave data filesystem: prjquota,noexec,nosuid,nodev; manage each user quota on this host"
+    else
+      storage_advice 5
+    fi
+    return 0
+  fi
   gib="$(env_value AGENT_PROJECT_QUOTA_GIB)"
-  section "Local ext4 project quotas"
   if [ "${gib:-0}" = 0 ]; then
-    info "disabled; run ./init.sh --enable-quota 5 before creating local agents to enable (required for native Console)"
+    info "Automatic per-user quota disabled (required for native Console)."
+    storage_advice 5
     return 0
   fi
   if [[ "$gib" =~ ^[1-9][0-9]{0,4}$ ]] &&
@@ -1589,21 +1637,88 @@ step_quota() {
       cmp -s "$SERVER_DIR/isolation.py" "$QUOTA_HELPER" &&
       printf '%s\n%s\n' "$DATA_ROOT" "$gib" | sudo -n /usr/bin/python3 -I "$QUOTA_HELPER" check; then
     ok "per-user quota: $gib GiB"
+    options="$(findmnt -n -o OPTIONS -T "$DATA_ROOT")"
+    for flag in noexec nosuid nodev; do
+      if [[ ",$options," != *",$flag,"* ]]; then
+        if [ "$DATA_ROOT" = "$LOOP_ROOT" ]; then
+          bad "unsafe loop mount: expected noexec,nosuid,nodev"
+        else
+          storage_advice "$gib"
+        fi
+        return 0
+      fi
+    done
+    ok "data filesystem: noexec,nosuid,nodev"
   else
-    bad "quota setup incomplete; run ./init.sh --enable-quota"
+    bad "quota setup incomplete; rerun the matching --enable-loop-quota or --enable-quota command"
   fi
 }
 
-cmd_enable_quota() {
-  local device mount options features saved source persistent
+quota_settings() {
+  local saved
   section "Local ext4 project quotas"
   saved="$(env_value AGENT_PROJECT_QUOTA_GIB)"
   [ "${saved:-0}" != 0 ] || saved=5
   QUOTA_GIB="${QUOTA_GIB:-$saved}"
   [[ "$QUOTA_GIB" =~ ^[1-9][0-9]{0,4}$ ]] && (( QUOTA_GIB <= 65536 )) || die "expected 1–65536 GiB"
   DATA_ROOT="$(env_value AGENT_DATA_ROOT)"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
+  if [ "$COMMAND" = enable-loop-quota ] && [ "$DATA_ROOT" = "$LOOP_ROOT" ]; then return 0; fi
   [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ] && [ "$(realpath "$DATA_ROOT")" = "$DATA_ROOT" ] ||
     die "run ./init.sh first; AGENT_DATA_ROOT must be an existing absolute directory owned by $ME"
+}
+
+check_loop_source() {
+  local entry
+  [ "$DATA_ROOT" != "$LOOP_ROOT" ] || return 0
+  if [ -e "$DATA_ROOT/users" ] || [ -L "$DATA_ROOT/users" ]; then
+    [ -d "$DATA_ROOT/users" ] && [ ! -L "$DATA_ROOT/users" ] &&
+      entry="$(find "$DATA_ROOT/users" -mindepth 1 -print -quit)" && [ -z "$entry" ] ||
+      die "existing user data in $DATA_ROOT/users; refusing to switch storage (no migration)"
+  fi
+}
+
+cmd_enable_loop_quota() {
+  local service_state
+  quota_settings
+  [[ "$LOOP_GIB" =~ ^[1-9][0-9]{0,4}$ ]] && (( LOOP_GIB > QUOTA_GIB && LOOP_GIB <= 65536 )) ||
+    die "expected USER_GiB < TOTAL_GiB <= 65536"
+  [ -z "$(env_value AGENT_HOSTS_FILE)" ] || die "loop setup requires a single local master"
+  check_loop_source
+  info "Reserve $LOOP_GIB GiB at /var/lib/tanggou-storage/agents.ext4; limit each user to $QUOTA_GIB GiB."
+  info "Mount at /srv/tanggou-agents with prjquota,noexec,nosuid,nodev; back up and update /etc/fstab."
+  info "Switch AGENT_DATA_ROOT to $LOOP_ROOT."
+  info "No existing partition or image will be formatted. The service will briefly stop during cutover."
+  [ "$(ask 'Type ENABLE to confirm' no)" = ENABLE ] || die "loop setup cancelled"
+  CURRENT_STEP="configure loop storage"
+  need_sudo || die "administrator required"
+  if [ "$DATA_ROOT" = "$LOOP_ROOT" ]; then
+    sudo test -f /var/lib/tanggou-storage/agents.ext4 || die "configured loop image missing; restore it from backup"
+  fi
+  sudo apt-get install -y quota nftables e2fsprogs util-linux
+  sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" loop "$MY_UID" "$LOOP_GIB" "$QUOTA_GIB"
+  sudo systemctl daemon-reload
+  service_state="$(systemctl --user show -p ActiveState --value "$UNIT_NAME")"
+  if [ "$service_state" = active ]; then
+    systemctl --user stop "$UNIT_NAME"
+    trap 'systemctl --user start "$UNIT_NAME" || echo "Failed to start $UNIT_NAME" >&2' EXIT
+  elif [ "$service_state" != inactive ] && [ "$service_state" != failed ]; then
+    die "unexpected $UNIT_NAME state: $service_state; retry after the service settles"
+  fi
+  check_loop_source
+  DATA_ROOT="$LOOP_ROOT"
+  install_quota
+  env_set AGENT_DATA_ROOT "$DATA_ROOT"
+  if [ "$service_state" = active ]; then
+    trap - EXIT
+    systemctl --user start "$UNIT_NAME"
+  fi
+  finish "loop storage ready: $LOOP_GIB GiB, $QUOTA_GIB GiB per user at $DATA_ROOT"
+}
+
+cmd_enable_quota() {
+  local device mount options features source persistent
+  quota_settings
+  [ "$DATA_ROOT" != "$LOOP_ROOT" ] || die "use --enable-loop-quota TOTAL_GiB USER_GiB for the loop image"
   [ "$(findmnt -n -o FSTYPE -T "$DATA_ROOT")" = ext4 ] || die "AGENT_DATA_ROOT requires ext4"
   device="$(findmnt -n -o SOURCE -T "$DATA_ROOT")"
   mount="$(findmnt -n -o TARGET -T "$DATA_ROOT")"
@@ -1636,14 +1751,18 @@ cmd_enable_quota() {
   fi
   [[ ",$options," == *,prjquota,* ]] ||
     die "Schedule a reboot and rerun ./init.sh --enable-quota $QUOTA_GIB; quota is not active yet"
+  install_quota
+  restart_service_if_running "project quota enabled"
+  finish "local user quota enabled: $QUOTA_GIB GiB"
+}
+
+install_quota() {
   sudo install -d -o root -g root -m 700 /var/lib/tanggou-projects
   sudo install -D -o root -g root -m 644 "$SERVER_DIR/isolation.py" "$QUOTA_HELPER"
   sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" policy "$DATA_ROOT" "$MY_UID" "$QUOTA_GIB"
   printf '%s\n%s\n' "$DATA_ROOT" "$QUOTA_GIB" | sudo -k -n /usr/bin/python3 -I "$QUOTA_HELPER" check
   ensure_env_file
   env_set AGENT_PROJECT_QUOTA_GIB "$QUOTA_GIB"
-  restart_service_if_running "project quota enabled"
-  finish "local user quota enabled: $QUOTA_GIB GiB"
 }
 
 cmd_setup_master() {
@@ -1689,6 +1808,7 @@ cmd_setup_slave() {
   step_base_image
   DATA_ROOT="${DATA_ROOT_ARG:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
   step_data_root
+  step_quota
   step_sshd
   step_master_key
   ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
@@ -1787,4 +1907,5 @@ case "$COMMAND" in
   set-hermes-dir)   cmd_set_hermes_dir ;;
   build-base-image) cmd_build_base_image ;;
   enable-quota)     cmd_enable_quota ;;
+  enable-loop-quota) cmd_enable_loop_quota ;;
 esac

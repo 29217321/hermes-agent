@@ -29,7 +29,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 AGENT_DATA_DIR = "/opt/data"
-LAUNCHER_DIR = f"{AGENT_DATA_DIR}/.multiusermgmt/bin"
 
 # What ``hermes_cli._launchers.runtime_command`` runs, with the checkout taken from the environment so no
 # path is spliced into code.
@@ -48,13 +47,6 @@ if [ -z "$venv" ] || [ ! -x "$venv/bin/python" ]; then
   exit 127
 fi
 exec "$venv/bin/python" -I -c "$MUM_HERMES_BOOT_PY" "$@"
-"""
-
-# Runs before agent_runtime.BOOT_SCRIPT, which then calls ``hermes`` from PATH like in the image.
-PRELUDE = """\
-mkdir -p "$MUM_LAUNCHER_DIR"
-printf '#!/bin/sh\\n%s' "$MUM_HERMES_LAUNCHER" > "$MUM_LAUNCHER_DIR/hermes"
-chmod 755 "$MUM_LAUNCHER_DIR/hermes"
 """
 
 
@@ -118,6 +110,5 @@ class HostInstall:
             "MUM_HERMES_STATE": str(self.state_dir.resolve()),
             "MUM_HERMES_BOOT_PY": BOOT_PY,
             "MUM_HERMES_LAUNCHER": LAUNCHER,
-            "MUM_LAUNCHER_DIR": LAUNCHER_DIR,
-            "PATH": f"{LAUNCHER_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         }

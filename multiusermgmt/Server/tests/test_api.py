@@ -848,6 +848,44 @@ def test_project_quota_edits_only_the_matching_mount_once():
             quota_fstab(invalid, "/")
 
 
+def test_project_quota_recommends_only_images_that_leave_host_reserve():
+    from quota_setup import GIB, recommended_size
+
+    assert recommended_size(83 * GIB, 5) == 50
+    assert recommended_size(32 * GIB, 5) == 22
+    assert recommended_size(16 * GIB, 5) == 6
+    assert recommended_size(16 * GIB - 1, 5) == 0
+
+
+def test_project_quota_loop_mount_is_persistent_and_preserves_root():
+    from quota_setup import loop_fstab
+
+    original = "UUID=abc / ext4 defaults 0 1"
+    updated = loop_fstab(original)
+    assert updated.splitlines()[0] == original
+    source, target, fs, options, _, _ = updated.splitlines()[1].split()
+    assert (source, target, fs) == ("/var/lib/tanggou-storage/agents.ext4", "/srv/tanggou-agents", "ext4")
+    assert {"loop", "noexec", "nodev", "nosuid", "prjquota", "nofail"} <= set(options.split(","))
+    assert loop_fstab(updated) == updated
+    for invalid in (updated + updated, updated.replace(source, "/dev/vda3"), updated.replace(target, "/other")):
+        with pytest.raises(ValueError):
+            loop_fstab(invalid)
+
+
+def test_project_quota_loop_refuses_existing_image_or_low_space(tmp_path, monkeypatch):
+    from quota_setup import GIB, prepare_image
+
+    image = tmp_path / "existing.ext4"
+    image.write_bytes(b"existing data")
+    with pytest.raises(ValueError, match="refusing to resize"):
+        prepare_image(image, 50 * GIB)
+    assert image.read_bytes() == b"existing data"
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=60 * GIB - 1))
+    with pytest.raises(ValueError, match="Insufficient space"):
+        prepare_image(tmp_path / "new.ext4", 50 * GIB)
+    assert list(tmp_path.iterdir()) == [image]
+
+
 def test_project_quota_failure_blocks_container_creation(monkeypatch):
     import isolation
 
@@ -1183,13 +1221,13 @@ def test_the_console_refuses_an_agent_without_any_model(env):
     assert closed.value.code == 4412 and env.runtime.terminals == []
 
 
-def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_existing_one(tmp_path):
+def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_existing_one():
     from agent_runtime import RuntimePolicy
 
     calls = []
     spec = ContainerSpec(CONTAINER_UUID, OWNER_UUID, "hermes-x", "docker.io/nousresearch/hermes-agent:latest",
                          policy=RuntimePolicy(cpus=1.5, memory_mb=3072, pids=128),
-                         data_dir=f"{tmp_path}/users/{OWNER_UUID}/containers/{CONTAINER_UUID}/hermes-home")
+                         data_dir=f"/srv/data/users/{OWNER_UUID}/containers/{CONTAINER_UUID}/hermes-home")
 
     class Container:
         id = "cid-1"
@@ -1222,10 +1260,7 @@ def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_ex
                 assert kwargs["command"] == ["sh", "-c", BOOT_SCRIPT]
                 assert kwargs["cpu_quota"] / kwargs["cpu_period"] == 1.5
                 assert kwargs["mem_limit"] == 3 * 1024**3 and kwargs["pids_limit"] == 128
-                assert kwargs["mounts"] == [
-                    {"type": "bind", "source": spec.data_dir, "target": "/opt/data", "read_only": False},
-                    {"type": "bind", "source": spec.data_dir.rsplit("/", 1)[0] + "/managed",
-                     "target": "/etc/hermes", "read_only": True}]
+                check_data_mounts(kwargs, spec.data_dir)
                 assert kwargs["labels"]["io.hermes.multiusermgmt.owner"] == OWNER_UUID
                 FakeClient.exists = True
                 return Container()
@@ -1233,7 +1268,8 @@ def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_ex
         def close(self):
             pass
 
-    runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48), client_factory=lambda host: FakeClient())
+    runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48, podman_url="ssh://test@node/run/test.sock"),
+                            client_factory=lambda host: FakeClient())
     runtime._run_helper = lambda client, image, root, script, env, **kw: calls.append(("helper", env["CONTAINER_REL"]))
     assert runtime.ensure_container(spec) == "cid-1"
     assert calls == ["pull", ("helper", f"users/{OWNER_UUID}/containers/{CONTAINER_UUID}"), ("create", "hermes-x"),
@@ -1245,6 +1281,16 @@ def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_ex
     runtime.apply_resources(spec)
     assert calls[-1] == ("update", {"cpu": {"period": 100000, "quota": 150000},
                                     "memory": {"limit": 3 * 1024**3}, "pids": {"limit": 128}})
+
+
+def check_data_mounts(kwargs, data_dir):
+    from podman.domain.containers_create import CreateMixin
+
+    payload = CreateMixin._render_payload(kwargs)
+    binds = {m["destination"]: (m["source"], set(m["options"])) for m in payload["mounts"]}
+    flags = {"noexec", "nosuid", "nodev"}
+    assert binds["/opt/data"] == (data_dir, flags | {"rw"})
+    assert binds["/etc/hermes"] == (data_dir.rsplit("/", 1)[0] + "/managed", flags | {"ro"})
 
 
 def test_boot_script_turns_on_profile_multiplexing_before_the_gateway(tmp_path):
@@ -1941,15 +1987,14 @@ def test_host_install_is_mounted_read_only_and_hermes_runs_as_the_service_user(t
     assert created["image"] == "docker.io/library/ubuntu:24.04"
     assert created["userns_mode"] == "keep-id" and created["cap_drop"] == ["ALL"] and created["init"] is True
     assert created["no_new_privileges"] and created["read_only"] and created["read_write_tmpfs"]
+    check_data_mounts(created, data_dir)
     assert {(m["source"], m["target"], m["read_only"]) for m in created["mounts"]} == {
-        *((str(p.resolve()), str(p.resolve()), True) for p in (install.root, install.state_dir, install.tools_dir)),
-        (data_dir.rsplit("/", 1)[0] + "/managed", "/etc/hermes", True),
-        (data_dir, "/opt/data", False)}
+        (str(p.resolve()), str(p.resolve()), True) for p in (install.root, install.state_dir, install.tools_dir)}
     assert str(install.home.resolve()) not in {m["source"] for m in created["mounts"]}  # the owner's .env stays out
     env = created["environment"]
     assert env["HERMES_HOME"] == env["HOME"] == "/opt/data"
     assert "OPENROUTER_API_KEY" not in env
-    assert created["command"] == ["sh", "-c", host_install.PRELUDE + BOOT_SCRIPT]
+    assert created["command"] == ["sh", "-c", BOOT_SCRIPT]
 
 
 @pytest.mark.parametrize("compact", [False, True])
@@ -1963,16 +2008,15 @@ def test_container_launcher_starts_hermes_on_the_committed_environment(tmp_path,
     data = tmp_path / "data"
     data.mkdir()
     log = tmp_path / "args.log"
-    env = {**install.container_env(), "HOME": str(data), "MUM_LAUNCHER_DIR": str(data / "bin"),
-           "PATH": f"{data / 'bin'}:/usr/bin:/bin", "ARGS_LOG": str(log)}
+    env = {**install.container_env(), "HOME": str(data), "ARGS_LOG": str(log)}
     # As the console runs it: argv straight to the launcher.
     subprocess.run(["sh", "-c", host_install.LAUNCHER, "hermes", "chat", "--query=-x $(touch pwned)"],
                    env=env, cwd=data, check=True)
     assert log.read_text() == f"{host_install.BOOT_PY}|-I|-c|{host_install.BOOT_PY}|chat|--query=-x $(touch pwned)|"
     assert not (data / "pwned").exists()
-    # As the boot script installs it: a ``hermes`` command on PATH.
-    subprocess.run(["sh", "-c", host_install.PRELUDE + 'hermes gateway run'], env=env, cwd=data, check=True)
+    subprocess.run(["sh", "-c", BOOT_SCRIPT], env=env, cwd=data, check=True)
     assert log.read_text().endswith("|gateway|run|")
+    assert not list(data.iterdir())
 
 
 def test_container_launcher_explains_a_missing_environment(tmp_path):
@@ -2115,7 +2159,8 @@ def test_ensure_and_remove_container_use_the_host_directory_through_a_helper_con
                 if "entrypoint" in kwargs:
                     assert kwargs["network_mode"] == "none" and kwargs["user"] == "0"
                     return Helper(kwargs)
-                events.append(("container.create", kwargs["mounts"]))
+                check_data_mounts(kwargs, data_dir)
+                events.append(("container.create",))
                 return UserContainer()
 
             @staticmethod
@@ -2132,9 +2177,7 @@ def test_ensure_and_remove_container_use_the_host_directory_through_a_helper_con
     assert runtime.ensure_container(spec) == "cid"
     assert root.is_dir() and oct(root.stat().st_mode & 0o777) == "0o700"  # the local root is created here
     assert events[0] == ("helper", PREPARE_SCRIPT, str(root), "10000")  # image mode: owned by the image's hermes
-    assert events[2] == ("container.create", [
-        {"type": "bind", "source": data_dir, "target": "/opt/data", "read_only": False},
-        {"type": "bind", "source": data_dir.rsplit("/", 1)[0] + "/managed", "target": "/etc/hermes", "read_only": True}])
+    assert events[2] == ("container.create",)
     assert events[3] == ("container.start",)
 
     events.clear()
