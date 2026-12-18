@@ -27,6 +27,24 @@ const THEME = {
   red: '#e2635a', blue: '#6fa8dc', cyan: '#7fd8b8', magenta: '#c391e6', white: '#d8ece5',
 };
 
+function hideSessionTitle(row) {
+  const text = row.textContent;
+  const match = /web-console(?:-\d+)?(?= ─\s*$)/.exec(text);
+  if (!match) return;
+  const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  let node;
+  let offset = 0;
+  while ((node = walker.nextNode())) {
+    const end = offset + node.length;
+    const startInNode = Math.max(0, match.index - offset);
+    const endInNode = Math.min(node.length, match.index + match[0].length - offset);
+    if (startInNode < endInNode) {
+      node.replaceData(startInNode, endInNode - startInNode, '─'.repeat(endInNode - startInNode));
+    }
+    offset = end;
+  }
+}
+
 // Hermes redraws its composer in place with ANSI cursor movements. Leave the PTY and
 // xterm buffer intact so redraws, menu selection and scrollback keep their coordinates.
 function installChatView(term, screen, profile) {
@@ -37,6 +55,7 @@ function installChatView(term, screen, profile) {
     h('strong', {}, '欢迎使用您的云端智能体-唐狗'), h('span', {}, '我能帮您做什么？'));
   screen.append(welcome);
   let hidden = new Set();
+  let movedStatus = null;
   term.onRender(() => {
     const buffer = term.buffer.active;
     const line = index => buffer.getLine(buffer.viewportY + index)?.translateToString(true).trim() ?? '';
@@ -51,6 +70,11 @@ function installChatView(term, screen, profile) {
       const menu = /^(?:⚠|✎|\?)(?: ❯|$)/.test(prompt);
       const bottom = /^─+$/.test(line(y + 1));
       const status = line(y + (bottom ? 2 : 1));
+      const statusRow = y + (bottom ? 2 : 1);
+      if (working && /^──\s.*\sweb-console(?:-\d+)? ─$/.test(top)
+          && /^☤\s/.test(status) && buffer.viewportY === buffer.baseY && rows.children[y - 1]) {
+        hideSessionTitle(rows.children[y - 1]);
+      }
       if ((normal || working || menu) && /^─{4,}(?: web-console(?:-\d+)? ─)?$/.test(top)
           && /^☤\s/.test(status) && buffer.viewportY === buffer.baseY) {
         hide.add(y - 1);
@@ -65,6 +89,12 @@ function installChatView(term, screen, profile) {
         }
         if (empty) for (let i = 0; i < y - 1; i++) if (line(i)) hide.add(i);
       }
+      if (movedStatus) movedStatus.style.transform = '';
+      movedStatus = empty ? rows.children[statusRow] : null;
+      if (movedStatus) movedStatus.style.transform = `translateY(${(term.rows - 1 - statusRow) * 100}%)`;
+    } else {
+      if (movedStatus) movedStatus.style.transform = '';
+      movedStatus = null;
     }
     for (const i of hidden) {
       if (!hide.has(i) && rows.children[i]) rows.children[i].style.visibility = '';
