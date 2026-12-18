@@ -64,12 +64,14 @@ from podman.api import stream_frames
 from podman.errors import APIError, NotFound, PodmanError
 
 import host_install
+import isolation_client
 from config import LOCAL_HOST, HostConfig, Settings
 
 logger = logging.getLogger(__name__)
 
 LABEL_MANAGED = "io.hermes.multiusermgmt.managed"
 LABEL_OWNER = "io.hermes.multiusermgmt.owner"
+LABEL_CONTAINER = "io.hermes.multiusermgmt.container"
 AGENT_DATA_DIR = host_install.AGENT_DATA_DIR
 HERMES_SESSION_TITLE = "web-console"
 # Time the supervised gateway gets to shut down cleanly before Podman kills it.
@@ -83,6 +85,10 @@ CPU_PERIOD_US = 100_000
 # first agent is being created gets a gateway that also picks up the profiles added later.
 BOOT_SCRIPT = """\
 if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
+  # Podman can restart containers before the host has re-applied network rules.
+  start=$(awk '{print $22}' /proc/1/stat) || exit 1
+  net=$(stat -Lc %i /proc/1/ns/net) || exit 1
+  until [ "$(cat /etc/tanggou-gate/ready 2>/dev/null)" = "$start:$net" ]; do sleep 1; done
   set -- /bin/sh -c "$MUM_HERMES_LAUNCHER" hermes
 else
   set -- hermes
@@ -229,6 +235,10 @@ fi
 
 class RuntimeUnavailable(RuntimeError):
     """The Podman service could not be reached or refused the request."""
+
+
+class IsolationUnavailable(RuntimeUnavailable):
+    """Host policy is missing or does not cover the running container."""
 
 
 class ContainerMissing(RuntimeUnavailable):
@@ -382,7 +392,8 @@ class AgentRuntime(Protocol):
     def exec_stream(self, host: str, container_name: str, argv: list[str], timeout: int = 900) -> Iterator[ExecEvent]: ...
     def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
                       rows: int) -> tuple[str, socket.socket]: ...
-    def check_native_console(self, host: str, container_name: str, user_id: uuid.UUID) -> str: ...
+    def check_native_console(self, host: str, container_name: str, user_id: uuid.UUID, *,
+                             verify_only: bool = False) -> str: ...
     def resize_terminal(self, host: str, exec_id: str, cols: int, rows: int) -> None: ...
     def ping(self, host: str) -> None: ...
     def probe(self, host: str) -> dict: ...
@@ -422,7 +433,7 @@ def _listed_state(attrs: dict) -> str:
 
 
 def _labels(spec: ContainerSpec) -> dict[str, str]:
-    return {LABEL_MANAGED: "true", LABEL_OWNER: spec.owner_id}
+    return {LABEL_MANAGED: "true", LABEL_OWNER: spec.owner_id, LABEL_CONTAINER: spec.container_id}
 
 
 def _read_http_head(sock: socket.socket, limit: int = 16 * 1024) -> bytes:
@@ -464,6 +475,7 @@ class SshTunnel:
         self._remote_socket = parts.path
         self._identity = host.identity
         self.local_socket = socket_dir / f"{host.name}.sock"
+        self.isolation_socket = socket_dir / f"{host.name}.isolation.sock"
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
 
@@ -472,7 +484,8 @@ class SshTunnel:
                 "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ExitOnForwardFailure=yes",
                 "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                 "-o", "StreamLocalBindUnlink=yes",
-                "-L", f"{self.local_socket}:{self._remote_socket}"]
+                "-L", f"{self.local_socket}:{self._remote_socket}",
+                "-L", f"{self.isolation_socket}:{isolation_client.SOCKET}"]
         if self._port:
             argv += ["-p", str(self._port)]
         if self._identity:
@@ -482,14 +495,16 @@ class SshTunnel:
     def ensure(self) -> Path:
         """The local socket, (re)starting ssh if needed. OpenSSH opens it only after authenticating."""
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None and self.local_socket.exists():
+            if (self._proc is not None and self._proc.poll() is None
+                    and self.local_socket.exists() and self.isolation_socket.exists()):
                 return self.local_socket
             self._stop()
             self.local_socket.unlink(missing_ok=True)
+            self.isolation_socket.unlink(missing_ok=True)
             self._proc = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                           stderr=subprocess.PIPE)
             deadline = time.monotonic() + self.START_TIMEOUT_SECONDS
-            while not self.local_socket.exists():
+            while not (self.local_socket.exists() and self.isolation_socket.exists()):
                 if self._proc.poll() is not None:
                     error = self._proc.stderr.read().decode(errors="replace").strip()[-300:]
                     self._proc = None
@@ -514,6 +529,7 @@ class SshTunnel:
         with self._lock:
             self._stop()
             self.local_socket.unlink(missing_ok=True)
+            self.isolation_socket.unlink(missing_ok=True)
 
 
 class PodmanRuntime:
@@ -528,7 +544,7 @@ class PodmanRuntime:
     def _connect(self, host: HostConfig) -> PodmanClient:
         return PodmanClient(base_url=f"unix://{self._socket_path(host)}", timeout=60)
 
-    def _socket_path(self, host: HostConfig) -> Path:
+    def _socket_path(self, host: HostConfig, *, isolation: bool = False) -> Path:
         """The Podman API socket for ``host`` on this machine: its own, or the local end of its SSH tunnel."""
         url = host.podman_url
         if urlsplit(url).scheme == "ssh":
@@ -536,8 +552,19 @@ class PodmanRuntime:
                 tunnel = self._tunnels.get(host.name)
                 if tunnel is None:
                     tunnel = self._tunnels[host.name] = SshTunnel(host, _tunnel_dir())
-            return tunnel.ensure()
-        return Path(urlsplit(url).path)
+            path = tunnel.ensure()
+            return tunnel.isolation_socket if isolation else path
+        if urlsplit(url).scheme != "unix":
+            raise RuntimeUnavailable("Expected a local or SSH-forwarded Unix socket")
+        return isolation_client.SOCKET if isolation else Path(urlsplit(url).path)
+
+    def _isolation(self, host: str, action: str, **target) -> str:
+        try:
+            return isolation_client.request(self._socket_path(self._hosts[host], isolation=True),
+                                            action, self._settings.data_root(host),
+                                            self._settings.agent_project_quota_gib, **target)
+        except (OSError, ValueError, KeyError) as exc:
+            raise IsolationUnavailable(f"Host {host} isolation {action} failed: {exc}") from exc
 
     def close(self) -> None:
         with self._tunnels_lock:
@@ -585,16 +612,10 @@ class PodmanRuntime:
     def ensure_container(self, spec: ContainerSpec) -> str:
         """The user's container, running: created (with its data directory) when missing, started when
         stopped. Returns Podman's container id. Idempotent."""
-        if self._settings.agent_project_quota_gib and spec.host == LOCAL_HOST:
-            from isolation import ensure_quota
-
-            root = data_root_of(spec)
-            if root != self._settings.data_root(spec.host):
-                raise RuntimeUnavailable("Unexpected quota data root")
-            try:
-                ensure_quota(Path(root), spec.owner_id, self._settings.agent_project_quota_gib)
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                raise RuntimeUnavailable(f"Cannot enforce user project quota: {exc}") from exc
+        if self._settings.hermes_install or self._settings.agent_project_quota_gib:
+            if data_root_of(spec) != self._settings.data_root(spec.host):
+                raise IsolationUnavailable("Unexpected quota data root")
+            self._isolation(spec.host, "provision", user=spec.owner_id)
         with self._client(spec.host) as client:
             try:
                 container = client.containers.get(spec.container_name)
@@ -620,6 +641,8 @@ class PodmanRuntime:
                     logger.debug("Podman kept the restart policy of %s", spec.container_name, exc_info=True)
             if container.status != "running":
                 container.start()
+            if self._settings.hermes_install:
+                self._protect(client, spec.host, spec.container_name, spec.owner_id)
             return container.id
 
     def _prepare_data_dir(self, client: PodmanClient, spec: ContainerSpec) -> None:
@@ -645,7 +668,7 @@ class PodmanRuntime:
             env = s.hermes_install.container_env()
             options = {"mounts": s.hermes_install.mounts(), "userns_mode": "keep-id", "init": True,
                        "read_only": True, "read_write_tmpfs": True,
-                       "cap_drop": ["ALL"], "working_dir": AGENT_DATA_DIR}
+                       "cap_drop": ["ALL"], "working_dir": AGENT_DATA_DIR, "network_mode": "slirp4netns"}
         env["HERMES_MANAGED_DIR"] = "/etc/hermes"
         managed = spec.data_dir.rsplit("/", 1)[0] + "/managed"
         # podman-py preserves these bind flags through extended_mode, not mounts[].options.
@@ -653,6 +676,9 @@ class PodmanRuntime:
             spec.data_dir: {"bind": AGENT_DATA_DIR, "mode": "rw", "extended_mode": ["noexec", "nosuid", "nodev"]},
             managed: {"bind": "/etc/hermes", "mode": "ro", "extended_mode": ["noexec", "nosuid", "nodev"]},
         }
+        if s.hermes_install:
+            options["volumes"][f"/var/lib/tanggou-gates/{uuid.UUID(spec.owner_id)}"] = {
+                "bind": "/etc/tanggou-gate", "mode": "ro", "extended_mode": ["noexec", "nosuid", "nodev"]}
         return client.containers.create(
             spec.image,
             command=["sh", "-c", BOOT_SCRIPT],
@@ -822,6 +848,8 @@ class PodmanRuntime:
         s = self._settings
         image = s.container_image()
         root = s.data_root(host)
+        if s.hermes_install:
+            self._isolation(host, "check")
         with self._client(host) as client:
             info = client.info()
             facts = {"podman": info["version"]["Version"], "rootless": info["host"]["security"]["rootless"],
@@ -872,11 +900,15 @@ class PodmanRuntime:
             container = client.containers.get(container_name)
             if container.status != "running":
                 container.start()
+            if self._settings.hermes_install:
+                self._protect(client, host, container_name)
 
     def restart(self, host: str, container_name: str) -> None:
         """Restart a running container, e.g. so it runs the host's Hermes after ``hermes update``."""
         with self._client(host) as client:
             client.containers.get(container_name).restart(timeout=STOP_TIMEOUT_SECONDS)
+            if self._settings.hermes_install:
+                self._protect(client, host, container_name)
 
     def pause(self, host: str, container_name: str) -> None:
         """Stop the user's container (when all of the user's agents are paused), keeping it and its data.
@@ -905,6 +937,8 @@ class PodmanRuntime:
                 logger.info("Podman kept the restart policy of %s", container_name, exc_info=True)
             if container.status != "running":
                 container.start()
+            if self._settings.hermes_install:
+                self._protect(client, host, container_name)
 
     def _container_argv(self, argv: list[str]) -> list[str]:
         if self._settings.hermes_install is not None and argv[:1] == ["hermes"]:
@@ -923,26 +957,32 @@ class PodmanRuntime:
             raise RuntimeUnavailable("Console requires a non-root numeric keep-id user")
         return user
 
-    def check_native_console(self, host: str, container_name: str, user_id: uuid.UUID) -> str:
-        from isolation import verify_host
-
-        if (not hasattr(os, "getuid") or not self._settings.hermes_install or host != LOCAL_HOST
-                or not self._settings.agent_project_quota_gib
-                or urlsplit(self._hosts[host].podman_url).scheme != "unix"):
-            raise RuntimeUnavailable("Native Console requires a local host install with project quotas")
+    def check_native_console(self, host: str, container_name: str, user_id: uuid.UUID, *,
+                             verify_only: bool = False) -> str:
+        if not self._settings.hermes_install:
+            raise IsolationUnavailable("Console requires host-installed Hermes")
         with self._client(host) as client:
-            user = self._terminal_user(client, container_name)
+            return self._protect(client, host, container_name, str(user_id), verify_only=verify_only)
+
+    def _protect(self, client: PodmanClient, host: str, container_name: str, owner: str | None = None,
+                 *, verify_only: bool = False) -> str:
+        self._terminal_user(client, container_name)
+        try:
             attrs = client.containers.get(container_name).attrs
             config = attrs["HostConfig"]
-            if (attrs["Config"]["Labels"].get(LABEL_OWNER) != str(user_id)
+            labels = attrs["Config"]["Labels"]
+            user = str(uuid.UUID(labels[LABEL_OWNER]))
+            container = str(uuid.UUID(labels[LABEL_CONTAINER]))
+            pid = attrs["State"]["Pid"]
+            if (labels.get(LABEL_MANAGED) != "true" or (owner and user != owner)
                     or config.get("Privileged") is not False or config.get("ReadonlyRootfs") is not True
                     or config.get("NetworkMode", "").split(":")[0] != "slirp4netns"
-                    or int(user.split(":")[0]) != os.getuid()):
-                raise RuntimeUnavailable("Unexpected container identity")
-            try:
-                return verify_host(user_id, attrs["State"]["Pid"], Path(self._settings.data_root(host)))
-            except (OSError, ValueError, KeyError) as exc:
-                raise RuntimeUnavailable("Linux isolation not verified") from exc
+                    or not isinstance(pid, int) or pid <= 1):
+                raise IsolationUnavailable("Unexpected container identity or host settings")
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise IsolationUnavailable(f"Invalid container metadata: {container_name}") from exc
+        return self._isolation(host, "verify" if verify_only else "protect",
+                               user=user, container=container, pid=pid)
 
     def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
                       rows: int) -> tuple[str, socket.socket]:

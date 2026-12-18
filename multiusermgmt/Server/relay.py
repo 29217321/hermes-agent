@@ -17,22 +17,38 @@ router = APIRouter(prefix="/api", tags=["models"])
 logger = logging.getLogger(__name__)
 
 
-async def _context_error(response: httpx.Response) -> bool:
-    """Recognize structured provider errors without logging or forwarding their text."""
+async def _request_error(response: httpx.Response) -> tuple[bool, str]:
+    """Only return known categories and field names, never provider-supplied text."""
     if response.status_code not in (400, 422):
-        return False
+        return False, "-"
     body = bytearray()
     try:
         async for chunk in response.aiter_bytes():
             if len(body) + len(chunk) > 65536:
-                return False
+                return False, "-"
             body.extend(chunk)
         document = json.loads(body)
     except (httpx.HTTPError, ValueError, RecursionError):
         logger.warning("Cannot decode model error response (HTTP %s)", response.status_code)
-        return False
-    error = document.get("error") if isinstance(document, dict) else None
-    return isinstance(error, dict) and error.get("code") in ("context_length_exceeded", "context_window_exceeded")
+        return False, "-"
+    if not isinstance(document, dict):
+        return False, "-"
+    error = document.get("error", document)
+    if not isinstance(error, dict):
+        return False, "-"
+    overflow = error.get("code") in ("context_length_exceeded", "context_window_exceeded")
+    message = error.get("message")
+    fields = ("reasoning_effort", "enable_thinking", "temperature", "top_p", "max_tokens",
+              "max_completion_tokens", "tool_choice", "parallel_tool_calls", "tools", "stream_options",
+              "response_format", "messages", "model")
+    for field in fields:
+        if error.get("param") == field:
+            return overflow, field
+    if isinstance(message, str):
+        for field in fields:
+            if field in message:
+                return overflow, field
+    return overflow, "-"
 
 
 @router.get("/models")
@@ -97,13 +113,15 @@ async def completions(request: Request, pool: PoolDep, box: SecretBoxDep, payloa
     media = upstream.headers.get("content-type", "").partition(";")[0].strip().lower()
     if not upstream.is_success or media not in ("text/event-stream", "application/json"):
         try:
-            overflow = media == "application/json" and await _context_error(upstream)
+            overflow, field = await _request_error(upstream) if media == "application/json" else (False, "-")
         finally:
             await upstream.aclose()
-        logger.warning("Model relay agent=%s model=%s upstream_status=%d context_overflow=%s",
-                       agent_id, row["id"], upstream.status_code, overflow)
+        logger.warning("Model relay agent=%s model=%s upstream_status=%d context_overflow=%s field_hint=%s",
+                       agent_id, row["id"], upstream.status_code, overflow, field)
         if overflow:
             raise api_error(400, "context_length_exceeded", "请求超过模型上下文窗口，请联系管理员核对模型配置")
+        if upstream.status_code in (400, 422):
+            raise api_error(400, "model_request_rejected", "模型服务拒绝了请求，请核对模型名称、能力和请求参数")
         raise api_error(429 if upstream.status_code == 429 else 502, "model_error", "模型服务请求失败")
 
     async def content():

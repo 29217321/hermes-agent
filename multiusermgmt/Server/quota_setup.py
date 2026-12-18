@@ -158,10 +158,38 @@ def policy(root: Path, uid: int, gib: int):
     if not (0 < uid and root.stat().st_uid == uid and 1 <= gib <= 65536):
         raise ValueError("Invalid quota policy")
     config = dict(root=str(root), uid=uid, inode=root.stat().st_ino, gib=gib)
-    command = "/usr/bin/python3 -I /usr/local/libexec/tanggou-isolation.py"
-    rule = f"#{uid} ALL=(root) NOPASSWD: {command} provision, {command} check\n"
-    install(Path("/etc/sudoers.d/tanggou-quota"), rule, 0o440, ["/usr/sbin/visudo", "-cf"])
     install(Path("/etc/tanggou-quota.json"), json.dumps(config), 0o600, [])
+    units = Path("/etc/systemd/system")
+    install(units / "tanggou-isolation.socket", f"""[Unit]
+Description=Tang Gou host isolation API
+
+[Socket]
+ListenStream=/run/tanggou-isolation.sock
+SocketUser={uid}
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+""", 0o644, [])
+    install(units / "tanggou-isolation.service", f"""[Unit]
+Description=Tang Gou container isolation
+Requires=tanggou-isolation.socket
+After=local-fs.target tanggou-isolation.socket
+Before=user@{uid}.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/tanggou-isolation.py serve
+Restart=on-failure
+RestartSec=3
+UMask=0022
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
+""", 0o644, [])
 
 
 if __name__ == "__main__":

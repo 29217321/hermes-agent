@@ -5,7 +5,7 @@ const button = (text, onClick) => h('button', { class: 'btn btn-small', type: 'b
 const size = bytes => `${Math.ceil(bytes / 1024)} KiB`;
 const labels = { ready: '未发送', attached: '已发送', generated: '智能体生成' };
 
-export function attachments(agent, element, form, input, notice) {
+export function attachments(agent, element, latest, send, notice) {
   const path = `api/agents/${agent.id}/attachments`;
   const tray = h('div', { class: 'file-tray', hidden: true });
   const list = h('div');
@@ -15,6 +15,7 @@ export function attachments(agent, element, form, input, notice) {
   const dialog = h('dialog', { class: 'file-panel' }, button('关闭', () => dialog.close()),
     h('h3', {}, '智能体文件'), error, list, picker, camera);
   const drafts = new Set();
+  let writable = false;
   let pending = false;
   let epoch = 0;
   const report = e => {
@@ -32,7 +33,7 @@ export function attachments(agent, element, form, input, notice) {
     if (item.url) URL.revokeObjectURL(item.url);
     item.card.remove();
     drafts.delete(item);
-    tray.hidden = !drafts.size;
+    tray.hidden = submit.hidden = !drafts.size;
   }
   async function remove(item) {
     if (pending) return;
@@ -46,11 +47,11 @@ export function attachments(agent, element, form, input, notice) {
       progress, action('×', () => remove(item)));
     tray.append(item.card);
     drafts.add(item);
-    tray.hidden = false;
+    tray.hidden = submit.hidden = false;
     return item;
   }
   async function add(files) {
-    if (!files.length || pending || form.hidden) return;
+    if (!files.length || pending || !writable) return;
     const version = epoch;
     try {
       const { limits, vision, extensions } = await api(path);
@@ -92,12 +93,13 @@ export function attachments(agent, element, form, input, notice) {
     add([...control.files]);
     control.value = '';
   };
-  input.addEventListener('paste', e => {
+  element.addEventListener('paste', e => {
     if (e.clipboardData.files.length) {
       e.preventDefault();
+      e.stopPropagation();
       add([...e.clipboardData.files]);
     }
-  });
+  }, true);
   element.addEventListener('dragover', e => e.preventDefault());
   element.addEventListener('drop', e => { e.preventDefault(); add([...e.dataTransfer.files]); });
 
@@ -110,7 +112,7 @@ export function attachments(agent, element, form, input, notice) {
     if (!dialog.open) dialog.showModal();
     list.textContent = '加载中…';
     const data = await api(path);
-    const canAdd = data.limits.enabled && !form.hidden && !pending;
+    const canAdd = data.limits.enabled && writable && !pending;
     picker.accept = data.extensions.map(ext => `.${ext}`).join(',');
     list.replaceChildren();
     if (canAdd) {
@@ -135,16 +137,16 @@ export function attachments(agent, element, form, input, notice) {
     for (const file of data.items) {
       const draft = [...drafts].find(d => d.id === file.id);
       const row = h('div', { class: 'file-history' }, h('strong', {}, file.original_name),
-        h('small', {}, `${labels[file.status]} · ${size(file.size)} · ${formatTime(file.expires_at)} 到期`),
+        h('small', {}, `${labels[file.status]} · ${size(file.size_bytes)} · ${formatTime(file.expires_at)} 到期`),
         action('下载', () => download(file)));
-      if (!pending) row.append(action('删除', async () => {
+      if (writable && !pending) row.append(action('删除', async () => {
         if (!confirm(`删除附件 ${file.original_name}？`)) return;
         if (draft) await remove(draft);
         else await api(`${path}/${file.id}`, { method: 'DELETE' });
         await open();
       }));
       if (canAdd && !draft && file.current_session && file.status === 'ready') {
-        row.append(action('加入消息', () => {
+        row.append(action('加入待发送附件', () => {
           if (drafts.size >= data.limits.count) throw new Error('已达附件数量限制');
           const item = card(file.original_name, file.size_bytes);
           item.id = file.id;
@@ -155,33 +157,33 @@ export function attachments(agent, element, form, input, notice) {
       list.append(row);
     }
   }
-  const plus = action('＋', open);
-  plus.className = 'term-key';
-  plus.setAttribute('aria-label', '添加图片或文件');
-  form.prepend(tray, plus);
-  const files = action('文件', open);
+  const files = action('附件与下载', open);
   files.className = 'term-bar-btn';
-  element.querySelector('.term-bar').append(files);
-  element.append(dialog);
+  const submit = button('发送附件', () => {
+    if (!writable || pending || !drafts.size) return;
+    const ids = [...drafts].map(item => item.id);
+    if (ids.includes(undefined)) notice('请等待所有附件上传完成', 'warning');
+    else if (send({ type: 'attachments', attachment_ids: ids })) busy(true);
+  });
+  submit.classList.add('btn-primary');
+  submit.hidden = true;
+  element.append(h('div', { class: 'file-toolbar', role: 'group', 'aria-label': '智能体文件' },
+    tray, files, submit, latest), dialog);
   function busy(value) {
-    pending = value;
-    input.readOnly = value;
-    tray.inert = value;
+    pending = tray.inert = submit.disabled = value;
+  }
+  function reset() {
+    epoch++;
+    busy(false);
+    dialog.close();
+    drafts.forEach(forget);
   }
   return {
-    submit(send) {
-      if (!drafts.size) return false;
-      const ids = [...drafts].map(item => item.id);
-      if (ids.includes(undefined)) notice('请等待所有附件上传完成', 'warning');
-      else if (!pending && send({ type: 'line', text: input.value, attachment_ids: ids })) busy(true);
-      return true;
+    setWritable(value) {
+      if (writable !== value) reset();
+      writable = value;
     },
     release() { busy(false); },
-    reset() {
-      epoch++;
-      busy(false);
-      dialog.close();
-      drafts.forEach(forget);
-    },
+    reset,
   };
 }

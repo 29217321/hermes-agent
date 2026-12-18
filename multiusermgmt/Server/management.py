@@ -5,7 +5,6 @@ import getpass
 import logging
 import os
 import sys
-import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -14,7 +13,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field
 
 import agents_routes
 import policy
@@ -46,10 +45,6 @@ def bootstrap() -> None:
 class Login(BaseModel):
     username: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=1, max_length=256)
-
-
-class ConsoleGrant(BaseModel):
-    enabled: StrictBool
 
 
 def create_console(platform: FastAPI) -> FastAPI:
@@ -132,37 +127,6 @@ def create_console(platform: FastAPI) -> FastAPI:
         async with state.pool.connection() as conn:
             row = await (await conn.execute(policy.READ_POLICY)).fetchone()
         return {"username": username, "defaults": policy.unpack(row)}
-
-    @app.get("/api/native-console")
-    async def console_users(search: str = "", _: str = Depends(admin)):
-        async with state.pool.connection() as conn:
-            rows = await (await conn.execute(
-                """SELECT u.id, u.display_name, u.email, c.id AS container, c.container_name,
-                          g.user_id IS NOT NULL AS enabled
-                   FROM users u LEFT JOIN native_console_grants g ON g.user_id=u.id
-                   LEFT JOIN user_containers c ON c.user_id=u.id
-                   WHERE (u.status='active' OR g.user_id IS NOT NULL)
-                     AND strpos(lower(concat_ws(' ',u.id,u.email,u.display_name)),lower(%s::text))>0
-                   ORDER BY enabled DESC, u.id LIMIT 100""", (search.strip(),))).fetchall()
-        return {"items": rows}
-
-    @app.put("/api/native-console/{user_id}")
-    async def grant_console(user_id: uuid.UUID, data: ConsoleGrant, username: str = Depends(admin)):
-        async with state.pool.connection() as conn:
-            row = await (await conn.execute("SELECT status FROM users WHERE id=%s FOR UPDATE", (user_id,))).fetchone()
-            if not row or (data.enabled and row["status"] != "active"):
-                raise HTTPException(404, "用户不存在或未启用")
-            if data.enabled:
-                await conn.execute("""INSERT INTO native_console_grants(user_id,granted_by)
-                                      VALUES (%s,%s) ON CONFLICT DO NOTHING""", (user_id, username))
-            else:
-                await conn.execute("DELETE FROM native_console_grants WHERE user_id=%s", (user_id,))
-                agents = await (await conn.execute("SELECT id FROM agents WHERE user_id=%s", (user_id,))).fetchall()
-        if not data.enabled:
-            for agent in agents:
-                await state.terminals.revoke_native(agent["id"])
-        logger.info("Admin %s set native Console for %s: %s", username, user_id, data.enabled)
-        return {"enabled": data.enabled}
 
     @app.get("/api/sync")
     async def sync_status(_: str = Depends(admin)):

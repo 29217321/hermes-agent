@@ -298,7 +298,8 @@ def test_the_service_does_not_start_on_tables_that_do_not_match_the_schema(env):
         conn.commit()
     try:
         with pytest.raises(RuntimeError, match="run ./init.sh"):
-            with TestClient(create_app(env.settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer)):
+            with TestClient(create_app(env.settings, runtime=env.runtime, http_client=env.http, mailer=env.mailer),
+                            backend_options={"loop_factory": asyncio.SelectorEventLoop}):
                 pass
     finally:
         with psycopg.connect(env.database_url) as conn:
@@ -439,10 +440,9 @@ def test_console_attachments(env, admin_client, monkeypatch):
     assert c.get(url + "/" + ids[0], headers=auth).content == image.getvalue()
     ticket = c.post(base + "/console/ticket", headers=auth).json()["ticket"]
     with c.websocket_connect(base + "/console/terminal?ticket=" + ticket, headers={"origin": "https://testserver"}) as ws:
-        _read_until(ws, lambda out, ev: ev)
-        for text, selected, expected in [("/model", ids, "rejected"), ("", ids * 2, "rejected"),
-                                         ("", ids, "submitted"), ("", ids, "rejected")]:
-            ws.send_json({"type": "line", "text": text, "attachment_ids": selected})
+        _read_until(ws, lambda out, ev: {"type": "readonly", "active": False} in ev)
+        for selected, expected in [(ids * 2, "rejected"), (ids, "submitted"), (ids, "rejected")]:
+            ws.send_json({"type": "attachments", "attachment_ids": selected})
             _, events = _read_until(ws, lambda out, ev: ev)
             assert events[0]["type"] == expected, events
 
@@ -498,7 +498,8 @@ def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=b"data: [DONE]\n\n")
         if data["messages"]:
             return httpx.Response(400, json={"error": {"code": "context_length_exceeded", "message": MODEL["api_token"]}})
-        return httpx.Response(400, json={"error": MODEL["api_token"]})
+        return httpx.Response(400, json={"error": {"param": MODEL["api_token"],
+                                                  "message": "unsupported reasoning_effort: private-text"}})
 
     monkeypatch.setattr(env.http, "send", send)
     url = "/api/relay/v1/chat/completions"
@@ -508,7 +509,9 @@ def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_
     assert c.post(url, json={**body, "model": "other"}, headers=headers).status_code == 403
     assert c.post(url, json=body, headers=headers).text == "data: [DONE]\n\n"
     failed = c.post(url, json={**body, "stream": False}, headers=headers)
-    assert failed.status_code == 502 and MODEL["api_token"] not in failed.text
+    assert failed.status_code == 400 and failed.json()["detail"]["code"] == "model_request_rejected"
+    assert "field_hint=reasoning_effort" in caplog.text
+    assert MODEL["api_token"] not in failed.text and "private-text" not in failed.text
     overflow = c.post(url, json={**body, "stream": False, "messages": [{"role": "user", "content": "private-text"}]},
                       headers=headers)
     assert overflow.status_code == 400 and overflow.json()["detail"]["code"] == "context_length_exceeded"
@@ -664,10 +667,6 @@ def test_connectors_are_validated_encrypted_and_reach_the_profile_without_secret
     c.delete(f"{url}/baidu_netdisk", headers=auth)
     assert env.runtime.connector_files[(agent["container_name"], agent["profile"])][:2] == ("", "")
 
-    shown = c.put(f"/api/agents/{agent['id']}/console-prefs", json={"show_console_keys": True}, headers=auth)
-    assert shown.json()["show_console_keys"] is True
-    assert c.get(f"/api/agents/{agent['id']}", headers=auth).json()["show_console_keys"] is True
-
 
 def test_park_script_parks_the_profile_and_configuring_it_serves_it_again(tmp_path):
     from agent_runtime import PARK_SCRIPT
@@ -746,29 +745,9 @@ def wait_until(condition, timeout=5.0):
         time.sleep(0.02)
 
 
-def test_console_input_passes_text_and_menu_keys_but_not_hermes_commands():
-    from terminal_sessions import InputRejected, clamp_size, key_input, line_input
+def test_console_rejects_invalid_sizes_and_bounds_valid_dimensions():
+    from terminal_sessions import InputRejected, clamp_size
 
-    assert line_input("你好\r\n第二行") == "\x1b[200~你好\n第二行\x1b[201~\r".encode()
-    # Control characters cannot act as keys (Ctrl-A + "/" would turn the line into a command).
-    assert line_input("config\x01/\x1b[D x") == b"\x1b[200~config/[D x\x1b[201~\r"
-    for refused in ("/config set model.default x", "  /MCP add", "/prompt", "/new", "/quit", "/help", "", " \n ",
-                    # Hermes' ! shell mode
-                    "!id", "  !cat ~/.hermes/.env",
-                    # prefixes Hermes' input cleaning removes before it looks for a command
-                    "[200~/yolo", "^[[200~/model foo", "00~/skills install x", "<1;2;3M/mcp add", "[12;5R!id",
-                    # any line of a text: a pasted line may land at the start of Hermes' input
-                    "hello\n/config set x", "hello\n  !id",
-                    # a path Hermes' completion would normalize into "!…"
-                    "./!", "see a/../!x"):
-        with pytest.raises(InputRejected):
-            line_input(refused)
-    assert line_input("fix the bug! then 1/2 of it") == b"\x1b[200~fix the bug! then 1/2 of it\x1b[201~\r"
-    assert [key_input(k) for k in ("enter", "up", "interrupt", "3")] == [b"\r", b"\x1b[A", b"\x03", b"3"]
-    assert [key_input(k) for k in ("space", "0")] == [b" ", b"0"]
-    for refused in ("tab", "ctrl-a", "/", "left", "right", "backspace", None):
-        with pytest.raises(InputRejected):
-            key_input(refused)
     assert clamp_size(9999, 1) == (500, 5)
     with pytest.raises(InputRejected):
         clamp_size("80", 24)
@@ -788,35 +767,6 @@ def _read_until(ws, done, limit=100):
         if done(bytes(output), events):
             return bytes(output), events
     raise AssertionError(f"not seen: {bytes(output)!r} {events}")
-
-
-@pytest.mark.parametrize("banner", [
-    "██╗  ██╗███████╗\r\n╭── Hermes Agent v1 ──╮\r\n│ Available Tools │\r\n╰────╯\r\n",
-    "╔════╗\r\n║ ☤ NOUS HERMES ║\r\n║ Hermes Agent v1 ║\r\n╚════╝\r\n  ● tanggou-abc · 20 tools\r\n",
-])
-def test_console_startup_output(banner):
-    from terminal_sessions import StartupOutput
-
-    async def run():
-        startup = StartupOutput()
-        reader = asyncio.StreamReader()
-        empty = "Session local-abcdef found but has no messages. Starting fresh.\r\n"
-        history = "\x1b[33mWarning: approval required\x1b[0m\r\n历史对话\r\n"
-        welcome = ("Welcome to Hermes Agent! Type your message\r\nor /help for commands.\r\n"
-                   "\x1b[2;33m✦ Tip: Try this\x1b[0m\r\n\x1b[2;33mon mobile\x1b[0m\r\n")
-        data = ("\r\n\x1b[2J\x1b[H" + banner + history + empty + welcome + "❯ ").encode()
-        task = asyncio.create_task(startup.read(reader))
-        for offset in range(0, len(data), 7):
-            reader.feed_data(data[offset:offset+7])
-            await asyncio.sleep(0)
-        assert await asyncio.wait_for(task, 1) == (history + "❯ ").encode()
-        reply = "☤ Hermes\r\n✦ Tip: part of the reply\r\n你好"
-        reader.feed_data((empty + reply).encode())
-        reader.feed_eof()
-        assert await startup.read(reader) == reply.encode()
-        assert StartupOutput().filter(b"Error: cannot start") == b"Error: cannot start"
-
-    asyncio.run(run())
 
 
 def test_console_pty_requires_rootless_and_non_root_keep_id():
@@ -902,7 +852,7 @@ def test_project_quota_loop_refuses_existing_image_or_low_space(tmp_path, monkey
 
 
 def test_project_quota_failure_blocks_container_creation(monkeypatch):
-    import isolation
+    import isolation_client
 
     settings = Settings(database_url="unused", jwt_secret="t" * 48, podman_url="unix:///run/test.sock",
                         agent_data_root="/srv/data", agent_project_quota_gib=5)
@@ -910,13 +860,53 @@ def test_project_quota_failure_blocks_container_creation(monkeypatch):
     spec = ContainerSpec(CONTAINER_UUID, OWNER_UUID, "hermes-x", settings.container_image(),
                          data_dir=f"/srv/data/users/{OWNER_UUID}/containers/{CONTAINER_UUID}/hermes-home")
 
-    def unavailable(root, owner, gib):
-        assert (root, owner, gib) == (Path("/srv/data"), OWNER_UUID, 5)
+    def unavailable(path, action, root, gib, *, user):
+        assert (path, action, root, user, gib) == (isolation_client.SOCKET, "provision", "/srv/data", OWNER_UUID, 5)
         raise ValueError("quota unavailable")
 
-    monkeypatch.setattr(isolation, "ensure_quota", unavailable)
+    monkeypatch.setattr(isolation_client, "request", unavailable)
     with pytest.raises(RuntimeUnavailable, match="quota unavailable"):
         runtime.ensure_container(spec)
+
+
+def test_project_quota_remote_isolation_uses_node_policy_and_checks_identity(tmp_path, monkeypatch):
+    import io
+    from contextlib import nullcontext
+    import agent_runtime
+    import isolation_client
+    from config import HostConfig
+
+    host = HostConfig("node", "ssh://user@node/run/podman.sock", data_root="/srv/node")
+    runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48, podman_url=host.podman_url,
+                                     agent_hosts=(host,),
+                                     agent_project_quota_gib=2))
+    monkeypatch.setattr(agent_runtime, "_tunnel_dir", lambda: tmp_path)
+    monkeypatch.setattr(agent_runtime.SshTunnel, "ensure", lambda tunnel: tunnel.local_socket)
+    replies = iter([b'{"ok":true,"identity":"42:123"}\n', b'{"ok":true,"identity":"43:123"}\n',
+                    b'{"ok":false,"error":"denied"}\n', b'{"ok":true}'])
+
+    class Socket:
+        def connect(self, path):
+            assert path == str(tmp_path / "node.isolation.sock")
+
+        def sendall(self, data):
+            assert data.endswith(b"\n")
+            assert json.loads(data) == dict(action="verify", root="/srv/node", gib=2, pid=42,
+                                            user=OWNER_UUID, container=CONTAINER_UUID)
+
+        def makefile(self, mode):
+            return io.BytesIO(next(replies))
+
+        def settimeout(self, seconds):
+            assert seconds > 0
+
+    transport = SimpleNamespace(AF_UNIX=object(), SOCK_STREAM=object(), socket=lambda *args: nullcontext(Socket()))
+    monkeypatch.setattr(isolation_client, "socket", transport)
+    target = dict(pid=42, user=OWNER_UUID, container=CONTAINER_UUID)
+    assert runtime._isolation("node", "verify", **target) == "42:123"
+    for error in ("does not identify", "denied", "Incomplete"):
+        with pytest.raises(agent_runtime.IsolationUnavailable, match=error):
+            runtime._isolation("node", "verify", **target)
 
 
 def test_project_quota_invalid_candidate_leaves_fstab_untouched(tmp_path):
@@ -930,11 +920,11 @@ def test_project_quota_invalid_candidate_leaves_fstab_untouched(tmp_path):
     assert list(tmp_path.iterdir()) == [path]
 
 
-def test_console_native_requires_grant_isolation_and_exclusive_input(env, admin_client, monkeypatch):
+def test_console_requires_isolation_and_transfers_exclusive_input(env, admin_client, monkeypatch):
+    from agent_runtime import IsolationUnavailable
+
     c, auth = env.client, register_and_verify(env)
     uid = c.get("/api/account", headers=auth).json()["user_id"]
-    grant = ADMIN + "native-console/" + uid
-    assert c.put(grant, headers={**auth, **ADMIN_HEADERS}, json={"enabled": True}).status_code == 401
     admin_login(c)
     assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).status_code == 200
     agent = c.post("/api/agents", json={"name": "native"}, headers=auth).json()
@@ -948,38 +938,35 @@ def test_console_native_requires_grant_isolation_and_exclusive_input(env, admin_
         ws.send_json(fields)
         return _read_until(ws, lambda out, ev: ev)[1][0]
 
-    def check(host, name, owner):
+    def check(host, name, owner, *, verify_only=False):
         assert name == agent["container_name"] and str(owner) == uid
         if not ready:
-            raise RuntimeUnavailable("missing quota")
+            raise IsolationUnavailable("missing quota")
         return "verified"
 
     ready = False
-    monkeypatch.setattr(env.runtime, "check_native_console", check, raising=False)
-    assert not c.post(base + "/ticket", headers=auth).json()["native_allowed"]
-    with connect() as ws, connect() as second:
-        for connection in (ws, second):
-            _read_until(connection, lambda out, ev: ev)
-        assert event(ws, type="mode", native=True)["type"] == "rejected"
-        assert event(ws, type="input", data="blocked")["type"] == "rejected"
-        assert c.put(grant, headers=ADMIN_HEADERS, json={"enabled": True}).status_code == 200
-        assert c.get(ADMIN + "native-console?search=" + uid).json()["items"][0]["enabled"]
-        assert event(ws, type="mode", native=True)["type"] == "rejected"
+    monkeypatch.setattr(env.runtime, "check_native_console", check)
+    with connect() as denied:
+        assert denied.receive()["code"] == 4403
+    assert not env.runtime.terminals
+    ready = True
+    with connect() as first:
+        _read_until(first, lambda out, ev: {"type": "readonly", "active": False} in ev)
+        ready = False
+        with connect() as denied:
+            assert denied.receive()["code"] == 4403
         ready = True
-        assert event(ws, type="mode", native=True) == {"type": "mode", "native": True}
-        assert _read_until(second, lambda out, ev: ev)[1] == [{"type": "readonly", "active": True}]
-        assert event(second, type="mode", native=True)["type"] == "rejected"
-        assert event(second, type="key", key="enter")["type"] == "rejected"
-        raw = "你好\x1b[D\r"
-        ws.send_json({"type": "input", "data": raw})
-        wait_until(lambda: env.runtime.terminals[0].received == raw.encode())
-        assert event(ws, type="mode", native=False) == {"type": "mode", "native": False}
-        assert _read_until(second, lambda out, ev: ev)[1] == [{"type": "readonly", "active": False}]
-        assert event(ws, type="input", data="blocked")["type"] == "rejected"
-        assert event(second, type="mode", native=True)["native"]
-        assert len(env.runtime.terminals) == 1
-        assert c.put(grant, headers=ADMIN_HEADERS, json={"enabled": False}).status_code == 200
-        wait_until(lambda: not env.runtime.terminals[0].is_alive())
+        with connect() as second:
+            _read_until(second, lambda out, ev: {"type": "readonly", "active": True} in ev)
+            assert event(second, type="input", data="blocked")["type"] == "rejected"
+            raw = "你好\x1b[D\r"
+            first.send_json({"type": "input", "data": raw})
+            wait_until(lambda: env.runtime.terminals[0].received == raw.encode())
+            first.close()
+            _read_until(second, lambda out, ev: {"type": "readonly", "active": False} in ev)
+            second.send_json({"type": "input", "data": "/help\r"})
+            wait_until(lambda: env.runtime.terminals[0].received == (raw + "/help\r").encode())
+            assert len(env.runtime.terminals) == 1
     stale = connect()
     assert c.post("/api/auth/logout", headers=FETCH).status_code == 204
     with stale as ws:
@@ -1010,15 +997,17 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin
         ws.send_text(json.dumps(message))
 
     with connect() as ws:
-        output, events = _read_until(ws, lambda out, ev: "Hermes 你好".encode() in out)
+        output, events = _read_until(ws, lambda out, ev: "❯ ".encode() in out)
+        assert output == env.runtime.terminals[0].banner
         assert events[0] == {"type": "attached", "restarted": True, "cols": 120, "rows": 40}
         assert env.runtime.profiles[container][profile] == managed
-        send(ws, type="line", text="你好")
-        _read_until(ws, lambda out, ev: b"got b'\\x1b[200~" in out)
-        send(ws, type="line", text="/config set x y")
+        assert {"type": "readonly", "active": False} in events
+        send(ws, type="input", data="你好")
+        _read_until(ws, lambda out, ev: b"got b'\\xe4" in out)
+        send(ws, type="input", data="")
         _, events = _read_until(ws, lambda out, ev: ev)
-        assert events[0]["type"] == "rejected" and "/config" in events[0]["message"]
-        send(ws, type="key", key="up")
+        assert events[0]["type"] == "rejected"
+        send(ws, type="input", data="\x1b[A")
         _read_until(ws, lambda out, ev: b"got b'\\x1b[A'" in out)
         send(ws, type="resize", cols=90, rows=30)
         wait_until(lambda: env.runtime.resizes[-1] == ("exec-1", 90, 30))
@@ -1028,7 +1017,7 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin
     # A second window (or a reload) attaches to the same program and sees what happened before.
     with connect() as ws:
         output, events = _read_until(ws, lambda out, ev: b"got b'\\x1b[A'" in out)
-        assert events[0]["restarted"] is False and "Hermes 你好".encode() in output
+        assert events[0]["restarted"] is False and output.startswith(program.banner)
     assert len(env.runtime.terminals) == 1
 
     # Only from this site, with a fresh ticket of the agent's owner.
@@ -1049,10 +1038,11 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin
         wait_until(lambda: len(env.runtime.terminals) == 2)
         assert env.runtime.terminals[1].argv == terminal_command(agent["profile"], 1)
         # A program that ends (a crash) is started again by the next input.
-        send(ws, type="line", text="exit")
+        send(ws, type="input", data="exit")
         _read_until(ws, lambda out, ev: {"type": "exited"} in ev)
-        send(ws, type="key", key="enter")
-        _, events = _read_until(ws, lambda out, ev: any(e.get("restarted") for e in ev))
+        send(ws, type="input", data="\r")
+        _, events = _read_until(ws, lambda out, ev: {"type": "readonly", "active": False} in ev)
+        assert any(e.get("restarted") for e in events)
         wait_until(lambda: len(env.runtime.terminals) == 3)
         # Pausing the agent ends the program and tells the window why.
         assert c.post(f"/api/agents/{agent['id']}/pause", headers=auth).status_code == 200
@@ -1306,6 +1296,9 @@ def check_data_mounts(kwargs, data_dir):
     flags = {"noexec", "nosuid", "nodev"}
     assert binds["/opt/data"] == (data_dir, flags | {"rw"})
     assert binds["/etc/hermes"] == (data_dir.rsplit("/", 1)[0] + "/managed", flags | {"ro"})
+    if kwargs.get("userns_mode") == "keep-id":
+        assert binds["/etc/tanggou-gate"] == (f"/var/lib/tanggou-gates/{OWNER_UUID}", flags | {"ro"})
+        assert payload["netns"]["nsmode"] == "slirp4netns"
 
 
 def test_boot_script_turns_on_profile_multiplexing_before_the_gateway(tmp_path):
@@ -1819,10 +1812,15 @@ if os.environ.get("FAKE_SSH_FAIL"):
     sys.exit(255)
 with open(os.environ["FAKE_SSH_LOG"], "a") as log:
     log.write(" ".join(args) + "\\n")
-local, remote = args[args.index("-L") + 1].split(":", 1)
-server = socket.socket(socket.AF_UNIX)
-server.bind(local)
-server.listen()
+import select
+servers = {}
+for i, arg in enumerate(args):
+    if arg == "-L":
+        local, remote = args[i+1].split(":", 1)
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(local)
+        server.listen()
+        servers[server] = remote
 
 def pipe(src, dst):
     try:
@@ -1837,9 +1835,10 @@ def pipe(src, dst):
             pass
 
 while True:
+    server = select.select(list(servers), [], [])[0][0]
     conn, _ = server.accept()
     upstream = socket.socket(socket.AF_UNIX)
-    upstream.connect(remote)
+    upstream.connect(servers[server])
     threading.Thread(target=pipe, args=(conn, upstream), daemon=True).start()
     threading.Thread(target=pipe, args=(upstream, conn), daemon=True).start()
 '''
@@ -1907,6 +1906,7 @@ def test_remote_hosts_are_reached_through_a_restartable_ssh_tunnel(remote_podman
         runtime.ping("node-2")
         [argv] = remote_podman.log.read_text().splitlines()
         assert "StrictHostKeyChecking=yes" in argv and "BatchMode=yes" in argv
+        assert "node-2.isolation.sock:/run/tanggou-isolation.sock" in argv
         assert f"-i {remote_podman.key}" in argv and "-p 2222" in argv and argv.endswith("hermes@10.0.0.12")
 
         runtime.ping("node-2")  # reuses the open tunnel
@@ -1954,7 +1954,7 @@ def fake_host_install(tmp_path, facts_text=None):
     return install, venv
 
 
-def test_host_install_is_mounted_read_only_and_hermes_runs_as_the_service_user(tmp_path):
+def test_host_install_is_mounted_read_only_and_hermes_runs_as_the_service_user(tmp_path, monkeypatch):
     import host_install
 
     install, _ = fake_host_install(tmp_path)
@@ -1993,9 +1993,11 @@ def test_host_install_is_mounted_read_only_and_hermes_runs_as_the_service_user(t
 
     from agent_runtime import container_data_dir
 
-    data_dir = container_data_dir(str(tmp_path / "data"), OWNER_UUID, CONTAINER_UUID)
+    settings = dataclasses.replace(settings, agent_data_root=str(tmp_path / "data"))
+    data_dir = container_data_dir(settings.agent_data_root, OWNER_UUID, CONTAINER_UUID)
     spec = ContainerSpec(CONTAINER_UUID, OWNER_UUID, "hermes-x", settings.container_image(), data_dir=data_dir)
     runtime = PodmanRuntime(settings, client_factory=lambda host: FakeClient())
+    monkeypatch.setattr(runtime, "_isolation", lambda *args, **kw: "")
     runtime._run_helper = lambda *args, **kwargs: ""
     with pytest.raises(RuntimeUnavailable):
         runtime.ensure_container(spec)
@@ -2029,7 +2031,10 @@ def test_container_launcher_starts_hermes_on_the_committed_environment(tmp_path,
                    env=env, cwd=data, check=True)
     assert log.read_text() == f"{host_install.BOOT_PY}|-I|-c|{host_install.BOOT_PY}|chat|--query=-x $(touch pwned)|"
     assert not (data / "pwned").exists()
-    subprocess.run(["sh", "-c", BOOT_SCRIPT], env=env, cwd=data, check=True)
+    gate = tmp_path / "ready"
+    gate.write_text(f"{Path('/proc/1/stat').read_text().split()[21]}:{Path('/proc/1/ns/net').stat().st_ino}")
+    subprocess.run(["sh", "-c", BOOT_SCRIPT.replace("/etc/tanggou-gate/ready", str(gate))],
+                   env=env, cwd=data, check=True, timeout=10)
     assert log.read_text().endswith("|gateway|run|")
     assert not list(data.iterdir())
 
@@ -2243,7 +2248,7 @@ def _probe_client(events, *, root_ok=True, hermes_output="Hermes Agent v0.23.5 (
     return FakeClient
 
 
-def test_probe_checks_podman_the_data_root_and_the_hermes_install_on_the_target_host(tmp_path):
+def test_probe_checks_podman_the_data_root_and_the_hermes_install_on_the_target_host(tmp_path, monkeypatch):
     from agent_runtime import PROBE_HERMES_SCRIPT
     from config import HostConfig
 
@@ -2252,6 +2257,7 @@ def test_probe_checks_podman_the_data_root_and_the_hermes_install_on_the_target_
                       data_root="/srv/node2-data")
     settings = Settings(database_url="unused", jwt_secret="t" * 48, hermes_install=install, agent_hosts=(node,))
     events = []
+    monkeypatch.setattr(PodmanRuntime, "_isolation", lambda *args, **kw: "")
     facts = PodmanRuntime(settings, client_factory=lambda host: _probe_client(events)()).probe("node-2")
     assert facts["podman"] == "4.9.3" and facts["mem_total"] == 16 * 1024**3 and facts["data_root"] == "/srv/node2-data"
     assert facts["hermes"] == "Hermes Agent v0.23.5 (2026.9.24)"

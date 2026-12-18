@@ -22,7 +22,7 @@ from agent_runtime import RuntimeUnavailable
 from agents_routes import _owned_agent, _user_guard, container_spec, load_agent
 from deps import CurrentUserDep, PoolDep, RuntimeDep, api_error
 from policy import Storage
-from terminal_sessions import AgentNotRunning, InputRejected, line_input
+from terminal_sessions import AgentNotRunning, InputRejected
 
 router = APIRouter(prefix="/api/agents/{agent_id}/attachments", tags=["attachments"])
 logger = logging.getLogger(__name__)
@@ -240,12 +240,10 @@ async def cleanup(pool, runtime):
         await asyncio.sleep(900)
 
 
-async def submit(pool, terminals, agent_id, user_id, text, ids):
+async def submit(pool, terminals, agent_id, user_id, viewer, ids):
     if not isinstance(ids, list) or not 1 <= len(ids) <= 10 or not all(isinstance(i, str) for i in ids):
         raise InputRejected("附件列表无效")
     keys = [UUID(i) for i in ids]
-    if not isinstance(text, str) or text.strip():
-        line_input(text)
     async with pool.connection() as conn:
         agent = await load_agent(conn, agent_id, user_id)
         if not agent or agent["status"] != "running":
@@ -265,10 +263,10 @@ async def submit(pool, terminals, agent_id, user_id, text, ids):
         if sum(r["size_bytes"] for r in images) > 30 * MB:
             raise InputRejected("单次发送的图片合计不能超过 30 MiB")
         refs = " ".join(f"{ordered[k]['original_name']} [TG:{k.hex}]" for k in keys)
-        data = line_input(f"{text.strip() or '请分析附件'}\n附件：{refs}")
+        data = f"\x1b[200~请分析附件\n附件：{refs}\x1b[201~\r".encode()
         generation = agent["console_session"]
     try:
-        await terminals.write(agent_id, data, generation=generation)
+        await terminals.write(agent_id, data, viewer=viewer, generation=generation)
     except (AgentNotRunning, RuntimeUnavailable, InputRejected, ConnectionError):
         async with pool.connection() as conn:
             await conn.execute("""UPDATE agent_attachments SET status='ready',expires_at=now()+%s

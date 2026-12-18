@@ -1,4 +1,4 @@
-"""配置智能体: connectors (connectors.py) and the web console's preferences."""
+"""配置智能体: connectors (connectors.py)."""
 
 from __future__ import annotations
 
@@ -11,9 +11,8 @@ from starlette.concurrency import run_in_threadpool
 
 import connectors
 from agent_runtime import ProfileError, RuntimeUnavailable
-from agents_routes import _agent_out, _owned_agent
+from agents_routes import _owned_agent
 from deps import CurrentUserDep, PoolDep, RuntimeDep, SecretBoxDep, api_error
-from schemas import AgentOut
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/agents", tags=["agent configuration"])
@@ -30,10 +29,6 @@ class ConnectorsOut(BaseModel):
     items: list[dict]
     applied: bool = True
     apply_error: str | None = None
-
-
-class ConsolePrefsIn(BaseModel):
-    show_console_keys: bool
 
 
 @router.get("/connectors-schema")
@@ -100,13 +95,3 @@ async def delete_connector(agent_id: uuid.UUID, kind: str, user: CurrentUserDep,
         await connectors.delete(conn, agent_id, kind)
     reset = [connectors.BAIDU_TOKEN_FILE] if kind == "baidu_netdisk" else []
     return await _out(pool, box, agent_id, await _apply(pool, runtime, box, agent, reset))
-
-
-@router.put("/{agent_id}/console-prefs")
-async def put_console_prefs(agent_id: uuid.UUID, payload: ConsolePrefsIn, user: CurrentUserDep,
-                            pool: PoolDep) -> AgentOut:
-    await _owned_agent(pool, user, agent_id)
-    async with pool.connection() as conn:
-        await conn.execute("UPDATE agents SET show_console_keys = %s, updated_at = now() WHERE id = %s",
-                           (payload.show_console_keys, agent_id))
-    return _agent_out(await _owned_agent(pool, user, agent_id))

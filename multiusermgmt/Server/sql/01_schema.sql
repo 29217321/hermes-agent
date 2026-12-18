@@ -55,12 +55,6 @@ CREATE TABLE IF NOT EXISTS users (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS users_email_uq ON users (email) WHERE email IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS native_console_grants (
-    user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    granted_by text NOT NULL,
-    granted_at timestamptz NOT NULL DEFAULT now()
-);
-
 -- Email verification codes. The password chosen at registration lives on the code row and
 -- is copied to the user only when that code is confirmed, so re-registering a pending
 -- address cannot plant a different password on someone else's mailbox.
@@ -172,8 +166,6 @@ CREATE TABLE IF NOT EXISTS agents (
     paused_at      timestamptz,
     -- The web console continues Hermes session "web-console" (0) or "web-console-<n>"; bumped to start afresh.
     console_session integer    NOT NULL DEFAULT 0,
-    -- The web console shows its key bar (↑ ↓ 确认 取消), 配置智能体 → 控制台窗口.
-    show_console_keys boolean NOT NULL DEFAULT false,
     created_at     timestamptz NOT NULL DEFAULT now(),
     updated_at     timestamptz NOT NULL DEFAULT now(),
     UNIQUE (user_id, profile)

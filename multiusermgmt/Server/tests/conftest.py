@@ -39,6 +39,11 @@ class FakeTerminalProgram(threading.Thread):
     """Hermes' command-line chat behind ``podman exec -t``: raw bytes both ways. It prints a banner, then
     echoes every chunk it reads as ``got <repr>``; ``exit`` ends it, as a crash would."""
 
+    banner = ("\r\n\x1b[2J\x1b[H☤ NOUS HERMES\r\n"
+              "Session local-abcdef found but has no messages. Starting fresh.\r\n"
+              "Welcome to Hermes Agent! Type your message or /help for commands.\r\n"
+              "\x1b[33m✦ Tip: /help\x1b[0m\r\nHermes 你好\r\n── web-console ──\r\n❯ ").encode()
+
     def __init__(self, sock: socket.socket, argv: list[str]) -> None:
         super().__init__(daemon=True)
         self.sock, self.argv = sock, argv
@@ -46,7 +51,7 @@ class FakeTerminalProgram(threading.Thread):
 
     def run(self) -> None:
         try:
-            self.sock.sendall("Hermes 你好\r\n❯ ".encode())
+            self.sock.sendall(self.banner)
             while data := self.sock.recv(65536):
                 self.received += data
                 if b"exit" in data:
@@ -173,6 +178,9 @@ class FakeRuntime:
         assert self.hosts[container_name] == host
         self.paused.append(container_name)
         self._set_state(container_name, "exited")
+
+    def check_native_console(self, host, container_name, user_id, *, verify_only=False):
+        return "100:42"
 
     def open_terminal(self, host, container_name, argv, cols, rows):
         self._reach(host)

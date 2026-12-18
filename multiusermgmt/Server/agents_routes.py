@@ -46,7 +46,7 @@ PROVISION_INTERRUPTED = "服务重启导致创建中断"
 STALE_PROVISIONING = timedelta(minutes=30)
 # An agent row with its user's container (NULL columns while the user has none).
 AGENT_SELECT = """SELECT a.id, a.user_id, a.name, a.status, a.profile, a.error, a.busy_since, a.created_at,
-                         a.updated_at, a.paused_at, a.console_session, a.show_console_keys,
+                         a.updated_at, a.paused_at, a.console_session,
                          c.id AS container_row, c.host, c.container_name, c.container_id, c.image, c.data_dir,
                          a.selected_model_id, m.id AS effective_model_id, d.policy,
                          (m.attributes->>'name') || ' ' || (m.attributes->>'version') AS model_name,
@@ -94,7 +94,7 @@ def _agent_out(row: dict, container_state: str | None = None) -> AgentOut:
                     container_name=row["container_name"] or "", container_id=row["container_id"],
                     image=row["image"] or "", error=row["error"], busy=row["busy_since"] is not None,
                     created_at=row["created_at"], updated_at=row["updated_at"], paused_at=row["paused_at"],
-                    console_session=row["console_session"], show_console_keys=row["show_console_keys"],
+                    console_session=row["console_session"],
                     selected_model_id=row["selected_model_id"], model_name=row["model_name"],
                     container_state=container_state)
 

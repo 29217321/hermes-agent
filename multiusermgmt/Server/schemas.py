@@ -221,8 +221,6 @@ class AgentOut(BaseModel):
     paused_at: datetime | None
     # Generation of the web console's Hermes session (POST .../console/new-session starts the next one).
     console_session: int = 0
-    # The web console shows its key bar (配置智能体 → 控制台窗口).
-    show_console_keys: bool = False
     selected_model_id: uuid.UUID | None
     model_name: str | None
     # Live Podman state ("running", "exited", ...); "missing" when the container is gone, None when unknown.

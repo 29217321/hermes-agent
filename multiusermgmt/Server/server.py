@@ -59,7 +59,7 @@ async def _check_schema(pool: AsyncConnectionPool) -> None:
     async with pool.connection() as conn:
         cur = await conn.execute(
             """SELECT count(*) AS n FROM information_schema.columns WHERE table_schema = 'public' AND
-                ((table_name = 'agents' AND column_name IN ('profile', 'show_console_keys')) OR
+                ((table_name = 'agents' AND column_name = 'profile') OR
                  (table_name = 'admin_users' AND column_name = 'password_hash') OR
                  (table_name = 'admin_sessions' AND column_name = 'digest') OR
                  (table_name = 'platform_defaults' AND column_name IN ('policy', 'default_model_id', 'config_version')) OR
@@ -69,9 +69,8 @@ async def _check_schema(pool: AsyncConnectionPool) -> None:
                                                             'config_sync_at', 'config_sync_error')) OR
                  (table_name = 'agent_connectors' AND column_name = 'secrets') OR
                  (table_name = 'agent_attachments' AND column_name = 'expires_at') OR
-                 (table_name = 'native_console_grants' AND column_name = 'user_id') OR
                  (table_name = 'user_containers' AND column_name = 'container_name'))""")
-        current = (await cur.fetchone())["n"] == 18
+        current = (await cur.fetchone())["n"] == 16
     if not current:
         raise RuntimeError("the database tables are missing or do not match sql/01_schema.sql: "
                            "run ./init.sh (it offers to recreate them)")

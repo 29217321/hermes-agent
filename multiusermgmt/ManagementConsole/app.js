@@ -23,8 +23,6 @@ function signOut() {
   $("#tools").replaceChildren();
   login.reset();
   $("#records").replaceChildren();
-  $("#native-users").replaceChildren();
-  $("#native-search").reset();
   showPanel("model");
   $("#user").textContent = statusLine.textContent = "";
   $("#console").hidden = true;
@@ -49,7 +47,7 @@ async function api(path, method = "GET", data) {
 }
 
 function showPanel(name) {
-  form.hidden = name === "sync" || name === "native";
+  form.hidden = name === "sync";
   statusLine.hidden = form.hidden;
   for (const button of document.querySelectorAll("nav button")) {
     const id = button.getAttribute("aria-controls");
@@ -58,45 +56,8 @@ function showPanel(name) {
     else button.removeAttribute("aria-current");
   }
   if (name === "sync") refreshSync();
-  if (name === "native") refreshUsers();
 }
 
-async function refreshUsers() {
-  const list = $("#native-users");
-  const note = $("#native-note");
-  list.replaceChildren();
-  note.textContent = "查询中…";
-  try {
-    const result = await api(`native-console?search=${encodeURIComponent($("#native-query").value)}`);
-    if ($("#native").hidden) return;
-    note.textContent = `显示 ${result.items.length} 个账号（最多 100 个），授权后请用户刷新页面。`;
-    list.replaceChildren();
-    for (const user of result.items) {
-      const row = document.createElement("article");
-      const label = document.createElement("p");
-      label.textContent = `${user.display_name} · ${user.email || "未绑定邮箱"} · ${user.id}`;
-      const detail = document.createElement("p");
-      detail.textContent = user.container ? `容器：${user.container_name} · ${user.container}` : "尚未创建容器";
-      const button = document.createElement("button");
-      button.textContent = user.enabled ? "已授权 · 撤销" : "授权原生 Console";
-      button.onclick = async () => {
-        const warning = user.enabled ? "撤销权限并中断使用过原生模式的终端" : "允许此用户直接操作容器内 Shell";
-        if (!confirm(`${warning}？\n${label.textContent}`)) return;
-        button.disabled = true;
-        try {
-          await api(`native-console/${user.id}`, "PUT", {enabled: !user.enabled});
-          await refreshUsers();
-        } catch (error) {
-          note.textContent = error.message;
-          button.disabled = false;
-        }
-      };
-      row.append(label, detail, button);
-      list.append(row);
-    }
-  } catch (error) { note.textContent = error.message; }
-}
-$("#native-search").onsubmit = event => { event.preventDefault(); refreshUsers(); };
 for (const button of document.querySelectorAll("nav button")) {
   button.onclick = () => showPanel(button.getAttribute("aria-controls"));
 }

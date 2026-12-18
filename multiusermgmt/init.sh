@@ -22,12 +22,12 @@ Setup and maintenance
                                 Installs debootstrap if needed. No container upgrade.
   -h, --help                    Show this summary without making changes.
 
-Storage on a local master (both install quota tools and restricted sudo rules)
-  --enable-loop-quota [TOTAL_GiB [USER_GiB]]
+Storage on each host (setup requires quotas and installs the isolation service)
+  --enable-loop-quota [TOTAL_GiB [USER_GiB]] [--role slave]
       Reserve a protected ext4 image and switch the data path (brief downtime).
       Reuse existing sizes when omitted (initially 50 GiB total, 5 per user).
       Updates fstab and app settings. No repartitioning or data migration.
-  --enable-quota [USER_GiB]
+  --enable-quota [USER_GiB] [--role slave [--data-root DIR]]
       Limit users on existing ext4 storage (initial default: 5 GiB each).
       May update fstab, app settings and restart the service. No automatic reboot.
 
@@ -70,7 +70,7 @@ BASE_IMAGE_PACKAGES="ca-certificates,curl,git,less,openssh-client,procps,ripgrep
 APT_PACKAGES=(
   systemd dbus-user-session                       # user systemd instance + user D-Bus (systemctl --user)
   podman uidmap slirp4netns passt catatonit       # rootless Podman, its user namespaces, networking, --init
-  python3 curl ca-certificates
+  python3 curl ca-certificates quota nftables e2fsprogs util-linux
 )
 MASTER_PACKAGES=(postgresql python3-venv python3-pip git openssh-client
                  acl openssl)                     # setfacl and checks for the shared HTTPS certificate
@@ -160,12 +160,12 @@ while [ $# -gt 0 ]; do
   shift
 done
 COMMAND="${COMMAND:-setup}"
-if [ -n "$ROLE" ] && [ "$COMMAND" != setup ] && [ "$COMMAND" != check ]; then
-  usage_error "--role goes only with setup or --check"
+if [ -n "$ROLE" ] && [[ "$COMMAND" != setup && "$COMMAND" != check && "$COMMAND" != enable-*quota ]]; then
+  usage_error "--role goes only with setup, --check or quota configuration"
 fi
 ROLE="${ROLE:-master}"
 case "$ROLE" in master|slave) ;; *) usage_error "--role must be master or slave" ;; esac
-if [ -n "$DATA_ROOT_ARG" ] && [ "$ROLE" != slave ] && [ "$COMMAND" != add-slave ]; then
+if [ -n "$DATA_ROOT_ARG" ] && { [ "$COMMAND" = enable-loop-quota ] || { [ "$ROLE" != slave ] && [ "$COMMAND" != add-slave ]; }; }; then
   usage_error "--data-root goes only with --role slave or --add-slave"
 fi
 if [ -n "$MAX_AGENTS_ARG" ] && [ "$COMMAND" != add-slave ]; then usage_error "--max-agents goes only with --add-slave"; fi
@@ -1263,9 +1263,8 @@ SQL
     apply_schema() { psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$SERVER_DIR/sql/01_schema.sql" >/dev/null 2>&1 || { info "failed: sql/01_schema.sql"; return 1; }; }
     schema_current() {
       [ "$(psql "$DB_URL" -qtAc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND
-            ((table_name = 'agents' AND column_name IN ('profile', 'paused_at', 'console_session', 'show_console_keys'))
+            ((table_name = 'agents' AND column_name IN ('profile', 'paused_at', 'console_session'))
              OR (table_name = 'agent_connectors' AND column_name = 'secrets')
-             OR (table_name = 'native_console_grants' AND column_name = 'user_id')
              OR (table_name = 'user_containers' AND column_name IN ('host', 'container_name', 'data_dir'))
              OR (table_name = 'agent_settings' AND column_name = 'soul')
              OR (table_name = 'admin_users' AND column_name = 'password_hash')
@@ -1276,7 +1275,7 @@ SQL
              OR (table_name = 'agents' AND column_name IN ('selected_model_id', 'applied_config_version', 'config_sync_status',
                                                           'config_sync_at', 'config_sync_error'))
              OR (table_name = 'agent_attachments' AND column_name = 'expires_at')
-             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 24 ]
+             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 22 ]
     }
     if schema_current; then ok "schema up to date"
     elif fix "create the tables (sql/01_schema.sql, safe to re-run)" apply_schema; then
@@ -1593,55 +1592,55 @@ storage_advice() {
     { bad "cannot determine free space for isolated storage"; return 0; }
   warn "Use a dedicated agent data filesystem with prjquota,noexec,nosuid,nodev (user quota and upload isolation)."
   info "Image storage: $free GiB available; keep at least $reserve GiB free for the host."
-  if [ "$ROLE" = slave ] || [ -n "$(env_value AGENT_HOSTS_FILE)" ]; then
-    info "Multi-host: configure each data filesystem and user limits on its host; the loop installer is single-master only."
-  elif [ "$size" = 0 ]; then
+  if [ "$size" = 0 ]; then
     info "No suitable image size for $gib GiB per user with this reserve; provide more space or a separate data filesystem."
   elif [ -d "$DATA_ROOT/users" ] && [ -n "$(find "$DATA_ROOT/users" -mindepth 1 -print -quit)" ]; then
     info "Existing user data detected; do not switch storage in place. Set up isolated storage on a fresh deployment."
   else
-    info "Before creating agents, run as $ME: ./init.sh --enable-loop-quota $size $gib"
+    info "Use the same user limit on every host: $SETUP_CMD --enable-loop-quota $size $gib"
     info "This reserves $size GiB for all agents and limits each user to $gib GiB. No changes without confirmation."
+    if [ "$CHECK_ONLY" = 0 ] && [ "$INTERACTIVE" = 1 ] && [ "$PROBLEMS" = 0 ] && [ -z "$DATA_ROOT_ARG" ]; then
+      LOOP_GIB="$size"
+      QUOTA_GIB="$gib"
+      configure_loop
+      return 0
+    fi
   fi
+  bad "isolated storage is required; configure loop storage or use a protected ext4 data mount"
+}
+
+isolation_ready() {
+  cmp -s "$SERVER_DIR/isolation.py" "$QUOTA_HELPER" &&
+    systemctl is-enabled --quiet tanggou-isolation.socket &&
+    systemctl is-enabled --quiet tanggou-isolation.service &&
+    systemctl is-active --quiet tanggou-isolation.socket &&
+    systemctl is-active --quiet tanggou-isolation.service &&
+    python3 -I "$SERVER_DIR/isolation_client.py" "$DATA_ROOT" "$QUOTA_GIB"
 }
 
 step_quota() {
-  local gib options flag
-  section "Agent storage isolation and project quotas"
-  if [ "$ROLE" = slave ]; then
-    if findmnt -n -t ext4 -O prjquota,noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null; then
-      ok "slave data filesystem: prjquota,noexec,nosuid,nodev; manage each user quota on this host"
+  section "Host isolation: storage, container limits and network"
+  QUOTA_GIB="$(env_value AGENT_PROJECT_QUOTA_GIB)"
+  if [ "${QUOTA_GIB:-0}" = 0 ]; then QUOTA_GIB=5; fi
+  valid_gib "$QUOTA_GIB" || die "invalid AGENT_PROJECT_QUOTA_GIB"
+  if ! findmnt -n -t ext4 -O prjquota,noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null; then
+    if [ "$DATA_ROOT" = "$LOOP_ROOT" ] || [ -n "$DATA_ROOT_ARG" ]; then
+      bad "$DATA_ROOT requires a mounted ext4 filesystem with prjquota,noexec,nosuid,nodev"
     else
-      storage_advice 5
+      storage_advice "$QUOTA_GIB"
     fi
     return 0
   fi
-  gib="$(env_value AGENT_PROJECT_QUOTA_GIB)"
-  if [ "${gib:-0}" = 0 ]; then
-    info "Automatic per-user quota disabled (required for native Console)."
-    storage_advice 5
-    return 0
+  if ! isolation_ready || [ "$(env_value AGENT_PROJECT_QUOTA_GIB)" != "$QUOTA_GIB" ]; then
+    if [ "$CHECK_ONLY" = 1 ] || [ "$PROBLEMS" != 0 ]; then
+      bad "host isolation not ready; run $SETUP_CMD to configure this host"
+      return 0
+    fi
+    CURRENT_STEP="install host isolation service"
+    need_sudo || die "administrator required"
+    install_quota
   fi
-  if [[ "$gib" =~ ^[1-9][0-9]{0,4}$ ]] &&
-      findmnt -n -t ext4 -O prjquota -T "$DATA_ROOT" >/dev/null &&
-      cmp -s "$SERVER_DIR/isolation.py" "$QUOTA_HELPER" &&
-      printf '%s\n%s\n' "$DATA_ROOT" "$gib" | sudo -n /usr/bin/python3 -I "$QUOTA_HELPER" check; then
-    ok "per-user quota: $gib GiB"
-    options="$(findmnt -n -o OPTIONS -T "$DATA_ROOT")"
-    for flag in noexec nosuid nodev; do
-      if [[ ",$options," != *",$flag,"* ]]; then
-        if [ "$DATA_ROOT" = "$LOOP_ROOT" ]; then
-          bad "unsafe loop mount: expected noexec,nosuid,nodev"
-        else
-          storage_advice "$gib"
-        fi
-        return 0
-      fi
-    done
-    ok "data filesystem: noexec,nosuid,nodev"
-  else
-    bad "quota setup incomplete; rerun the matching --enable-loop-quota or --enable-quota command"
-  fi
+  ok "isolation service active; $QUOTA_GIB GiB per user, 10 Mbps each direction"
 }
 
 quota_settings() {
@@ -1651,8 +1650,9 @@ quota_settings() {
   [ "${saved:-0}" != 0 ] || saved=5
   QUOTA_GIB="${QUOTA_GIB:-$saved}"
   valid_gib "$QUOTA_GIB" || die "invalid AGENT_PROJECT_QUOTA_GIB: expected 1–65536 GiB"
-  DATA_ROOT="$(env_value AGENT_DATA_ROOT)"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
-  if [ "$COMMAND" = enable-loop-quota ] && [ "$DATA_ROOT" = "$LOOP_ROOT" ]; then return 0; fi
+  DATA_ROOT="${DATA_ROOT_ARG:-$(env_value AGENT_DATA_ROOT)}"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
+  if [[ "$COMMAND" = enable-loop-quota && ( "$DATA_ROOT" = "$LOOP_ROOT" ||
+        ( "$DATA_ROOT" = "$DATA_ROOT_DEFAULT" && ! -e "$DATA_ROOT" ) ) ]]; then return 0; fi
   [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ] && [ "$(realpath "$DATA_ROOT")" = "$DATA_ROOT" ] ||
     die "run ./init.sh first; AGENT_DATA_ROOT must be an existing absolute directory owned by $ME"
 }
@@ -1668,9 +1668,17 @@ check_loop_source() {
 }
 
 cmd_enable_loop_quota() {
-  local service_state restart=0
   quota_settings
-  [ -z "$(env_value AGENT_HOSTS_FILE)" ] || die "loop setup requires a single local master"
+  configure_loop
+  finish "loop storage ready: $LOOP_GIB GiB, $QUOTA_GIB GiB per user at $DATA_ROOT"
+}
+
+configure_loop() {
+  local service_state=inactive restart=0
+  if [ "$ROLE" = master ] && [ "$COMMAND" = setup ] &&
+      [ -f "$HOME/.config/systemd/user/$UNIT_NAME" ] && systemctl --user is-active --quiet "$UNIT_NAME"; then
+    die "stop $UNIT_NAME before changing storage during setup"
+  fi
   check_loop_source
   if [ -z "$LOOP_GIB" ]; then
     CURRENT_STEP="inspect loop storage"
@@ -1683,7 +1691,8 @@ cmd_enable_loop_quota() {
   info "Reserve $LOOP_GIB GiB at /var/lib/tanggou-storage/agents.ext4; limit each user to $QUOTA_GIB GiB."
   info "Mount at /srv/tanggou-agents with prjquota,noexec,nosuid,nodev; back up and update /etc/fstab."
   info "Switch AGENT_DATA_ROOT to $LOOP_ROOT."
-  info "No existing partition or image will be formatted. The service will briefly stop during cutover."
+  info "No existing partition or image will be formatted."
+  if [ "$ROLE" = master ]; then info "A running management service will briefly stop during cutover."; fi
   [ "$(ask 'Type ENABLE to confirm' no)" = ENABLE ] || die "loop setup cancelled"
   CURRENT_STEP="configure loop storage"
   need_sudo || die "administrator required"
@@ -1693,7 +1702,12 @@ cmd_enable_loop_quota() {
   sudo apt-get install -y quota nftables e2fsprogs util-linux
   sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" loop "$MY_UID" "$LOOP_GIB" "$QUOTA_GIB"
   sudo systemctl daemon-reload
-  service_state="$(systemctl --user show -p ActiveState --value "$UNIT_NAME")"
+  if [ "$ROLE" = master ] && [ -f "$HOME/.config/systemd/user/$UNIT_NAME" ]; then
+    service_state="$(systemctl --user show -p ActiveState --value "$UNIT_NAME")"
+    if [ "$COMMAND" = setup ] && [[ "$service_state" != inactive && "$service_state" != failed ]]; then
+      die "stop $UNIT_NAME before changing storage during setup"
+    fi
+  fi
   case "$service_state" in
     active|activating|reloading)
       # A synchronous stop also cancels a pending Restart=on-failure retry.
@@ -1707,14 +1721,12 @@ cmd_enable_loop_quota() {
   check_loop_source
   DATA_ROOT="$LOOP_ROOT"
   install_quota
-  env_set AGENT_DATA_ROOT "$DATA_ROOT"
   if [ "$restart" = 1 ]; then
     trap - EXIT
     if ! systemctl --user start "$UNIT_NAME" || ! wait_for_service; then
       die "Storage configured, but $UNIT_NAME is not healthy. Run: journalctl --user -u $UNIT_NAME -n 50 --no-pager"
     fi
   fi
-  finish "loop storage ready: $LOOP_GIB GiB, $QUOTA_GIB GiB per user at $DATA_ROOT"
 }
 
 cmd_enable_quota() {
@@ -1725,6 +1737,8 @@ cmd_enable_quota() {
   device="$(findmnt -n -o SOURCE -T "$DATA_ROOT")"
   mount="$(findmnt -n -o TARGET -T "$DATA_ROOT")"
   options="$(findmnt -n -o OPTIONS -T "$DATA_ROOT")"
+  [ "$mount" != / ] && findmnt -n -O noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null ||
+    die "use a dedicated noexec,nosuid,nodev mount or --enable-loop-quota; never apply these flags to /"
   [ -b "$device" ] || die "expected a local block device, got $device"
   info "$DATA_ROOT: $device mounted at $mount ($options)"
   CURRENT_STEP="enable project quotas"
@@ -1754,17 +1768,28 @@ cmd_enable_quota() {
   [[ ",$options," == *,prjquota,* ]] ||
     die "Schedule a reboot and rerun ./init.sh --enable-quota $QUOTA_GIB; quota is not active yet"
   install_quota
-  restart_service_if_running "project quota enabled"
+  if [ "$ROLE" = master ]; then restart_service_if_running "project quota enabled"; fi
   finish "local user quota enabled: $QUOTA_GIB GiB"
 }
 
 install_quota() {
+  findmnt -n -t ext4 -O prjquota,noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null ||
+    die "use a protected ext4 data mount with prjquota,noexec,nosuid,nodev; do not apply these flags to /"
   sudo install -d -o root -g root -m 700 /var/lib/tanggou-projects
   sudo install -D -o root -g root -m 644 "$SERVER_DIR/isolation.py" "$QUOTA_HELPER"
   sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" policy "$DATA_ROOT" "$MY_UID" "$QUOTA_GIB"
-  printf '%s\n%s\n' "$DATA_ROOT" "$QUOTA_GIB" | sudo -k -n /usr/bin/python3 -I "$QUOTA_HELPER" check
-  ensure_env_file
-  env_set AGENT_PROJECT_QUOTA_GIB "$QUOTA_GIB"
+  sudo systemctl daemon-reload
+  sudo systemctl enable tanggou-isolation.socket tanggou-isolation.service
+  sudo systemctl restart tanggou-isolation.socket tanggou-isolation.service
+  isolation_ready || die "host isolation failed; see sudo journalctl -u tanggou-isolation.service -n 50"
+  if [ "$COMMAND" = setup ] && [ "$ROLE" = master ]; then
+    env_stage AGENT_PROJECT_QUOTA_GIB "$QUOTA_GIB"
+    env_stage AGENT_DATA_ROOT "$DATA_ROOT"
+  else
+    ensure_env_file
+    env_set AGENT_PROJECT_QUOTA_GIB "$QUOTA_GIB"
+    env_set AGENT_DATA_ROOT "$DATA_ROOT"
+  fi
 }
 
 cmd_setup_master() {
@@ -1807,7 +1832,7 @@ cmd_setup_slave() {
   step_rootless
   step_podman
   step_base_image
-  DATA_ROOT="${DATA_ROOT_ARG:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
+  DATA_ROOT="${DATA_ROOT_ARG:-$(env_value AGENT_DATA_ROOT)}"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
   step_data_root
   step_quota
   step_sshd

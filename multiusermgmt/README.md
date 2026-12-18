@@ -69,7 +69,8 @@ cd ~/hermes-mum/multiusermgmt
 | `./init.sh --add-slave NAME URL [--data-root DIR] [--max-agents N]` | Master | 核对 Slave 主机指纹，经 SSH 隧道检查 Slave，加入主机清单 | `~/.ssh/known_hosts`、`Server/hosts.json`、`.env` 的 `AGENT_HOSTS_FILE`，重启服务 |
 | `./init.sh --set-hermes-dir DIR` | Master | 检查 DIR 是完整的 Hermes 安装后，让 Agent 使用它（默认 `~/.hermes/hermes-agent`，装在别处时在 `./init.sh` 之前运行） | `.env` 的 `HERMES_INSTALL_DIR`（`.env` 不存在时先创建），服务运行中时重启 |
 | `./init.sh --build-base-image` | Master 或 Slave | 即使镜像已存在也重新构建，然后运行测试容器 | 当前用户的 Podman 镜像；缺少时安装 debootstrap |
-| `./init.sh --enable-loop-quota 50 5` | 单机 Master | 为全新部署创建 50 GiB ext4 镜像，每用户 5 GiB | 预分配镜像、挂载、备份并更新 fstab、安装配额助手、更新 `.env`，短暂停服切换 |
+| `./init.sh --enable-loop-quota 50 5 [--role slave]` | 每台主机 | 为全新部署创建 50 GiB ext4 镜像，每用户 5 GiB | 确认后预分配、挂载并更新 fstab，安装隔离服务、更新 `.env` |
+| `./init.sh --enable-quota 5 [--role slave]` | 每台主机 | 使用已有受保护的 ext4 挂载 | 检查项目配额、安装隔离服务、更新 `.env` |
 | `./init.sh --check` | Master（默认 `--role master`） | 检查本机及已登记的 Slave，包括 Hermes 版本 | 不应用修复；可能请求 sudo、运行临时测试容器、连接数据库、SMTP 和 Slave |
 | `./init.sh --check --role slave [--data-root DIR]` | Slave | 检查 Podman、数据目录和 SSH；自定义目录需传入安装时的绝对路径。Hermes 由 Master 检查 | 不应用修复；可能请求 sudo、运行临时测试容器 |
 
@@ -90,7 +91,7 @@ cd ~/hermes-mum/multiusermgmt
 | HTTPS 证书 | 询问证书（完整证书链）和私钥的位置，默认与 BackendService 相同：`/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem` 和 `privkey.pem`（输入 `off` 则不用 HTTPS）；检查有效期、私钥与证书是否匹配；用 ACL 让服务用户能读取证书，并安装 certbot 续期 hook 保证续期后仍可读取；检查 certbot 是否已定时续期（没有时添加 cron）、`--standalone` 续期所需的 80 端口是否空闲；询问用户访问的地址（默认 `https://<证书域名>/AgentService`）。写入 `TLS_MODE=files`、`TLS_CERT_FILE`、`TLS_KEY_FILE`、`HTTP_PORT=0`、`PUBLIC_BASE_URL`，详见第 5 节 |
 | 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
 | 端口与防火墙 | 服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；在 BackendService 之后（`HOST=127.0.0.1`）时，询问后把 ufw 设为只放行 SSH（端口取自 sshd 和当前 SSH 连接）、80 和 443，拒绝其他入站连接，并删除放行 8080 的旧规则；直接对外提供时，ufw 已启用则放行服务端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行设置 |
-| 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和密码（留空则随机生成），创建或更新角色和库，执行 `sql/01_schema.sql` 并检查 16 张表。已有数据库可选择保留；仅在确认清空并沿用库名时删除库中所有数据及本机智能体容器。首次安装交互设置 Admin 密码 |
+| 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和密码（留空则随机生成），创建或更新角色和库，执行 `sql/01_schema.sql` 并检查全部表。已有数据库可选择保留；仅在确认清空并沿用库名时删除库中所有数据及本机智能体容器。首次安装交互设置 Admin 密码 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
 | HTTPS 端口 | 仅当服务端口低于 1024 时（如 `TLS_MODE=acme` 的 80/443），允许普通用户绑定 |
 | 服务 | 写入用户级 systemd 单元 `hermes-mum.service`；所有检查（依赖、Podman 与基础镜像、Hermes、HTTPS 证书、数据库与表、端口、数据目录）都通过并写入 `.env` 后才启动（或重启），然后检查 `/api/health`，以及经 BackendService 访问的 `https://<域名>/AgentService/api/health`；成功后在结尾列出服务监听的地址和端口 |
@@ -263,13 +264,13 @@ AGENT_BASE_IMAGE=localhost/hermes-agent-base:24.04
 
 **容器之间的网络：** 容器使用无 root 网络，可以访问外网（用于调用模型服务），但不能访问宿主机的 `127.0.0.1`。Agent 可以访问宿主机所在的局域网，所以 PostgreSQL 应只监听 `127.0.0.1`（Ubuntu 默认如此），其他内网服务也不应依赖“只有内网能访问”来保证安全。
 
-### 3b. 本机 ext4 用户配额与原生 Console
+### 3b. 每台主机的 ext4 用户配额与原生 Console
 
-初次 `./init.sh` 完成后，在**创建第一个智能体之前**，以服务用户在 `multiusermgmt` 选择下面一种方式。两者都用 ext4 项目配额，覆盖本机 `local` 上同一用户的所有智能体、附件和工作区，不含容器日志、临时文件系统或 Slave。`AGENT_PROJECT_QUOTA_GIB=0` 表示不自动分配。**只改 `.env` 不能开启内核配额。**
+Master 和每台 Slave 都必须配置隔离。每台机器独立对同一用户的智能体、附件和工作区合计限额，不含容器日志或 tmpfs。各节点的 `AGENT_PROJECT_QUOTA_GIB` 必须一致。只改 `.env` 不能开启内核配额。Slave 在下列命令后加 `--role slave`，例如 `./init.sh --enable-loop-quota 40 2 --role slave`，然后按第 7 节完成 SSH 配置。
 
-#### 方式 A：Loop 镜像（单机，系统分区未启用 project 时推荐）
+#### 方式 A：Loop 镜像（系统分区未启用 project 时推荐）
 
-普通安装和 `./init.sh --check` 会检查数据挂载与镜像所在文件系统的可用空间，未配置时给出建议，**不会自行分配磁盘**。默认每用户 5 GiB，给宿主机保留至少 10 GiB，建议镜像最大 50 GiB。例如空闲 32 GiB 时建议 22 GiB；不足 16 GiB 时提示空间不足。多主机部署仅提示各节点单独配置，不自动分配 Slave 用户额度。
+交互安装检查挂载，缺少受保护存储时建议镜像容量并要求确认；不确认或隔离检查失败不能完成安装。`--check` 只检查。默认每用户 5 GiB，给宿主机保留至少 10 GiB，建议镜像最大 50 GiB。例如空闲 32 GiB 时建议 22 GiB。
 
 ```bash
 df -h /var/lib
@@ -278,7 +279,7 @@ df -h /var/lib
 
 第一个数字是共享镜像容量，第二个是每用户硬限额，单位 GiB。首次默认 50 和 5。输入 `ENABLE` 确认后，脚本预分配 `/var/lib/tanggou-storage/agents.ext4`，要求分配后至少还剩 10 GiB。仅格式化新文件，不重分区、不修改根文件系统特性，无需重启主机。文件系统元数据及保留空间占用部分容量，不能保证十个用户都写满 5 GiB。
 
-脚本挂载到 `/srv/tanggou-agents`，核对 Loop 后端文件和 `prjquota,noexec,nosuid,nodev`，备份并更新 `/etc/fstab` 供开机挂载。服务切换时会短暂停止，验证后设置 `AGENT_DATA_ROOT=/srv/tanggou-agents/data` 和 `AGENT_PROJECT_QUOTA_GIB=5`。原目录 `users/` 非空时拒绝切换，不迁移、不删除已有数据。已配置多主机时不支持该命令。
+脚本挂载到 `/srv/tanggou-agents`，核对 Loop 后端文件和 `prjquota,noexec,nosuid,nodev`，备份并更新 `/etc/fstab` 供开机挂载。验证后设置 `AGENT_DATA_ROOT=/srv/tanggou-agents/data` 和所选额度。原目录 `users/` 非空时拒绝切换，不迁移、不删除已有数据。先完成各节点的存储设置再加入集群。
 
 容器的 `/opt/data` 和只读的 `/etc/hermes` 绑定挂载也显式设置 `noexec,nosuid,nodev`。分别禁止直接执行该挂载上的程序、忽略 setuid/setgid 及文件 capabilities、不把该挂载上的设备节点当作设备使用。原生 Console 的 `protect` 步骤检查容器内实际数据挂载。`noexec` **不能阻止解释器读取脚本**，也不限制其他挂载；不能替代容器、网络和权限隔离。不要把这三个选项施加到系统根目录。
 
@@ -302,7 +303,7 @@ sudo repquota -P /srv/tanggou-agents
 ./init.sh --enable-quota 5
 ```
 
-此方式保留原 `AGENT_DATA_ROOT`。首次省略数字时用 5 GiB，之后省略沿用已设置的大小。
+此方式保留原 `AGENT_DATA_ROOT`，要求独立的 `noexec,nosuid,nodev` 挂载，不接受系统根分区。首次省略数字时用 5 GiB，之后省略沿用已设置的大小。
 
 1. 脚本用 `findmnt` 确认数据目录所在的 ext4 设备、挂载点和选项，安装 `quota`、`nftables`、`e2fsprogs`。`rw,relatime` 没有显示 `prjquota`，不能据此认定已限额。
 2. 缺 `project`、`quota` 特性或项目配额 inode 时会停下，打印维护提示。若是系统根分区，先备份并确认可用救援控制台，在维护窗口从救援系统启动，重新核实设备和卸载状态，按提示离线检查、启用特性。**不要在已挂载的根分区执行这些维护命令**。正常启动后重新运行上面的命令。
@@ -310,22 +311,18 @@ sudo repquota -P /srv/tanggou-agents
 
 #### 两种方式共用的配额与隔离检查
 
-验证当前挂载和内核配额查询后才写入 `.env`，重启正在运行的服务。`./init.sh --check` 检查已启用的配置。`/etc/tanggou-quota.json` 保存由管理员确认的目录、UID 和大小；`/var/lib/tanggou-projects/` 持久保存用户和项目号的对应关系，应随数据备份。`/etc/sudoers.d/tanggou-quota` 只允许服务 UID 免密执行固定的 `check` 和 `provision` 命令，不授权任意参数、网络规则管理或通用 sudo。
+安装器启用系统级 `tanggou-isolation.socket` 和 `tanggou-isolation.service`，通过仅服务用户可访问的 Unix socket 验证配置。Web 服务不需要 sudo。`/etc/tanggou-quota.json` 保存管理员确认的目录、UID 和大小；`/var/lib/tanggou-projects/` 持久保存用户和项目号的对应关系，应随数据备份。
 
-创建本机容器前，服务提交用户 UUID，由 root 安装的助手为新空目录设置项目硬限额和继承标志，并复核内核报告的容量；失败则拒绝创建。重复使用同一项目号，改额度后在下次 `ensure_container` 时应用，不批量更新运行中的用户。**不接管已有非空数据目录**。用全新测试账号创建智能体后，可检查 `df -h "$HOME/multiusermgmt_data/users/<用户UUID>"`（按实际数据目录替换）及 `sudo repquota -P /`（按实际挂载点替换）。
+创建本机容器前，服务提交用户 UUID，由 root 安装的助手为新空目录设置项目硬限额和继承标志，并复核内核报告的容量；失败则拒绝创建。重复使用同一项目号，改额度后在下次 `ensure_container` 时应用，不批量更新运行中的用户。**不接管已有非空数据目录**。用全新测试账号创建智能体后，可检查 `df -h "<AGENT_DATA_ROOT>/users/<用户UUID>"` 及 `sudo repquota -P <挂载点>`。使用 loop 镜像时分别替换为 `/srv/tanggou-agents/data` 和 `/srv/tanggou-agents`。
 
-**原生 Console 还需要单独设置网络隔离。** 仅支持本机 Unix socket、宿主机安装模式、rootless Podman、keep-id、只读根文件系统、slirp4netns 和统一 cgroup v2。`/opt/data` 可写；临时文件使用 Podman 的可写 tmpfs，受内存限制。管理控制台 →「原生 Console 授权」搜索账号，复制用户 UUID、数据库容器 UUID（不是 Podman ID）和容器名。以服务用户获取运行中的 PID：
+**网络隔离自动生效。** 网页终端要求宿主机安装模式、rootless Podman、keep-id、只读根文件系统、slirp4netns 和统一 cgroup v2。隔离服务核对进程身份、权限、资源上限、数据挂载和配额，在容器网络命名空间应用 nftables，默认上下行各 10 Mbps，限制内网及元数据地址。确保模型中继可通过公网 HTTPS 访问。网关等待与本次启动和网络命名空间匹配的就绪标记。创建、恢复和重启时自动检查，隔离服务定期复核；验证失败时拒绝终端连接。
 
 ```bash
-name='替换为容器名'
-pid="$(podman inspect --format '{{.State.Pid}}' "$name")"
-sudo /usr/bin/python3 -I /usr/local/libexec/tanggou-isolation.py protect \
-  --user '替换为用户UUID' --container '替换为数据库容器UUID' --pid "$pid" --mbps 10
+systemctl status tanggou-isolation.socket tanggou-isolation.service --no-pager
+sudo journalctl -u tanggou-isolation.service -n 50 --no-pager
 ```
 
-助手检查进程 UID、无新增权限、能力集、CPU/内存/PID 上限、挂载和项目继承。只进入该容器的网络命名空间应用 nftables，默认上下行各 10 Mbps（超速丢包，不是平滑整形）。允许回环、默认 slirp DNS `10.0.2.3:53`、普通公网 IPv4，阻断常见内网和链路本地地址及外部 IPv6。先确认 DNS、Relay 解析和 HTTPS 连通性；若 Relay 必须走私网，可追加 `--relay <专用IPv4>` 放行该 IP 的 TCP 443，注意同 IP 的其他 HTTPS 服务也能访问。
-
-看到 `protect: OK` 后再在管理台授权并刷新用户页面。**每次容器重启都需重跑 `protect`**；重启前的 PID/启动时间记录不能复用。服务检查 `/run/tanggou-isolation/` 的 root 记录和磁盘限额，不持续读取规则内容；管理员变更规则前应先撤销授权，完成后重新保护。未执行 `protect` 时不会自动保护受控模式的网络。此机制不提供模型用量计费或预算限制。
+切换失败时，按钮显示「切换失败，重试」，终端提示拒绝原因。管理员可用 `journalctl --user -u hermes-mum --since '5 minutes ago' --no-pager | grep 'Native isolation check failed'` 查看具体原因。若缺少 `/run/tanggou-isolation/` 下的记录或提示 `Container changed`，请核对容器信息并按上文重新执行 `protect`，成功后再点击重试。
 
 ### 4. 后端
 
@@ -444,7 +441,7 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 | 对外提供 | 网页与 API（8080 或 443/80） | 只有 SSH，供 Master 连入 |
 | 准备方式 | `./init.sh` | `./init.sh --role slave --master-key '…'` |
 
-**为什么 Slave 不运行后端：** Master 需要在 Slave 上做的事（创建、暂停、删除容器，执行命令并流式读取输出，管理数据目录）都由 Slave 自己的无 root Podman API 完成。Master 通过 SSH 隧道直接使用这个 API，认证和加密由 SSH 提供。如果再在 Slave 上运行一个后端，就要多一个对外开放的网络服务，还要为它另做认证、TLS 和版本同步，却不能多做任何事。
+**Slave 不运行 Web 后端。** Master 通过同一条 SSH 隧道转发两个 Unix socket：无 root Podman API 和 `/run/tanggou-isolation.sock`。后者由节点本机的系统服务处理，不新增公网端口。加入时检查该节点的数据根目录及额度与 Master 配置是否匹配。
 
 **SSH 隧道是什么时候建立的：** 不是 `init.sh` 建立的。`init.sh` 只准备好两端：Slave 上的 `podman.socket`、Master 的公钥（只允许端口转发），以及 Master 的 `known_hosts` 和 `hosts.json`。隧道由**运行中的后端**按需建立：第一次访问某台 Slave 时（服务启动后第一次健康检查就会触发），`agent_runtime.SshTunnel` 启动 `ssh -N -L <本地 socket>:<Slave 的 podman.sock> 用户@Slave`。本地 socket 位于 `$TMPDIR/hermes-mum-<uid>/<主机名>.sock`（目录权限 700）。每台 Slave 一个长期运行的 `ssh` 进程，断开后在下一次访问时自动重连；服务停止时关闭。
 
@@ -519,7 +516,6 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 | 删除 Agent（详情页右上角“删除”，需两次确认，第二次输入 Agent 名称） | `DELETE /api/agents/{id}`，请求体 `{"confirm_name": "<Agent 名称>"}` |
 | 选择平台模型或跟随默认 | `GET /api/models`；`POST /api/agents` 的 `selected_model_id` 字段；`PUT /api/agents/{id}/model`（UUID 或 null） |
 | 连接器（配置智能体 → 连接器） | `GET /api/agents/connectors-schema`；`GET /api/agents/{id}/connectors`；`PUT`、`DELETE /api/agents/{id}/connectors/{kind}`（`kind`：`local_pc`、`baidu_netdisk`、`qq_mail`） |
-| 交互窗口偏好（配置智能体 → 控制台窗口） | `PUT /api/agents/{id}/console-prefs`，`{"show_console_keys": true}` |
 | 调整 Hermes 运行参数与身份设定（SOUL.md） | 可设置项及其类型、范围：`GET /api/agents/settings-schema`；`POST /api/agents` 的 `settings`、`soul` 字段；`GET`、`PUT`、`DELETE /api/agents/{id}/settings` |
 | 开始新话题（让新的身份设定立即生效） | `POST /api/agents/{id}/console/new-session`；或 `PUT .../settings` 时带 `"new_session": true` |
 | 平台容量 | 所有主机都已满、排空或不可达时，`POST /api/agents` 返回 503（`no_capacity`），不扣费 |
@@ -527,17 +523,17 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 
 服务启动后，可在 `/api/docs` 查看自动生成的接口文档。
 
-**交互窗口：服务端保持的伪终端 + 浏览器里的 xterm.js。** 每次同步 Profile 时通过 Hermes CLI 显式记录当前版本的“No thanks”，关闭共享指标的采集和发送。网页终端在回放缓存前过滤 Hermes 默认英文启动横幅、欢迎语、提示和空会话通知，保留历史对话、审批和错误信息。
+**交互窗口：服务端保持的伪终端 + 浏览器里的 xterm.js。** 终端输出按原始字节传输和缓存，包括启动横幅、欢迎语、提示、会话标题、状态栏和 ANSI 控制序列。网页不解析或改写 Hermes 输出。同步 Profile 时仍通过 Hermes CLI 关闭共享指标的采集和发送。
 
-浏览器在最新视口根据 xterm.js 当前光标、Profile 提示符、分隔线和底部状态栏识别 Hermes 原生输入区，仅在显示层隐藏分隔线、空输入提示和示例。空白对话显示两行唐狗欢迎语，状态栏显示在窗口底部；工作提示中的内部会话名不显示。这些调整不写入会话、不发送给模型。状态栏的十格条表示模型上下文占用率，不是任务进度；`--` 表示未知。该识别依赖终端布局，不能保证零误判；升级 xterm.js 或 Hermes 时需复测输入区、窄屏、历史回放和审批菜单。
+浏览器直接显示 Hermes 原生输入区、提示和状态栏。键盘输入由 xterm.js 通过 WebSocket 的 `input` 消息发送到 PTY。
 
-**附件与智能体文件。** 点击输入框左侧的「＋」选择文件或拍照，也可以拖放文件、粘贴截图。等待卡片显示「就绪」后发送，可只发附件。右上角「文件」可恢复本次对话未发送的附件、下载或删除历史附件。要收取智能体生成的文件，让它将文件写入面板所示的 `/opt/data/profiles/<profile>/exports/`，然后「扫描生成目录」→「导入」→「下载」。只扫描顶层前 200 个普通文件，导入是快照，删除附件不会删除工作区原件，也不会撤回已发给模型的内容。
+**附件与智能体文件。** 在独立工具栏选择文件，上传完成后点「发送附件」。先处理终端中未提交的文字。「附件与下载」可恢复本次对话未发送的附件、下载或删除历史附件。要收取智能体生成的文件，让它将文件写入面板所示的 `/opt/data/profiles/<profile>/exports/`，然后「扫描生成目录」→「导入」→「下载」。只扫描顶层前 200 个普通文件，导入是快照，删除附件不会删除工作区原件，也不会撤回已发给模型的内容。
 
 - **支持格式：** PNG、JPEG、WebP（静态、最多 2000 万像素，仅支持图像理解的模型可发送）；UTF-8 的 TXT、MD、CSV、JSON、LOG；有文字层的 PDF、DOCX、XLSX、PPTX。使用常规文件名（字母、汉字、数字、空格、下划线、短横线、括号、点）。不做 OCR，不运行宏，不支持加密文件、旧式 Office 二进制文件。文档解析在独立进程运行，Linux 限制为 512 MiB 地址空间、8 秒 CPU、12 秒总时长。
 - **存储：** 按新版 `Server/sql/01_schema.sql` 初始化，`init.sh` 安装 `Server/requirements.txt`。数据库 `agent_attachments` 只保存元数据，通过 `agents` 确定归属。原件在 Profile 的 `attachments/` 下使用 UUID 命名。通过相应主机的 Podman API 和无网络的临时容器传输，无需 Master 挂载 Slave 文件系统；使用预装模式的只读 Python 环境，独立镜像须有 `python3`。拒绝符号链接，读取时限制普通文件、单一硬链接，复核托管附件 SHA-256。同一用户的多个 Profile 仍共享容器身份。
 - **管理后台 → 附件与存储管理：** 默认开启，每条 5 个，图片 10 MiB/张、文档 20 MiB/份、智能体 500 MiB、用户 2048 MiB。单次图片合计最多 30 MiB，每用户最多 2000 个托管文件。未发送默认 24 小时、已发送及已导入 30 天。每 15 分钟回收过期文件及中断上传的预留；主机不可用时重试。仅统计托管文件，不是工作区磁盘配额。
 - **网页 / 桌面 API：** 在站点服务前缀下用 Bearer 访问 `/api/agents/{id}/attachments`：`GET` 返回 `items`、`limits`、`vision`、`extensions` 和生成目录；`POST` 用 multipart 字段 `file` 一次上传一个文件，返回含 `id` 的元数据；`GET /exports` 列出生成文件，`POST ?export=<编码后的文件名>` 导入；`GET /{file_id}` 下载、`DELETE /{file_id}` 删除。浏览器不会提交任意文件路径。
-- **提交与推理：** WebSocket 发送 `{"type":"line","text":"请比较","attachment_ids":["UUID1","UUID2"]}`，`submitted` 只表示已交给终端，不代表模型已回答。仅同智能体、当前话题、就绪且未过期的文件可提交一次。Hermes 看到文件名及 `[TG:…]` 引用；平台 Relay 在最新用户消息中校验并展开引用，多图按顺序发送为独立 `image_url`，每份文档最多提取 12000 字符，附原件路径供工具读取。历史消息不反复展开。展开内容占用真实上游上下文和流量，终端本地预估可能偏低。请勿上传敏感信息。
+- **提交与推理：** WebSocket 发送 `{"type":"attachments","attachment_ids":["UUID1","UUID2"]}`，`submitted` 只表示已交给终端，不代表模型已回答。仅同智能体、当前话题、就绪且未过期的文件可提交一次。Hermes 看到文件名及 `[TG:…]` 引用；平台 Relay 在最新用户消息中校验并展开引用，多图按顺序发送为独立 `image_url`，每份文档最多提取 12000 字符，附原件路径供工具读取。历史消息不反复展开。展开内容占用真实上游上下文和流量，终端本地预估可能偏低。请勿上传敏感信息。
 
 每个智能体最多一个终端会话：服务端检查 rootless Podman，显式以非 root 用户执行 `podman exec -t`，固定启动脚本核对实际 UID 后按参数列表启动 `hermes -p <配置方案> chat --cli --continue=web-console[-n] --create-if-missing`。终端属于服务端，而不属于某个浏览器窗口。浏览器经 WebSocket 附着上去，可以随时离开、再附着：
 
@@ -549,18 +545,10 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 
 - **关闭页面、刷新、断网都不影响任务：** 断开的只是浏览器到本服务的 WebSocket，终端里的程序继续运行，已提交的任务一直执行到结束。服务端缓存最近 1 MB 的终端输出；重新附着时先收到 `attached`，再收到这段缓存（页面先清屏再回放，所以不会重复），然后是实时输出。同一个智能体最多同时打开 3 个窗口，它们看到同一个终端；跟不上输出（积压超过 4 MB）的窗口会被断开，重连后重新回放。
 - **终端何时结束：** 暂停、删除智能体时；修改模型配置、点击"开始新话题"或保存设置时带 `"new_session": true` 时（结束后立即在新的会话标题 `web-console-<n>` 上重新启动，已附着的窗口收到 `reset` 并清屏）；没有窗口附着且 6 小时没有输出时；本服务停止时。程序自己退出时，窗口收到 `exited`，下一次输入会重新启动它。重新启动的程序按标题继续同一个 Hermes 会话。
-- **终端尺寸：** 页面用 xterm.js 的 FitAddon 按窗口大小计算行列数，在窗口大小变化、手机旋转、软键盘弹出收起（`visualViewport`）、从后台回到 PWA 时重新计算，变化后发送 `resize`；服务端调用 Podman 的 `exec/{id}/resize`，Hermes 收到 SIGWINCH 后重绘。多个窗口时以最后一个报告尺寸的窗口为准。
-- **切换 Console：** 默认受控，原生授权默认关闭。获授权账号在「配置智能体」和「暂停智能体」之间看到「切换Console」。点击发出 `{"type":"mode","native":true}`，通过第 3b 节检查、收到 `mode` 确认后，直接用 xterm.js `onData` 发送 `input`。原生模式显示 Hermes 输入区，隐藏独立输入行和虚拟键盘，不恢复服务端已过滤的启动横幅。其他窗口只读，不能改变终端尺寸。再次点击切回受控模式，恢复网页草稿和附件提交。两种模式共用同一 PTY，切换前先处理原生输入区未提交的文字。断开重连回到受控模式。
-- **权限边界：** 原生模式允许 `/` 命令和 `!` Shell，相当于授予用户对自己整个容器的操作权。切回不会撤销配置或文件修改。连接绑定原登录会话，每 15 秒复核；管理员撤销授权会关闭该用户使用过原生模式的终端，不会回滚文件或停止所有后台任务。
-- **受控模式：**
-  - 普通文字从页面下方的输入行发送（`{"type": "line"}`）。服务端去掉其中的控制字符，用"括号粘贴"整段交给 Hermes，再按回车，所以文字中的任何内容都不能当作按键。
-  - 文字中任何一行以 `/`（Hermes 命令，如 `/config`、`/model`、`/mcp`、`/tools`）或 `!`（Hermes 的 shell 模式）开头都会被拒绝，页面显示原因（`rejected`）；检查时先去掉 Hermes 清理输入时可能去掉的所有前缀（`[200~`、`00~`、`<1;2;3M` 等）。文字中也不能出现 `./`（Hermes 输入时的路径补全会把 `./!x`、`a/../!x` 规范化成 `!x`）。这些检查不清除共享终端的历史或原生输入缓冲区。开始新的对话用"开始新话题"按钮。
-  - 直接送进终端的按键只有回车、↑、↓、空格、Esc、Ctrl+C 和数字 0–9（`{"type": "key"}`），用来操作 Hermes 的确认菜单、问题选项和输入历史。
-- **输入和输出分开：** 终端只读，支持滚动、选择和复制；仅底部输入框接收文本。Enter 发送，Shift+Enter 换行，中文输入法选字时的 Enter 不发送。输入框为空时，↑ ↓、回车、Esc 可操作 Hermes 菜单。单独输入数字按普通消息发送；操作数字菜单请用“功能键 → 123”。向上滚动时暂停跟随，点“↓ 最新”回到底部。
-- **功能键：** 默认桌面展开、手机收起，随时点“功能键”切换。用 ↑ ↓ 移动、空格勾选、确认或取消。在“配置智能体 → 控制台窗口”设置“始终展开”会跨设备生效（`agents.show_console_keys`）；自动布局、默认收起及自动跟随偏好保存在当前浏览器，按智能体区分。
+- **终端尺寸和输入：** 第一个窗口可输入、提交附件及通过 FitAddon 发送 `resize`。其他窗口只读，收到 `readonly` 通知；当前窗口断开后由下一窗口自动接管。自动跟随偏好只保存在本地浏览器。
+- **权限边界：** Hermes 的 `/` 命令和 `!` Shell 可操作该用户的整个容器。不同用户由容器隔离，同一用户的多个 Profile 不是安全边界。每 15 秒复核登录会话和容器隔离。
 - **暂停智能体**关闭控制台并暂停该智能体和定时任务，保留历史和配置。若该用户没有其他运行中的智能体，容器也会停止。网页不提供 Ctrl+C 按钮，因为 Hermes 会根据终端状态执行不同操作。
   - 终端里的 `EDITOR`、`VISUAL` 为 `/bin/false`，编辑器（可以执行 shell 命令）打不开。程序退出后不会留下 shell。
-  - 这些限制让交互窗口不能成为配置面板，但不是隔离边界：智能体自己的终端工具仍可在容器内执行命令（这是它完成任务的方式），受"危险命令审批"和"禁用的工具集"设置约束。真正的边界是每个用户自己的容器。
 - **鉴权：** 浏览器不能在 WebSocket 上发送 `Authorization` 请求头，所以先用登录令牌换取一个 30 秒内有效、只能用一次、只对这个智能体有效的凭证；连接时还检查 `Origin` 必须是 `PUBLIC_BASE_URL` 的来源。关闭码：4401 凭证无效、4403 来源不对、4409 智能体未在运行、4412 没有模型（自己的和平台默认的都没有）、4429 窗口过多、4503 运行环境不可用。
 - **计费：** 终端无法区分"一条指令"，交互窗口不按条计费（`AGENT_MESSAGE_FEE_CENTS` 只用于下面的单条执行接口）。
 - **限制：** 终端会话保存在服务进程的内存中（本服务以单进程运行）。本服务重启时终端程序结束，正在执行的任务可能被中断；重新打开窗口时程序重新启动并继续同一个会话。
@@ -575,7 +563,8 @@ hermes -p <profile> chat -Q --continue=web-console --create-if-missing --query=<
 
 **Hermes 运行参数与身份设定：** Hermes 启动前从 `HERMES_HOME`（容器内 `/opt/data`）读取 `config.yaml`（各项设置）、`.env`（密钥）和 `SOUL.md`（身份设定），也读取环境变量。每个 profile 有自己的一套（`/opt/data/profiles/<profile>/`）。本平台不修改 Hermes 的代码，而是把每个 Agent 的设置保存在 `agent_settings` 表中，用 `hermes -p <profile> config set` 写入该 Agent 自己的 profile：
 
-- **只开放白名单。** 可设置项定义在 `Server/agent_settings.py` 的 `SETTINGS` 中，每一项都是 Hermes `config.yaml` 的真实路径，带类型和取值范围；`GET /api/agents/settings-schema` 返回这份清单（含中文名称和说明），页面可以据此生成表单。终端后端、MCP 服务器、密钥等会突破容器隔离的设置不开放。目前包括：
+- **静态配置页面。** 六个面板预置在 PWA 的 `Client/index.html`，打开时并行读取连接器、模型列表和已保存设置，切换面板无需请求页面或表单定义。API 响应不进入 PWA 缓存。
+- **设置 API 只开放白名单。** `Server/agent_settings.py` 的 `SETTINGS` 定义路径、类型和范围；`GET /api/agents/settings-schema` 提供元数据。更改字段时同步更新静态表单。目前包括：
 
   | 键 | 类型 | 说明 |
   |---|---|---|
@@ -617,6 +606,8 @@ hermes -p <profile> chat -Q --continue=web-console --create-if-missing --query=<
 - **工具：** 宿主机安装模式的基础镜像包含 `openssh-client` 和 `sshpass`（`BASE_IMAGE_PACKAGES`）；已有的基础镜像需要 `./init.sh --build-base-image` 重建。
 
 **后端模型转发：** 每台运行容器的主机必须能通过 HTTPS 访问 `PUBLIC_BASE_URL`（含 `/AgentService` 前缀）。Hermes 使用 `POST /api/relay/v1/chat/completions`，支持 JSON 和 SSE。平台验证智能体专属凭据、活跃用户、运行状态及当前模型别名，然后从数据库读取并解密该模型的密钥，替换模型 ID，向受信任的上游发送请求。上游错误正文、重定向、Cookie 不向用户转发。模型列表不包含上游地址、实际 ID 或密钥。
+
+上游拒绝请求（HTTP 400/422）时，Relay 返回 400。管理员可查看 `journalctl --user -u hermes-mum --since '10 minutes ago' --no-pager | grep 'upstream_status='`。`field_hint` 仅提示上游错误中提及的已知字段，`-` 表示未识别；不记录原始错误正文。
 
 - **信任边界：** 真实密钥由 `MODEL_CONFIG_KEY` 按模型 ID 加密，不下发容器。容器内的转发凭据可被同一运行身份读取，只能用于对应运行中智能体的当前模型；暂停、删除或禁用模型后新请求会被拒绝。它不是用户登录令牌。仅配置可信上游；本阶段不包含按用户限额、计费或完整网关能力。
 - **修改配置不重启容器。** 配置直接写入运行中的容器里该 Agent 的 profile，同一用户的其他 Agent 继续工作。修改模型后，交互窗口的终端在新的会话上重新启动（会话启动时确定模型）。如果连不上 Podman，配置照样保存，接口返回 `applied: false`，页面提示稍后重新保存（恢复 Agent 时也会重新应用）。已暂停的 Agent 需要先恢复才能修改配置。
@@ -678,7 +669,7 @@ python3 -m venv .venv-test && .venv-test/bin/pip install -r requirements-dev.txt
 - **微信与 QQ：** 按官方 OAuth 接口实现，微信和 QQ 的流程（含账号绑定）都用模拟接口测试过；尚未用真实的 AppID 走完整个流程。
 - **内置 HTTPS：** 已用 Pebble 验证 ACME 流程，尚未向正式的 Let's Encrypt 申请过证书。
 - **Agent 数据目录：** 目录布局、辅助容器的参数和脚本已测试（脚本用 `sh` 在本机运行），尚未在 Ubuntu 的 Podman 中实际运行辅助容器。暂停、恢复和两次确认删除已在浏览器中用替身容器运行时验证。
-- **init.sh：** 新增配额流程已检查 Bash 语法及 fstab 文本处理，尚未在 Ubuntu 上实测离线特性启用、挂载、sudoers、内核配额、Podman 网络规则及重启后的重新保护。
+- **部署验收：** 在每台 Ubuntu 主机执行 `--check`（Slave 加 `--role slave`），确认隔离服务和挂载正常。用新建测试容器验证配额、网络规则、重启后的自动保护及终端重连。
 - **宿主机安装模式：** 启动脚本已在本机对真实的 Hermes 安装运行（不经容器）：能启动 Hermes、Agent 主目录约 40 KB、不写入共享安装；尚未在 Ubuntu 的 Podman 容器中实际运行。
 - **Slave 的 SSH 限制：** 已用真实的 OpenSSH 服务端验证：带 `restrict,port-forwarding,command="/bin/false"` 的钥匙可以转发 Unix socket，但不能执行 shell 命令。`init.sh --role slave` 和 `--add-slave` 尚未在 Ubuntu 上实际运行。
 - **多主机：** 调度和 SSH 隧道已测试（隧道测试使用替身 `ssh`；`hosts.py` 已用真实的 OpenSSH 客户端确认连接失败时的报错），尚未连接过真实的远程 Podman 主机。
