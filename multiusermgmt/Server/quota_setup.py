@@ -37,6 +37,17 @@ def loop_fstab(text: str) -> str:
     return text + ("\n" if text and not text.endswith("\n") else "") + entry + "\n"
 
 
+def image_size_gib(image: Path) -> int:
+    try:
+        info = image.lstat()
+    except FileNotFoundError:
+        return 50
+    total, remainder = divmod(info.st_size, GIB)
+    if not stat.S_ISREG(info.st_mode) or remainder or not 2 <= total <= 65536:
+        raise ValueError("Expected a regular loop image of 2–65536 whole GiB")
+    return total
+
+
 def prepare_image(image: Path, size: int) -> None:
     if image.is_symlink():
         raise ValueError("Refusing a symlink as the loop image")
@@ -158,6 +169,8 @@ if __name__ == "__main__":
         storage = IMAGE.parent if IMAGE.parent.is_dir() else IMAGE.parent.parent
         free = shutil.disk_usage(storage).free
         print(free // GIB, recommended_size(free, int(sys.argv[2])), RESERVE_GIB)
+    elif sys.argv[1] == "image-size":
+        print(image_size_gib(IMAGE))
     elif sys.argv[1] == "fstab":
         fstab = Path("/etc/fstab")
         install(fstab, quota_fstab(fstab.read_text(), sys.argv[2]), fstab.stat().st_mode & 0o777,
@@ -167,4 +180,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "policy":
         policy(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
     else:
-        raise SystemExit("Expected recommend, fstab, loop or policy")
+        raise SystemExit("Expected recommend, image-size, fstab, loop or policy")

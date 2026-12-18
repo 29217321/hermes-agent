@@ -872,6 +872,21 @@ def test_project_quota_loop_mount_is_persistent_and_preserves_root():
             loop_fstab(invalid)
 
 
+def test_project_quota_loop_detects_size_without_changing_image(tmp_path, monkeypatch):
+    import quota_setup
+
+    monkeypatch.setattr(quota_setup, "GIB", 8)
+    image = tmp_path / "agents.ext4"
+    assert quota_setup.image_size_gib(image) == 50
+    assert not image.exists()
+    image.write_bytes(b"x" * 320)
+    assert quota_setup.image_size_gib(image) == 40
+    assert image.read_bytes() == b"x" * 320
+    image.write_bytes(b"x" * 321)
+    with pytest.raises(ValueError, match="whole GiB"):
+        quota_setup.image_size_gib(image)
+
+
 def test_project_quota_loop_refuses_existing_image_or_low_space(tmp_path, monkeypatch):
     from quota_setup import GIB, prepare_image
 

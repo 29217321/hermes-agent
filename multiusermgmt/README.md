@@ -55,21 +55,25 @@ FastAPI + uvicorn (Server/server.py)，内置 HTTPS 与 Let's Encrypt 自动证�
 ```bash
 git clone -b multiusermgmt https://github.com/29217321/hermes-agent.git ~/hermes-mum
 cd ~/hermes-mum/multiusermgmt
-./init.sh --check     # 只检查，不做任何修改
+./init.sh --check     # 检查环境，不执行安装或修复
 ./init.sh             # 安装和配置缺少的部分，然后再检查一遍
 ```
 
-`init.sh` 每次运行只执行一个命令，每个命令只做自己范围内的事。`./init.sh --help` 列出每个命令在哪台主机上运行、做什么、修改哪些配置和文件：
+`init.sh` 每次只执行一个命令。`./init.sh --help` 按用途概述各命令的作用和系统影响，详细变更见下表：
 
 | 命令 | 在哪台主机运行 | 作用 | 修改什么 |
 |---|---|---|---|
+| `./init.sh --restart-service` | Master | 以服务用户重启 `hermes-mum.service`（已停止则启动），检查管理接口和服务状态；失败时返回非零退出码并提示查看日志 | 客户端连接短暂中断，不重新安装或改写配置，不重启 BackendService |
 | `./init.sh` | Master | 安装和配置 Master 缺少的部分并检查全部项目（包括询问 HTTPS 证书位置，见第 5 节）；全部通过后，最后一步写入 `Server/.env`，然后启动（或重启）Web 服务，并在结尾打印服务监听的地址和端口 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像（缺少时构建）、PostgreSQL 角色/库/表、`Server/.venv`、`Server/.env`、Agent 数据目录、端口 sysctl 与 ufw、证书的读取权限（ACL）与 certbot 续期 hook（`/etc/letsencrypt/renewal-hooks/deploy/50-hermes-mum-tls.sh`）、没有任何续期任务时的 `/etc/cron.d/hermes-mum-certbot-renew`、`hermes-mum.service`、`~/.ssh/hermes_nodes` |
 | `./init.sh --role slave --master-key '…' [--data-root DIR]` | 每台 Slave | 准备无 root Podman、基础镜像、数据目录和 Master 的 SSH 访问，打印要在 Master 上执行的 `--add-slave` 命令 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像、数据目录、`/etc/ssh/sshd_config.d/50-hermes-mum.conf`、ufw 的 SSH 规则、`~/.ssh/authorized_keys` |
 | `./init.sh --add-slave NAME URL [--data-root DIR] [--max-agents N]` | Master | 核对 Slave 主机指纹，经 SSH 隧道检查 Slave，加入主机清单 | `~/.ssh/known_hosts`、`Server/hosts.json`、`.env` 的 `AGENT_HOSTS_FILE`，重启服务 |
 | `./init.sh --set-hermes-dir DIR` | Master | 检查 DIR 是完整的 Hermes 安装后，让 Agent 使用它（默认 `~/.hermes/hermes-agent`，装在别处时在 `./init.sh` 之前运行） | `.env` 的 `HERMES_INSTALL_DIR`（`.env` 不存在时先创建），服务运行中时重启 |
 | `./init.sh --build-base-image` | Master 或 Slave | 即使镜像已存在也重新构建，然后运行测试容器 | 当前用户的 Podman 镜像；缺少时安装 debootstrap |
 | `./init.sh --enable-loop-quota 50 5` | 单机 Master | 为全新部署创建 50 GiB ext4 镜像，每用户 5 GiB | 预分配镜像、挂载、备份并更新 fstab、安装配额助手、更新 `.env`，短暂停服切换 |
-| `./init.sh --check [--role slave]` | Master（或 Slave） | 执行 `./init.sh`（或 Slave 准备命令）的全部检查，不做修改。`./init.sh` 能以当前用户自行完成的项目（`Server/.venv` 及依赖、`Server/.env`、数据目录、`podman.socket`、单元文件、启动服务；当前用户有 sudo 时还包括创建数据库）标为 ↻，不算问题，在汇总中列出；只有需要 sudo 的步骤、管理员或手动处理的问题才使退出码为 1。在 Master 上还会经 SSH 隧道重新检查每台 Slave，包括 Hermes 版本是否与 Master 相同；`--check --role slave` 不检查 Hermes（路径只有 Master 知道） | 无 |
+| `./init.sh --check` | Master（默认 `--role master`） | 检查本机及已登记的 Slave，包括 Hermes 版本 | 不应用修复；可能请求 sudo、运行临时测试容器、连接数据库、SMTP 和 Slave |
+| `./init.sh --check --role slave [--data-root DIR]` | Slave | 检查 Podman、数据目录和 SSH；自定义目录需传入安装时的绝对路径。Hermes 由 Master 检查 | 不应用修复；可能请求 sudo、运行临时测试容器 |
+
+`--check` 汇总及退出码：`READY`（0）检查通过；`PENDING`（3）尚有 ↻ 标记的配置项，按提示运行安装命令；`FAILED`（1）存在错误，优先于待配置项。参数错误返回 2，不进入安装流程。命令和选项不可重复，`--master-key` 与 `--master-key-file` 二选一，`--max-agents` 必须是正整数。
 
 `./init.sh` 在 Master 上依次检查和准备：
 
@@ -288,7 +292,7 @@ df -h /srv/tanggou-agents/data
 sudo repquota -P /srv/tanggou-agents
 ```
 
-重复执行时使用原镜像容量，例如 `./init.sh --enable-loop-quota 50 8` 调整每用户额度，下次确保容器运行时应用，不批量调整正在运行的容器。不会重建已有镜像或自动扩容。启动时挂载失败不会阻止系统启动；恢复镜像并重新挂载后再启动服务。备份时要保证文件系统一致性，不要直接复制使用中的镜像作为唯一备份。
+重复执行 `./init.sh --enable-loop-quota` 时，通过 sudo 读取已有镜像容量并沿用已配置的用户额度（首次默认 50/5 GiB）。显式指定容量必须与原镜像一致，例如 `./init.sh --enable-loop-quota 40 8` 将 40 GiB 镜像的每用户额度调为 8 GiB，下次确保容器运行时应用，不批量调整正在运行的容器。不会重建已有镜像或自动扩容。启动时挂载失败不会阻止系统启动；恢复镜像并重新挂载后再启动服务。备份时要保证文件系统一致性，不要直接复制使用中的镜像作为唯一备份。
 
 `findmnt --verify` 可能提示镜像是普通文件；对于 Loop 挂载，`0 parse errors, 0 errors` 且仅有该警告不影响安装。服务处于 `active`、`activating`（含自动重试）或 `reloading` 时，脚本先同步停止服务，再切换目录并启动、检查管理端健康接口。原本停止或失败的服务不自动启动。若提示 `Storage configured` 但服务不健康，先用 `journalctl --user -u hermes-mum.service -n 50 --no-pager` 排查，不需要重新格式化。
 

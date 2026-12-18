@@ -6,126 +6,41 @@ set -Eeuo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./init.sh [COMMAND] [OPTIONS]
+Usage: ./init.sh [COMMAND] [OPTIONS]     Ubuntu 24.04+ | one command per run
+Run as the service user, not root. System changes may prompt for sudo.
 
-Sets up and checks Ubuntu 24.04+ hosts for the multiusermgmt agent platform. Run it in multiusermgmt/
-as the user that runs the service and the agent containers (e.g. zhengc), never as root or with sudo:
-it calls sudo itself for the system-wide steps (you may be asked for your password), and without sudo
-rights it still checks everything and lists the commands an administrator must run. Every command is
-safe to run again.
+Setup and maintenance
+  ./init.sh [--role master]     Configure the master: packages, Podman, database,
+                                TLS, firewall and app settings. Start or restart.
+  --check [--role master|slave] Check without applying fixes. Slave: [--data-root DIR].
+                                May use sudo, test SMTP and run a temporary container.
+  --restart-service             Restart only hermes-mum.service on the master.
+                                Starts it if stopped. Briefly disconnects clients.
+  --set-hermes-dir DIR          Save the Hermes path on the master and restart
+                                the running service. Existing containers keep theirs.
+  --build-base-image            Rebuild and test this host's Podman image.
+                                Installs debootstrap if needed. No container upgrade.
+  -h, --help                    Show this summary without making changes.
 
-Hosts
-  MASTER  runs the web service, PostgreSQL and agents (as host "local").
-  SLAVE   only runs agent containers; the master drives its Podman over an SSH tunnel.
-  Agents run this user's Hermes install, mounted read-only, on the base image
-  localhost/hermes-agent-base:24.04, which every host builds from its own apt sources
-  (debootstrap + podman import): nothing is pulled from a container registry.
+Storage on a local master (both install quota tools and restricted sudo rules)
+  --enable-loop-quota [TOTAL_GiB [USER_GiB]]
+      Reserve a protected ext4 image and switch the data path (brief downtime).
+      Reuse existing sizes when omitted (initially 50 GiB total, 5 per user).
+      Updates fstab and app settings. No repartitioning or data migration.
+  --enable-quota [USER_GiB]
+      Limit users on existing ext4 storage (initial default: 5 GiB each).
+      May update fstab, app settings and restart the service. No automatic reboot.
 
-Commands (one per run)
+Multiple hosts
+  --role slave [--master-key KEY | --master-key-file FILE] [--data-root DIR]
+      Prepare Podman, storage and SSH access on a slave. Supply the master's
+      public key on first setup. No web service or database is installed.
+  --add-slave NAME SSH_URL [--data-root DIR] [--max-agents N]
+      Register a slave on the master. Update SSH trust and host settings,
+      then restart the running service. N must be a positive integer.
+  --data-root DIR               Absolute path to the slave's agent data directory.
 
-  ./init.sh
-      Host:     master.
-      Does:     installs and configures everything the master is missing and checks it all: Python
-                dependencies, Podman and the base image, the Hermes install, the database and its
-                tables, the ports, the data root. Asks for the database name, user and password the first
-                time (no questions when stdin is not a terminal: defaults and a random password).
-                Asks for the HTTPS certificate (default: the one BackendService serves,
-                /etc/letsencrypt/live/cloudtools.ltd/fullchain.pem and privkey.pem; 'off' = plain HTTP) and
-                the public URL (default: https://<its domain>/AgentService, which BackendService on 443
-                forwards to PORT 8080); checks the certificate, lets this user read it, keeps that working
-                across certbot renewals and makes sure renewals are scheduled.
-                Asks for the SMTP account that sends registration codes (server smtpdm.aliyun.com, port
-                465, user and sender root@cloudtools.ltd, its password) and signs in once to check it;
-                SMTP_STARTTLS, VERIFICATION_CODE_TTL_MINUTES and VERIFICATION_RESEND_SECONDS keep their
-                defaults (true, 15, 60).
-                After the host checks pass, saves Server/.env (including the encryption key), then
-                interactively sets the initial Admin password, OpenAI-compatible models and Hermes
-                runtime policy. Re-runs validate the published policy; edit it at /ManagementConsole/.
-                Only then does it start (or restart) the web service and print the addresses and ports.
-                With slaves, checks every slave again through its SSH tunnel, as --add-slave did:
-                Podman, base image, data root, and the same Hermes version as on the master.
-      Changes:  apt packages; /etc/subuid, /etc/subgid; loginctl linger;
-                /etc/systemd/system/user@.service.d/delegate.conf (cgroup delegation);
-                podman.socket and podman-restart.service (user units, enabled);
-                the base image (built only if missing); PostgreSQL role, database and tables;
-                Server/.venv; the agent data root ~/multiusermgmt_data;
-                /etc/sysctl.d/50-hermes-mum-ports.conf (only for ports < 1024); ufw rules for the web
-                ports; HTTPS: ACLs so this user may read the certificate and key (setfacl), the certbot
-                deploy hook /etc/letsencrypt/renewal-hooks/deploy/50-hermes-mum-tls.sh (renews that access
-                and restarts backend-service.service after each renewal) and, only when nothing renews the
-                certificate yet, /etc/cron.d/hermes-mum-certbot-renew;
-                ~/.config/systemd/user/hermes-mum.service; last, once every check passed:
-                Server/.env (created from .env.example; only missing keys are added, DATABASE_URL,
-                AGENT_BASE_IMAGE, the TLS_* / HTTP_PORT / PUBLIC_BASE_URL and SMTP_* answers are set),
-                the initial Admin account and platform policy in PostgreSQL, and the
-                service (enabled, started or restarted);
-                ~/.ssh/hermes_nodes (the master's SSH key for slaves).
-
-  ./init.sh --role slave --master-key 'ssh-ed25519 AAAA... hermes-mum@master' [--data-root DIR]
-      Host:     each slave: an Ubuntu 24.04+ host with the same user name as the master.
-      Does:     prepares rootless Podman, the base image, the agent data root and SSH access for the
-                master, then prints the --add-slave command to run on the master. No web service and
-                no database here. The key is the line ./init.sh prints on the master (or
-                --master-key-file FILE); on a re-run it may be left out.
-      Changes:  apt packages; /etc/subuid, /etc/subgid; loginctl linger; cgroup delegation;
-                podman.socket and podman-restart.service; the base image (built only if missing);
-                the data root (default ~/multiusermgmt_data);
-                /etc/ssh/sshd_config.d/50-hermes-mum.conf (Unix socket forwarding for this user);
-                a ufw rule for SSH; ~/.ssh/authorized_keys (the master's key, forwarding only).
-
-  ./init.sh --add-slave NAME ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock
-            [--data-root DIR] [--max-agents N]
-      Host:     master, after the slave command above (which prints this line).
-      Does:     trusts the slave's SSH host key once you compare its fingerprints, probes the slave
-                through the SSH tunnel (rootless Podman, base image, data root, Hermes install) and adds
-                it; new agents may then be placed on it. Nothing changes when a check fails.
-      Changes:  ~/.ssh/known_hosts; Server/hosts.json; AGENT_HOSTS_FILE in Server/.env;
-                restarts hermes-mum.service.
-
-  ./init.sh --set-hermes-dir DIR
-      Host:     master.
-      Does:     makes the agents use the Hermes install in DIR (default: ~/.hermes/hermes-agent), after
-                checking it is complete. Run it before ./init.sh when Hermes is installed elsewhere.
-                Every slave needs the same Hermes version at the same path.
-      Changes:  HERMES_INSTALL_DIR in Server/.env (creates Server/.env if missing); restarts
-                hermes-mum.service if it runs. Existing agent containers keep the old path until they
-                are recreated (e.g. by a model configuration change).
-
-  ./init.sh --build-base-image
-      Host:     master or slave (each host builds its own copy).
-      Does:     rebuilds localhost/hermes-agent-base:24.04 even if it exists, e.g. for package updates or
-                a new apt mirror, then runs a test container. A failed build keeps the old image.
-                Existing agent containers keep the old image until they are recreated.
-      Changes:  this user's Podman image store; installs debootstrap (apt) if missing.
-
-  ./init.sh --enable-loop-quota [TOTAL_GiB [USER_GiB]]
-      Host:     single local master. Defaults: 50 GiB preallocated, 5 GiB per user.
-      Does:     creates a new ext4 image under /var/lib/tanggou-storage and mounts it at
-                /srv/tanggou-agents with prjquota,noexec,nosuid,nodev. Reserves 10 GiB for the host.
-                Setup and --check recommend a size without allocating storage.
-      Changes:  adds a backed-up fstab entry; sets AGENT_DATA_ROOT and AGENT_PROJECT_QUOTA_GIB.
-                No partition changes, migration, formatting of existing images or resizing.
-
-  ./init.sh --enable-quota [GiB]
-      Host:     local master, ext4. Default 5 GiB per user on first activation.
-      Does:     checks project/quota features, offers a backed-up fstab change with explicit confirmation.
-                Never modifies filesystem features, remounts or reboots. Rerun after reboot.
-      Changes:  installs quota/nftables, a root-owned helper and a restricted sudoers rule.
-                Sets AGENT_PROJECT_QUOTA_GIB only after verification; restarts the running service.
-
-  ./init.sh --check [--role slave]
-      Host:     master (or a slave, with --role slave).
-      Does:     runs the checks of ./init.sh (or of the slave command) and changes nothing. What that
-                command sets up by itself as this user (Server/.venv and its packages, Server/.env, the
-                data root, podman.socket, the unit file, starting the service, and the database when
-                this user has sudo) is marked ↻ and listed in the summary: it does not fail the check.
-                Exit code 1 only for what needs more: a step with sudo, an administrator or a manual
-                fix. On the master this includes every slave's Hermes install
-                (same version, same path); --check --role slave cannot check Hermes, as the path is
-                known only to the master.
-      Changes:  nothing.
-
-  ./init.sh --help
+Exit codes: 0 success / READY, 1 FAILED, 2 invalid arguments, 3 PENDING (--check).
 EOF
 }
 
@@ -174,35 +89,47 @@ CERTBOT_CRON="/etc/cron.d/hermes-mum-certbot-renew"
 # ---------------------------------------------------------------------------------------------------
 # Command line: one command, and only the options that belong to it
 # ---------------------------------------------------------------------------------------------------
-COMMAND=""               # setup | check | add-slave | set-hermes-dir | build-base-image
-ROLE=master
+COMMAND=""
+ROLE=""
 MASTER_KEY=""
+MASTER_KEY_FILE=""
 DATA_ROOT_ARG=""
 ADD_SLAVE_NAME=""
 ADD_SLAVE_URL=""
 MAX_AGENTS_ARG=""
 HERMES_DIR_ARG=""
 QUOTA_GIB=""
-LOOP_GIB=50
+LOOP_GIB=""
 LOOP_ROOT=/srv/tanggou-agents/data
 QUOTA_HELPER=/usr/local/libexec/tanggou-isolation.py
 
 usage_error() { echo "init.sh: $1 (see ./init.sh --help)" >&2; exit 2; }
 set_command() {
-  [ -z "$COMMAND" ] || [ "$COMMAND" = "$1" ] || usage_error "--$COMMAND and --$1 cannot be combined"
+  [ -z "$COMMAND" ] || usage_error "--$COMMAND and --$1 cannot be combined"
   COMMAND="$1"
 }
 
+require_value() {
+  [[ -n "${2:-}" && "$2" != -* ]] || usage_error "$1 needs a value"
+}
+
+valid_gib() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65536 )); }
+
 while [ $# -gt 0 ]; do
   case "$1" in
+    --role|--master-key|--master-key-file|--data-root|--max-agents|--set-hermes-dir|--add-slave)
+      require_value "$1" "${2:-}" ;;
+  esac
+  case "$1" in
     --check) set_command check ;;
+    --restart-service) set_command restart-service ;;
     --add-slave)
       set_command add-slave
-      [ $# -ge 3 ] || usage_error "--add-slave needs NAME and SSH_URL"
+      require_value "--add-slave NAME" "${3:-}"
+      [[ "$2" =~ ^[a-z0-9][a-z0-9-]{0,31}$ && "$2" != local ]] || usage_error "invalid slave name"
       ADD_SLAVE_NAME="$2"; ADD_SLAVE_URL="$3"; shift 2 ;;
     --set-hermes-dir)
       set_command set-hermes-dir
-      [ -n "${2:-}" ] || usage_error "--set-hermes-dir needs a directory"
       HERMES_DIR_ARG="$2"; shift ;;
     --build-base-image) set_command build-base-image ;;
     --enable-quota)
@@ -212,34 +139,75 @@ while [ $# -gt 0 ]; do
       set_command enable-loop-quota
       if [[ ${2:-} =~ ^[0-9]+$ ]]; then LOOP_GIB="$2"; shift; fi
       if [[ ${2:-} =~ ^[0-9]+$ ]]; then QUOTA_GIB="$2"; shift; fi ;;
-    --role) ROLE="${2:-}"; shift ;;
-    --master-key) MASTER_KEY="${2:-}"; shift ;;
-    --master-key-file) MASTER_KEY="$(cat "${2:?--master-key-file needs a file}")"; shift ;;
-    --data-root) DATA_ROOT_ARG="${2:-}"; shift ;;
-    --max-agents) MAX_AGENTS_ARG="${2:-}"; shift ;;
-    -h|--help) usage; exit 0 ;;
+    --role)
+      [ -z "$ROLE" ] || usage_error "duplicate --role"
+      ROLE="$2"; shift ;;
+    --master-key|--master-key-file)
+      [ -z "$MASTER_KEY$MASTER_KEY_FILE" ] || usage_error "supply only one master key"
+      if [ "$1" = --master-key ]; then MASTER_KEY="$2"; else MASTER_KEY_FILE="$2"; fi
+      shift ;;
+    --data-root)
+      [ -z "$DATA_ROOT_ARG" ] || usage_error "duplicate --data-root"
+      [[ "$2" = /* ]] || usage_error "--data-root needs an absolute path"
+      DATA_ROOT_ARG="$2"; shift ;;
+    --max-agents)
+      [ -z "$MAX_AGENTS_ARG" ] || usage_error "duplicate --max-agents"
+      [[ "$2" =~ ^[1-9][0-9]*$ ]] || usage_error "--max-agents needs a positive integer"
+      MAX_AGENTS_ARG="$2"; shift ;;
+    -h|--help) set_command help ;;
     *) usage_error "unknown option: $1" ;;
   esac
   shift
 done
 COMMAND="${COMMAND:-setup}"
-case "$ROLE" in master|slave) ;; *) usage_error "--role must be master or slave" ;; esac
-SLAVE_SETUP=0
-if [ "$COMMAND" = setup ] && [ "$ROLE" = slave ]; then SLAVE_SETUP=1; fi
-if [ "$ROLE" = slave ] && [ "$COMMAND" != setup ] && [ "$COMMAND" != check ]; then
-  usage_error "--role slave goes only with the slave setup or --check"
+if [ -n "$ROLE" ] && [ "$COMMAND" != setup ] && [ "$COMMAND" != check ]; then
+  usage_error "--role goes only with setup or --check"
 fi
-if [ -n "$MASTER_KEY" ] && [ "$SLAVE_SETUP" = 0 ]; then usage_error "--master-key goes only with --role slave"; fi
-if [ -n "$DATA_ROOT_ARG" ] && [ "$SLAVE_SETUP" = 0 ] && [ "$COMMAND" != add-slave ]; then
+ROLE="${ROLE:-master}"
+case "$ROLE" in master|slave) ;; *) usage_error "--role must be master or slave" ;; esac
+if [ -n "$DATA_ROOT_ARG" ] && [ "$ROLE" != slave ] && [ "$COMMAND" != add-slave ]; then
   usage_error "--data-root goes only with --role slave or --add-slave"
 fi
 if [ -n "$MAX_AGENTS_ARG" ] && [ "$COMMAND" != add-slave ]; then usage_error "--max-agents goes only with --add-slave"; fi
+if [ "$COMMAND" = add-slave ]; then
+  read -r SL_HOST SL_PORT < <(python3 -I -c 'import sys
+from urllib.parse import urlsplit
+try:
+    u = urlsplit(sys.argv[1])
+    port = u.port
+except ValueError:
+    sys.exit(1)
+if (u.scheme != "ssh" or not u.username or not u.hostname or not u.path.endswith(".sock")
+        or u.password is not None or port == 0 or u.query or u.fragment
+        or any(c.isspace() for c in sys.argv[1])):
+    sys.exit(1)
+print(u.hostname, port or 22)' "$ADD_SLAVE_URL") ||
+    usage_error "expected ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock"
+fi
+if [ -n "$MASTER_KEY$MASTER_KEY_FILE" ]; then
+  [ "$COMMAND:$ROLE" = setup:slave ] || usage_error "master keys are only for slave setup"
+  if [ -n "$MASTER_KEY_FILE" ]; then
+    [ -f "$MASTER_KEY_FILE" ] && MASTER_KEY="$(cat -- "$MASTER_KEY_FILE")" ||
+      usage_error "cannot read --master-key-file"
+  fi
+  [[ "$MASTER_KEY" != *$'\n'* && "$MASTER_KEY" =~ ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa)[[:space:]] ]] &&
+    ssh-keygen -lf - <<<"$MASTER_KEY" >/dev/null 2>&1 || usage_error "expected one SSH public key line"
+fi
+if [ -n "$QUOTA_GIB" ]; then valid_gib "$QUOTA_GIB" || usage_error "expected 1–65536 GiB per user"; fi
+if [ -n "$LOOP_GIB" ]; then
+  valid_gib "$LOOP_GIB" && (( LOOP_GIB > ${QUOTA_GIB:-1} )) ||
+    usage_error "expected USER_GiB < TOTAL_GiB <= 65536"
+fi
+if [ "$COMMAND" = help ]; then usage; exit 0; fi
 
 CHECK_ONLY=0
 if [ "$COMMAND" = check ]; then CHECK_ONLY=1; fi
 # The command that repairs what --check reports for this role.
 SETUP_CMD="./init.sh"
-if [ "$ROLE" = slave ]; then SETUP_CMD="./init.sh --role slave"; fi
+if [ "$ROLE" = slave ]; then
+  SETUP_CMD="./init.sh --role slave"
+  if [ -n "$DATA_ROOT_ARG" ]; then SETUP_CMD+=" --data-root $(printf '%q' "$DATA_ROOT_ARG")"; fi
+fi
 if [ "$ROLE" = slave ]; then APT_PACKAGES+=("${SLAVE_PACKAGES[@]}"); else APT_PACKAGES+=("${MASTER_PACKAGES[@]}"); fi
 INTERACTIVE=0
 if [ "$CHECK_ONLY" = 0 ] && [ -t 0 ] && { : </dev/tty; } 2>/dev/null; then INTERACTIVE=1; fi
@@ -258,7 +226,7 @@ ok()      { printf '  %s✓%s %s\n' "$G" "$N" "$1"; }
 warn()    { printf '  %s!%s %s\n' "$Y" "$N" "$1"; WARNINGS=$((WARNINGS + 1)); }
 bad()     { printf '  %s✗%s %s\n' "$R" "$N" "$1"; PROBLEMS=$((PROBLEMS + 1)); PROBLEM_LINES+=("$1"); }
 info()    { printf '    %s\n' "$1"; }
-die()     { printf '\n%s✗ %s%s\n' "$R" "$1" "$N" >&2; exit 1; }
+die()     { printf '\n%s✗ FAILED: %s%s\n' "$R" "$1" "$N" >&2; exit 1; }
 trap 'die "init.sh stopped at line $LINENO: $BASH_COMMAND"' ERR
 
 # "→ to fix: ..." under a failed check: what to do and who does it.
@@ -307,7 +275,7 @@ version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ];
 
 # sudo: "yes" (works without a password now), "ask" (member of sudo/admin: will prompt), "no".
 SUDO_STATE=no
-if command -v sudo >/dev/null; then
+if [ "$COMMAND" != restart-service ] && command -v sudo >/dev/null; then
   if sudo -n true 2>/dev/null; then SUDO_STATE=yes
   elif grep -qxE 'sudo|admin|wheel' <<<"$(id -nG | tr ' ' '\n')"; then SUDO_STATE=ask; fi
 fi
@@ -393,18 +361,22 @@ finish() {
     for step in "${ADMIN_STEPS[@]}"; do info "- $step"; done
   fi
   if [ "$PROBLEMS" -eq 0 ] && [ "${#PENDING[@]}" -gt 0 ]; then
-    printf '  %s✓ check passed%s (%d warning(s)): nothing needs an administrator or a manual fix.\n' "$G" "$N" "$WARNINGS"
+    printf '  %s↻ PENDING%s (%d warning(s))\n' "$Y" "$N" "$WARNINGS"
     info "Run $SETUP_CMD as $ME next; it sets up these ${#PENDING[@]} item(s) by itself:"
     for item in "${PENDING[@]}"; do info "- $item"; done
-    exit 0
+    exit 3
   fi
   if [ "$PROBLEMS" -eq 0 ]; then
+    if [ "$CHECK_ONLY" = 1 ]; then
+      printf '  %s✓ READY%s: %s checks passed (%d warning(s)).\n' "$G" "$N" "$ROLE" "$WARNINGS"
+      exit 0
+    fi
     printf '  %s✓ %s%s (%d warning(s)).\n' "$G" "$1" "$N" "$WARNINGS"
     shift
     for line in "$@"; do info "$line"; done
     exit 0
   fi
-  printf '  %s✗ %d problem(s)%s, %d warning(s).' "$R" "$PROBLEMS" "$N" "$WARNINGS"
+  printf '  %s✗ FAILED: %d problem(s)%s, %d warning(s).' "$R" "$PROBLEMS" "$N" "$WARNINGS"
   [ "$CHECK_ONLY" = 1 ] && printf ' Run %s as %s to fix what it can (see each "→ to fix" line).' "$SETUP_CMD" "$ME"
   printf '\n'
   for line in "${PROBLEM_LINES[@]}"; do info "✗ $line"; done
@@ -416,10 +388,14 @@ finish() {
 # Steps shared by the commands
 # ---------------------------------------------------------------------------------------------------
 step_user() {
-  section "User and privileges"
   [ "$(id -u)" -ne 0 ] || die "run init.sh as the rootless service user (e.g. zhengc), not as root or with sudo"
   ME="$(id -un)"
   MY_UID="$(id -u)"
+  # systemctl --user needs these; a `sudo -iu`/`su` shell does not set them.
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}"
+  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+  if [ "$COMMAND" = restart-service ]; then return 0; fi
+  section "User and privileges"
   ok "running as $ME (uid $MY_UID); containers and the service run as this user"
   [ -f "$SERVER_DIR/server.py" ] || die "Server/server.py not found next to init.sh ($APP_DIR)"
   case "$SUDO_STATE" in
@@ -427,9 +403,6 @@ step_user() {
     ask) ok "sudo available (member of a sudo group; you will be asked for your password once)";;
     no)  warn "no sudo rights: system-wide steps are checked, and the commands an administrator must run are listed at the end";;
   esac
-  # systemctl --user needs these; a `sudo -iu`/`su` shell does not set them.
-  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}"
-  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 }
 
 step_os() {
@@ -1400,6 +1373,19 @@ wait_for_health() {
   return 1
 }
 
+wait_for_service() {
+  wait_for_health http://127.0.0.1:8443/api/health &&
+    systemctl --user is-active --quiet "$UNIT_NAME"
+}
+
+cmd_restart_service() {
+  section "Restart $UNIT_NAME ($ME)"
+  if ! systemctl --user restart "$UNIT_NAME" || ! wait_for_service; then
+    die "$UNIT_NAME failed to restart or is unhealthy. Run: journalctl --user -u $UNIT_NAME -n 50 --no-pager"
+  fi
+  ok "$UNIT_NAME restarted; management health check passed"
+}
+
 step_service() {
   [ "$USER_MANAGER" = 1 ] || return 0
   section "Service ($UNIT_NAME)"
@@ -1584,9 +1570,7 @@ step_master_key() {
     fi
     return 0
   fi
-  read -r key_type key_blob _ <<<"$MASTER_KEY"
-  [[ "$key_type" =~ ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa)$ ]] && [ -n "$key_blob" ] \
-    || die "--master-key is not an SSH public key line"
+  read -r _ key_blob _ <<<"$MASTER_KEY"
   if grep -qF "$key_blob" "$AUTH_KEYS" 2>/dev/null; then
     ok "master key already in $AUTH_KEYS"
   else
@@ -1666,7 +1650,7 @@ quota_settings() {
   saved="$(env_value AGENT_PROJECT_QUOTA_GIB)"
   [ "${saved:-0}" != 0 ] || saved=5
   QUOTA_GIB="${QUOTA_GIB:-$saved}"
-  [[ "$QUOTA_GIB" =~ ^[1-9][0-9]{0,4}$ ]] && (( QUOTA_GIB <= 65536 )) || die "expected 1–65536 GiB"
+  valid_gib "$QUOTA_GIB" || die "invalid AGENT_PROJECT_QUOTA_GIB: expected 1–65536 GiB"
   DATA_ROOT="$(env_value AGENT_DATA_ROOT)"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
   if [ "$COMMAND" = enable-loop-quota ] && [ "$DATA_ROOT" = "$LOOP_ROOT" ]; then return 0; fi
   [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ] && [ "$(realpath "$DATA_ROOT")" = "$DATA_ROOT" ] ||
@@ -1686,10 +1670,16 @@ check_loop_source() {
 cmd_enable_loop_quota() {
   local service_state restart=0
   quota_settings
-  [[ "$LOOP_GIB" =~ ^[1-9][0-9]{0,4}$ ]] && (( LOOP_GIB > QUOTA_GIB && LOOP_GIB <= 65536 )) ||
-    die "expected USER_GiB < TOTAL_GiB <= 65536"
   [ -z "$(env_value AGENT_HOSTS_FILE)" ] || die "loop setup requires a single local master"
   check_loop_source
+  if [ -z "$LOOP_GIB" ]; then
+    CURRENT_STEP="inspect loop storage"
+    need_sudo || die "administrator required"
+    LOOP_GIB="$(sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" image-size)" ||
+      die "cannot determine loop image size"
+  fi
+  valid_gib "$LOOP_GIB" && (( LOOP_GIB > QUOTA_GIB )) ||
+    usage_error "expected USER_GiB < TOTAL_GiB <= 65536"
   info "Reserve $LOOP_GIB GiB at /var/lib/tanggou-storage/agents.ext4; limit each user to $QUOTA_GIB GiB."
   info "Mount at /srv/tanggou-agents with prjquota,noexec,nosuid,nodev; back up and update /etc/fstab."
   info "Switch AGENT_DATA_ROOT to $LOOP_ROOT."
@@ -1720,9 +1710,7 @@ cmd_enable_loop_quota() {
   env_set AGENT_DATA_ROOT "$DATA_ROOT"
   if [ "$restart" = 1 ]; then
     trap - EXIT
-    if ! systemctl --user start "$UNIT_NAME" ||
-       ! wait_for_health http://127.0.0.1:8443/api/health ||
-       ! systemctl --user is-active --quiet "$UNIT_NAME"; then
+    if ! systemctl --user start "$UNIT_NAME" || ! wait_for_service; then
       die "Storage configured, but $UNIT_NAME is not healthy. Run: journalctl --user -u $UNIT_NAME -n 50 --no-pager"
     fi
   fi
@@ -1780,8 +1768,7 @@ install_quota() {
 }
 
 cmd_setup_master() {
-  info "Master setup. Needs root once: apt packages, subuid/subgid, linger, cgroup delegation, sysctl for"
-  info "ports < 1024, ufw rules, the base image build, PostgreSQL role/database. Everything else runs as $ME."
+  info "Master $COMMAND: system dependencies, application settings and service health."
   if [ "$SUDO_STATE" != no ]; then
     warn "$ME can use sudo. Web users run arbitrary commands in their agents; a container escape would get $ME's rights. Fine for testing; for production use a dedicated user without sudo."
   fi
@@ -1805,6 +1792,7 @@ cmd_setup_master() {
   if [ "$CHECK_ONLY" = 1 ] || [ "$PROBLEMS" = 0 ]; then step_admin; fi
   step_service
   step_slave_key
+  if [ "$CHECK_ONLY" = 1 ]; then finish; fi
   listen_lines
   finish "master ready. Open $(env_value PUBLIC_BASE_URL)/ in a browser" \
     "${LISTEN_LINES[@]}" \
@@ -1813,8 +1801,7 @@ cmd_setup_master() {
 }
 
 cmd_setup_slave() {
-  info "Slave setup. Needs root once: apt packages, subuid/subgid, linger, cgroup delegation, the base image"
-  info "build, sshd settings, a ufw rule for SSH. Runs as $ME: Podman, the data root, ~/.ssh/authorized_keys."
+  info "Slave $COMMAND: Podman, agent storage and SSH access."
   step_os
   step_packages
   step_rootless
@@ -1825,6 +1812,7 @@ cmd_setup_slave() {
   step_quota
   step_sshd
   step_master_key
+  if [ "$CHECK_ONLY" = 1 ]; then finish; fi
   ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
   NAME="$(hostname -s | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9-' | cut -c1-32)"
   PORT_PART=""; [ "$SSH_PORT" = 22 ] || PORT_PART=":$SSH_PORT"
@@ -1834,16 +1822,12 @@ cmd_setup_slave() {
     "  $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub')" \
     "Hermes: install the master's Hermes version at the master's HERMES_INSTALL_DIR path; --add-slave checks it." \
     "Now run on the master (in multiusermgmt/):" \
-    "  ./init.sh --add-slave ${NAME:-node} ssh://$ME@$ADDR$PORT_PART$XDG_RUNTIME_DIR/podman/podman.sock --data-root $DATA_ROOT"
+    "  ./init.sh --add-slave ${NAME:-node} ssh://$ME@$ADDR$PORT_PART$XDG_RUNTIME_DIR/podman/podman.sock --data-root $(printf '%q' "$DATA_ROOT")"
 }
 
 cmd_add_slave() {
   section "Add slave host '$ADD_SLAVE_NAME'"
   [ -x "$VENV/bin/python" ] && [ -f "$ENV_FILE" ] || die "set up the master first: ./init.sh"
-  read -r _ SL_HOST SL_PORT < <("$VENV/bin/python" -c 'import sys; from urllib.parse import urlsplit
-u = urlsplit(sys.argv[1])
-if u.scheme != "ssh" or not (u.username and u.hostname and u.path.endswith(".sock")): sys.exit(1)
-print(u.username, u.hostname, u.port or 22)' "$ADD_SLAVE_URL") || die "the URL must look like ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock"
   SL_SPEC="$SL_HOST"; [ "$SL_PORT" = 22 ] || SL_SPEC="[$SL_HOST]:$SL_PORT"
   [ -f "$SLAVE_KEY_DEFAULT" ] || die "no $SLAVE_KEY_DEFAULT yet: run ./init.sh once on this master"
   ok "SSH key $SLAVE_KEY_DEFAULT"
@@ -1917,6 +1901,7 @@ cmd_build_base_image() {
 step_user
 case "$COMMAND" in
   setup|check)      if [ "$ROLE" = slave ]; then cmd_setup_slave; else cmd_setup_master; fi ;;
+  restart-service)  cmd_restart_service ;;
   add-slave)        cmd_add_slave ;;
   set-hermes-dir)   cmd_set_hermes_dir ;;
   build-base-image) cmd_build_base_image ;;
