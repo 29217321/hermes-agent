@@ -1996,7 +1996,7 @@ step_quota() {
     need_sudo || die "需要管理员权限"
     install_quota
   fi
-  ok "隔离服务正在运行，每用户配额 $QUOTA_GIB GiB，上下行各限速 10 Mbps"
+  ok "tanggou-isolation.service 正在运行：每用户磁盘配额 $QUOTA_GIB GiB（ext4），每容器上下行各限速 10 Mbps（nftables 固定策略）"
 }
 
 quota_settings() {

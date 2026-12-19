@@ -22,7 +22,6 @@ class CatalogEntry(ModelConfigIn):
     name: str = Field(min_length=1, max_length=80)
     version: str = Field(min_length=1, max_length=64)
     description: str = Field(default="", max_length=500)
-    context_length: int = Field(ge=1, le=10_000_000)
     supports_vision: bool = False
     supports_tools: bool = True
     supports_reasoning: bool = False
@@ -40,6 +39,7 @@ class CatalogEntry(ModelConfigIn):
         return self
 
 
+PUBLIC_ATTRIBUTES = {"name", "version", "description", "supports_vision", "supports_tools", "supports_reasoning"}
 MAX_ATTACHMENTS = 5
 
 
@@ -94,6 +94,8 @@ def unpack(row: dict | None) -> dict:
     if not row:
         return {**Policy().model_dump(), "updated_at": None}
     values = row.pop("policy")
+    row["models"] = [{k: v for k, v in model.items() if k in CatalogEntry.model_fields}
+                     for model in row["models"]]
     return {**values, **row}
 
 
@@ -115,8 +117,7 @@ def save_policy(conn: psycopg.Connection, box: SecretBox, policy: Policy) -> Non
             if not old:
                 raise ValueError("新增模型或更换地址时必须填写密钥")
             token = old["token_ciphertext"]
-        public = entry.model_dump(include={"name", "version", "description", "context_length",
-                                           "supports_vision", "supports_tools", "supports_reasoning"})
+        public = entry.model_dump(include=PUBLIC_ATTRIBUTES)
         conn.execute("""INSERT INTO platform_models(id,attributes,base_url,model,enabled,token_ciphertext,position)
             VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO UPDATE SET
             attributes=excluded.attributes, base_url=excluded.base_url, model=excluded.model,

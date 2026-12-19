@@ -26,20 +26,19 @@ export function bindModelFields(element, { models, default_model_id }, agent, si
     select.append(previous);
   }
   select.value = agent?.selected_model_id ?? '';
-  const [description, context] = element.querySelectorAll('.field-hint > div');
+  const [description, capabilities] = element.querySelectorAll('.field-hint > div');
   const refresh = () => {
     const model = select.value ? models.find((item) => item.id === select.value) : fallback;
     select.setCustomValidity(select.value && !model ? '请选择其他模型或跟随平台默认。' : '');
     if (!model) {
       description.textContent = '当前选择暂无可用模型，智能体将无法对话。请选择其他模型或联系管理员。';
-      context.textContent = '';
+      capabilities.textContent = '';
       return;
     }
     const features = [model.supports_vision && '图像理解', model.supports_tools && '工具调用',
       model.supports_reasoning && '推理'].filter(Boolean);
     description.textContent = model.description;
-    context.textContent = `上下文：${model.context_length.toLocaleString('zh-CN')} tokens`
-      + (features.length ? ` · 支持${features.join('、')}` : '');
+    capabilities.textContent = features.length ? `支持${features.join('、')}` : '';
   };
   select.addEventListener('change', refresh, { signal });
   refresh();

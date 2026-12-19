@@ -32,7 +32,7 @@
     </header>
     <div class="layout">
       <nav aria-label="配置项目">
-        <small>HERMES AGENT</small>
+        <small>TangGou Cloud Agent</small>
         <button aria-controls="model" aria-current="page">模型管理</button>
         <button aria-controls="runtime">智能体运行环境配置</button>
         <button aria-controls="storage">附件与存储管理</button>
@@ -40,7 +40,7 @@
         <button aria-controls="sync">配置同步</button>
       </nav>
       <main>
-        <small>平台配置 / HERMES AGENT</small>
+        <small>平台配置 / TangGou Cloud Agent</small>
         <form id="defaults" autocomplete="off">
           <section id="model">
             <h1>模型管理</h1>
@@ -60,11 +60,9 @@
                 </div>
                 <label>简介<input data-field="description" maxlength="500" placeholder="适用场景、优势和使用限制"></label>
                 <label>上游模型 ID<input data-field="model" required maxlength="200" placeholder="服务商指定的模型标识"></label>
-                <label>API 地址<input data-field="base_url" type="url" required maxlength="500" placeholder="https://api.example.com/v1"></label>
+                <label>API 地址（OpenAI格式）<input data-field="base_url" type="url" required maxlength="500" placeholder="https://api.example.com/v1"></label>
                 <label>API 密钥<input data-field="api_token" type="password" autocomplete="new-password" maxlength="4096"></label>
-                <p>新增或更换 API 地址时必须填写密钥；其他情况留空保留原密钥。建议使用独立限额密钥。</p>
-                <label>上下文窗口（tokens）<input data-field="context_length" type="number" min="1" max="10000000" required>
-                  <small>填写实际部署的上下文窗口，不是最大输出。系统提示和工具也占用窗口，过小可能导致首轮失败。</small></label>
+                <p>填写 OpenAI 兼容接口的根地址，系统自动追加 /chat/completions。新增或更换地址时必须填写密钥；其他情况留空保留原密钥。建议使用独立限额密钥。</p>
                 <div class="checks">
                   <label class="check"><input data-field="supports_vision" type="checkbox">图像理解</label>
                   <label class="check"><input data-field="supports_tools" type="checkbox">工具调用</label>

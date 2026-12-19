@@ -219,7 +219,9 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 /* ---------- Console ---------- */
 .panel-console { height: 100%; max-width: none; display: flex; flex-direction: column; gap: .5rem; }
 .content:has(.panel-console .terminal) { overflow: clip; }
-.console-title button.badge { border: 0; cursor: pointer; font-family: inherit; line-height: inherit; }
+.console-title > span { display: flex; }
+.console-title .badge { display: inline-flex; align-items: center; line-height: 1.6; }
+.console-title button.badge { border: 0; cursor: pointer; font-family: inherit; }
 .console-title button.badge:hover { box-shadow: inset 0 0 0 1px currentColor; }
 #config-panel-identity :is(input, textarea)::placeholder { color: #87938f; opacity: 1; }
 .panel-console .panel-head { row-gap: .45rem; }
@@ -338,11 +340,11 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .file-card { display: flex; align-items: center; gap: .45rem; color: #d8ece5; font-size: .8rem; white-space: nowrap; }
 .file-card span { max-width: 9rem; overflow: hidden; text-overflow: ellipsis; }
 .file-card img { width: 32px; height: 32px; object-fit: cover; border-radius: 5px; }
-.file-panel { width: min(64rem, 96vw); height: min(35rem, var(--limit)); font-family: system-ui, "Microsoft YaHei", sans-serif; }
+.file-panel { width: min(52rem, 96vw); height: min(35rem, var(--limit)); font-family: system-ui, "Microsoft YaHei", sans-serif; }
 .file-panel[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); }
 .file-panel .tabs { grid-template-columns: repeat(2, 1fr); }
 .file-content { font-size: .92rem; overflow-wrap: anywhere; }
-.file-content small { display: block; width: 100%; margin-top: .35rem; font-size: .75rem; line-height: 1.55; }
+.file-content small { display: block; width: 100%; margin-top: .35rem; font-size: .7rem; line-height: 1.55; }
 .file-content :is(p, small) { color: var(--muted); }
 .file-content p:empty { display: none; }
 .file-content h4 { margin: 1.2rem 0 .4rem; color: var(--brand); font-size: 1rem; }

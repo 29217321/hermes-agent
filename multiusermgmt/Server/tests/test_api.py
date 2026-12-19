@@ -506,7 +506,8 @@ def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_
     assert len(catalog.json()["models"]) == 2 and "base_url" not in catalog.text
     agent = c.post("/api/agents", json={"name": "a"}, headers=auth).json()
     profile = env.runtime.profiles[agent["container_name"]][agent["profile"]]
-    assert "model.context_length=65536" in profile["MUM_CONFIG_SET"].splitlines()
+    assert "model.context_length=" not in profile["MUM_CONFIG_SET"]
+    assert "context_length" not in catalog.json()["models"][0]
     for data in (catalog.text, str(agent), str(profile), str(env.runtime.policy)):
         assert MODEL["api_token"] not in data and "llm.example.com" not in data
     with psycopg.connect(env.database_url) as conn:
@@ -1083,7 +1084,7 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin
 
 ADMIN = "https://testserver/ManagementConsole/api/"
 ADMIN_HEADERS = {"Origin": "https://testserver", "X-Management": "1"}
-FIRST = {**MODEL, "id": "ab18405d-0c87-41dd-be29-ff9027000031", "name": "Test", "version": "1", "context_length": 65536}
+FIRST = {**MODEL, "id": "ab18405d-0c87-41dd-be29-ff9027000031", "name": "Test", "version": "1"}
 SECOND = {**FIRST, "id": "a018405d-0c87-41dd-be29-ff9027000032", "version": "2", "model": "other"}
 DEFAULTS = {"models": [FIRST, SECOND], "default_model_id": FIRST["id"], "timezone": "Asia/Shanghai",
             "approvals": "manual", "config_version": 0}
@@ -1200,15 +1201,16 @@ def test_config_sync_versions_retry_and_resume(env, admin_client):
         assert "timezone=UTC" in env.runtime.profiles[first["container_name"]][item["profile"]]["MUM_CONFIG_SET"]
 
 
-@pytest.mark.parametrize("model,window", [("", 1_000_000), ("other", 32768)])
-def test_prompt_model_only_presets_qwen_window(monkeypatch, model, window):
+@pytest.mark.parametrize("model", ["", "other"])
+def test_prompt_model_without_context_window(monkeypatch, model):
     import policy_setup
 
-    answers = iter(["", "", model, MODEL["base_url"], "", "", "", *(["32768"] if model else []), "", "", ""])
+    answers = iter(["", "", model, MODEL["base_url"], "", "", "y", "n", "y"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     monkeypatch.setattr(policy_setup, "token", lambda: MODEL["api_token"])
     entry = policy_setup.prompt_model()
-    assert (entry["model"], entry["context_length"]) == (model or "qwen4-max", window)
+    assert entry["model"] == (model or "qwen4-max") and "context_length" not in entry
+    assert entry["supports_vision"] and not entry["supports_tools"] and entry["supports_reasoning"]
 
 
 def test_policy_installation_publish_and_disabled_models(env, admin_client, monkeypatch):

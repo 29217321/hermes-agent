@@ -132,8 +132,6 @@ async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, box: Secr
     settings = ["telemetry.shared_metrics.enabled=false", "telemetry.shared_metrics.send=false",
                 "telemetry.shared_metrics.offer_version=2"]
     if selected:
-        length = agent["capabilities"]["context_length"]
-        settings.append(f"model.context_length={length}")
         settings.append("model.supports_vision=" + str(agent["capabilities"]["supports_vision"]).lower())
     if env.get("MUM_CONFIG_SET"):
         settings.append(env["MUM_CONFIG_SET"])

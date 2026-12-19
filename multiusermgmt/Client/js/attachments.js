@@ -4,6 +4,25 @@ import { confirmDialog, h, formatTime } from './dom.js';
 const button = (text, onClick) => h('button', { class: 'btn btn-small', type: 'button', onClick }, text);
 const size = bytes => bytes < 1024 ** 2 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1024 ** 2).toFixed(2)} MB`;
 const labels = { ready: '未发送', attached: '已发送', generated: '智能体生成' };
+const fileTypes = [
+  { description: '图片', accept: { 'image/png': ['.png'], 'image/jpeg': ['.jpg', '.jpeg'] } },
+  { description: '音频', accept: {
+    'audio/mpeg': ['.mp3'], 'audio/mp4': ['.m4a'], 'audio/wav': ['.wav'],
+    'audio/flac': ['.flac'], 'audio/ogg': ['.ogg'], 'audio/aac': ['.aac'],
+  } },
+  { description: '视频', accept: {
+    'video/x-msvideo': ['.avi'], 'video/x-matroska': ['.mkv'], 'video/mp4': ['.mp4'],
+    'video/webm': ['.webm'], 'video/quicktime': ['.mov'], 'video/x-m4v': ['.m4v'],
+    'video/x-flv': ['.flv'], 'video/mpeg': ['.mpg', '.mpeg'],
+  } },
+  { description: '文档', accept: {
+    'text/plain': ['.txt', '.log'], 'text/markdown': ['.md'], 'text/csv': ['.csv'],
+    'application/json': ['.json'], 'application/pdf': ['.pdf'],
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'],
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation': ['.pptx'],
+  } },
+];
 
 export function attachments(agent, element, latest, send, notice) {
   const path = `api/agents/${agent.id}/attachments`;
@@ -14,14 +33,26 @@ export function attachments(agent, element, latest, send, notice) {
   const pickers = content.querySelector('.file-pickers');
   const [picker, camera] = pickers.querySelectorAll('input');
   const [choose, photo] = pickers.querySelectorAll('button');
-  choose.onclick = () => picker.click();
+  choose.onclick = async () => {
+    if (!window.showOpenFilePicker) return picker.click();
+    const version = epoch;
+    try {
+      const handles = await window.showOpenFilePicker({ multiple: true, excludeAcceptAllOption: true, types: fileTypes });
+      const selected = await Promise.all(handles.map(handle => handle.getFile()));
+      if (version === epoch && dialog.open) {
+        dialog.close();
+        await add(selected);
+      }
+    } catch (e) {
+      if (e.name !== 'AbortError') report(e);
+    }
+  };
   photo.onclick = () => camera.click();
   photo.hidden = !(navigator.userAgentData?.mobile ?? /Android.+Mobile|iPhone|iPod/i.test(navigator.userAgent));
   dialog.querySelector('.dialog-close').onclick = () => dialog.close();
   const hint = content.querySelector('.file-limits');
   const countLabel = content.querySelector('h4 span');
   const panels = content.querySelectorAll('[role=tabpanel]');
-  panels[1].querySelector('span').textContent = `/opt/data/profiles/${agent.profile}/exports/`;
   const tabs = dialog.querySelectorAll('[role=tab]');
   tabs.forEach((tab, index) => {
     tab.onclick = () => select(index);

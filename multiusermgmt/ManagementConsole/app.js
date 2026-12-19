@@ -103,13 +103,6 @@ function addModel(model) {
     if (input.type === "checkbox") input.checked = Boolean(model[key]);
     else input.value = model[key] ?? "";
   }
-  if (!model.key_set) {
-    let preset = inputs.context_length.value === "1000000";
-    inputs.context_length.oninput = () => { preset = false; };
-    inputs.model.addEventListener("input", () => {
-      if (preset) inputs.context_length.value = inputs.model.value.trim() === "qwen4-max" ? "1000000" : "";
-    });
-  }
   const updateKey = () => {
     const required = !model.key_set || inputs.base_url.value.trim() !== model.base_url;
     inputs.api_token.required = required;
@@ -149,7 +142,7 @@ function readModel(card) {
 defaultModel.onchange = () => refreshModels();
 $("#add-model").onclick = () => {
   const card = addModel({id: crypto.randomUUID(), enabled: true, supports_tools: true,
-    name: "通义千问", version: "Qwen4-Max", model: "qwen4-max", context_length: 1000000});
+    name: "通义千问", version: "Qwen4-Max", model: "qwen4-max"});
   card.open = true;
   refreshModels();
   modelInputs(card).name.focus();

@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 
 import attachments
 from deps import CurrentUserDep, PoolDep, SecretBoxDep, api_error
-from policy import alias
+from policy import PUBLIC_ATTRIBUTES, alias
 
 router = APIRouter(prefix="/api", tags=["models"])
 logger = logging.getLogger(__name__)
@@ -57,8 +57,9 @@ async def catalog(user: CurrentUserDep, pool: PoolDep):
         row = await (await conn.execute("""
             SELECT default_model_id, (SELECT jsonb_agg(attributes || jsonb_build_object('id',id) ORDER BY position)
                 FROM platform_models WHERE enabled) AS models FROM platform_defaults""")).fetchone()
+    models = (row["models"] or []) if row else []
     return {"default_model_id": row["default_model_id"] if row else None,
-            "models": (row["models"] or []) if row else []}
+            "models": [{k: v for k, v in model.items() if k == "id" or k in PUBLIC_ATTRIBUTES} for model in models]}
 
 
 @router.post("/relay/v1/chat/completions", include_in_schema=False)
@@ -103,8 +104,8 @@ async def completions(request: Request, pool: PoolDep, box: SecretBoxDep, payloa
     outgoing = httpx.Request("POST", row["base_url"] + "/chat/completions", json=payload,
                              headers={"Authorization": f"Bearer {key}"},
                              extensions={"timeout": httpx.Timeout(300, connect=10).as_dict()})
-    logger.info("Model relay agent=%s model=%s context=%s request_bytes=%d messages=%d",
-                agent_id, row["id"], row["attributes"]["context_length"], len(outgoing.content), len(payload["messages"]))
+    logger.info("Model relay agent=%s model=%s request_bytes=%d messages=%d",
+                agent_id, row["id"], len(outgoing.content), len(payload["messages"]))
     try:
         upstream = await request.app.state.http.send(outgoing, stream=True, follow_redirects=False)
     except httpx.HTTPError as exc:
@@ -119,7 +120,7 @@ async def completions(request: Request, pool: PoolDep, box: SecretBoxDep, payloa
         logger.warning("Model relay agent=%s model=%s upstream_status=%d context_overflow=%s field_hint=%s",
                        agent_id, row["id"], upstream.status_code, overflow, field)
         if overflow:
-            raise api_error(400, "context_length_exceeded", "请求超过模型上下文窗口，请联系管理员核对模型配置")
+            raise api_error(400, "context_length_exceeded", "请求超过模型上下文窗口，请缩短输入、减少附件或开始新话题")
         if upstream.status_code in (400, 422):
             raise api_error(400, "model_request_rejected", "模型服务拒绝了请求，请核对模型名称、能力和请求参数")
         raise api_error(429 if upstream.status_code == 429 else 502, "model_error", "模型服务请求失败")

@@ -131,7 +131,7 @@ cd ~/hermes-mum/multiusermgmt
 
 “后端模型管理”维护 `platform_models` 目录。仅使用可信的 HTTPS Chat Completions 服务；地址填写到 `/v1` 等 API 根路径，不含 `/chat/completions`。同地址留空保留密钥，换地址必须重新输入。启用模型时必须指定一个已启用的默认模型。停用后不再接受新请求；显式选中该模型的智能体需重新选择。仍被引用的模型不能删除。
 
-安装向导和管理台新增模型时预填通义千问 Qwen4-Max（`qwen4-max`，1,000,000 tokens），不覆盖已发布模型。请核对实际部署的**上下文窗口**，不是最大输出长度；其他模型需自行填写。首轮也包含系统提示和工具定义。若首轮提示上下文过长，先核对窗口并重新发布，再重新启动对话。用 `journalctl -u hermes-mum.service --since "10 minutes ago" | grep "Model relay"` 检查转发：`request_bytes` 是请求字节数，不是 token 数；`context_overflow=True` 表示上游明确返回了已识别的上下文错误码。没有转发记录时先核查 Hermes 日志和容器到平台的连接。不要在排障时分享凭据或原始请求。
+安装向导和管理台新增模型时预填通义千问 Qwen4-Max（`qwen4-max`）。API 地址填写 OpenAI 兼容根地址（如 `https://api.example.com/v1`），中继自动追加 `/chat/completions`。无需填写上下文窗口，平台不设置 `model.context_length`。Hermes 自行解析窗口；使用中继别名时可能无法识别真实模型，当前 Hermes 最终回退到 256,000 tokens，这不是上游保证的容量。若超限，请缩短输入、减少附件或开始新话题。用 `journalctl --user -u hermes-mum.service --since "10 minutes ago" | grep "Model relay"` 检查转发：`request_bytes` 是请求字节数，不是 token 数；`context_overflow=True` 表示上游明确返回了已识别的上下文错误码。没有转发记录时先核查 Hermes 日志和容器到平台的连接。不要在排障时分享凭据或原始请求。
 
 “智能体运行环境配置”设置每个**用户容器**共用的 CPU、内存和进程上限。保存后新容器采用新限制；显式应用到已有容器前请核对当前负载，降低内存可能影响运行中的任务。命令超时针对后续单次执行，不是交互式 PTY 的寿命。资源部署与 Profile 同步分别操作。
 
@@ -339,7 +339,7 @@ sudo repquota -P /srv/tanggou-agents
 
 创建本机容器前，服务提交用户 UUID，由 root 安装的助手为新空目录设置项目硬限额和继承标志，并复核内核报告的容量；失败则拒绝创建。重复使用同一项目号，改额度后在下次 `ensure_container` 时应用，不批量更新运行中的用户。**不接管已有非空数据目录**。用全新测试账号创建智能体后，可检查 `df -h "<AGENT_DATA_ROOT>/users/<用户UUID>"` 及 `sudo repquota -P <挂载点>`。使用 loop 镜像时分别替换为 `/srv/tanggou-agents/data` 和 `/srv/tanggou-agents`。
 
-**网络隔离自动生效。** 网页终端要求宿主机安装模式、rootless Podman、keep-id、只读根文件系统、slirp4netns 和统一 cgroup v2。隔离服务核对进程身份、权限、资源上限、数据挂载和配额，在容器网络命名空间应用 nftables，默认上下行各 10 Mbps，限制内网及元数据地址。确保模型中继可通过公网 HTTPS 访问。网关等待与本次启动和网络命名空间匹配的就绪标记。创建、恢复和重启时自动检查，隔离服务定期复核；验证失败时拒绝终端连接。
+**网络隔离自动生效。** 网页终端要求宿主机安装模式、rootless Podman、keep-id、只读根文件系统、slirp4netns 和统一 cgroup v2。隔离服务核对进程身份、权限、资源上限、数据挂载和配额，在容器网络命名空间应用 nftables，限制内网及元数据地址。每容器上下行各 10 Mbps（超速丢包，回环除外）是 `Server/isolation.py` 的固定规则，不读取 `.env`。确保模型中继可通过公网 HTTPS 访问。网关等待与本次启动和网络命名空间匹配的就绪标记。创建、恢复和重启时自动检查，隔离服务定期复核；验证失败时拒绝终端连接。
 
 ```bash
 systemctl status tanggou-isolation.socket tanggou-isolation.service --no-pager
@@ -559,7 +559,9 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 
 **上传与下载。** 弹窗和选取控件预置在 `Client/index.html`，打开即可选择图片、音视频或文档，手机也可以拍照。上传限制和历史记录异步读取。先处理终端中未提交的文字，上传完成后点「发送附件」。历史附件显示大小、上传时间和过期时间，窄屏按文件分组；支持下载、删除和重新加入本次对话未发送的附件，超过 5 行滚动。删除不会撤回已发给模型的内容。
 
-每次打开「下载」自动扫描当前智能体的 `/opt/data/profiles/<profile>/exports/` 及子目录，超过 3 行滚动。可直接下载普通文件（单文件最多 40 MiB，不跟随符号链接，不读取多重硬链接），不另存附件副本。原生 Console 从此目录启动，新 Profile 的 `terminal.cwd` 也设为此目录；工具或用户指定其他路径时，需让智能体将交付文件另存到此目录。点击状态旁的「属性」可查看模型、运行环境和配置方案。
+支持系统文件选择器 API 的安全页面提供图片、音频、视频、文档四类过滤，不显示“所有文件”。其他浏览器使用原生文件输入框，系统可能仍提供“所有文件”，上传时仍会校验格式。
+
+每次打开「下载」自动扫描当前智能体的 `/opt/data/profiles/<profile>/exports/` 及子目录，超过 3 行滚动。可直接下载普通文件（单文件最多 40 MiB，不跟随符号链接，不读取多重硬链接），不另存附件副本。原生 Console 从此目录启动，新 Profile 的 `/opt/data/profiles/<profile>/config.yaml` 中 `terminal.cwd` 也设为此目录。这是默认工作目录，不是写入限制；下载范围由 `Server/profile_files.py` 限定。工具或用户指定其他路径时，需让智能体将交付文件另存到此目录。点击状态旁的「属性」可查看模型、运行环境和配置方案。
 
 - **上传格式：** PNG、JPG、JPEG（静态、最多 2000 万像素，仅支持图像理解的模型可发送）；UTF-8 的 TXT、MD、CSV、JSON、LOG；有文字层的 PDF、DOCX、XLSX、PPTX。使用常规文件名（字母、汉字、数字、空格、下划线、短横线、括号、点）。不做 OCR，不运行宏，不支持加密文件、旧式 Office 二进制文件。文档解析在独立进程运行，Linux 限制为 512 MiB 地址空间、8 秒 CPU、12 秒总时长。
 - **存储：** 按新版 `Server/sql/01_schema.sql` 初始化，`init.sh` 安装 `Server/requirements.txt`。数据库 `agent_attachments` 只保存元数据，通过 `agents` 确定归属。原件在 Profile 的 `attachments/` 下使用 UUID 命名。通过相应主机的 Podman API 和无网络的临时容器传输，无需 Master 挂载 Slave 文件系统；使用预装模式的只读 Python 环境，独立镜像须有 `python3`。拒绝符号链接，读取时限制普通文件、单一硬链接，复核托管附件 SHA-256。同一用户的多个 Profile 仍共享容器身份。
