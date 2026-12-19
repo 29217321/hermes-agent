@@ -219,6 +219,8 @@ sudo systemctl daemon-reload
 
 ### 3a. Agent 容器的启动方式、运行身份与数据隔离
 
+若 `crun` 报 `create directory .../libpod-*.scope/container: No such file or directory`，失败发生在创建容器 cgroup 时，不代表镜像缺少 `id`。请以服务用户运行 `systemd-run --user --scope --slice=user.slice -p Delegate=yes -p MemoryMax=64M -p CPUQuota=50% -p TasksMax=64 cat /proc/self/cgroup`，检查用户级 systemd 能否创建受限的临时 scope。结合 `journalctl --user -b --since '10 minutes ago' --no-pager` 和 Podman、crun 版本排查。正常安装在测试容器失败后停止，不会继续安装主机隔离服务；`--check` 仍独立检查隔离状态。
+
 **容器由谁启动：** 后端不调用 `podman` 命令，而是通过服务用户的 Podman API socket（`systemctl --user enable --now podman.socket`）创建和启动容器。收到请求时，systemd 按需拉起 `podman.service`（即 `podman system service`），由它创建容器。启动每个容器时，Podman 会先启动一个 `conmon` 进程：
 
 - **conmon 是什么：** Podman 自带的容器监控程序（container monitor，软件包 `conmon`），每个运行中的容器各有一个。它由 Podman 以 fork 方式启动，随即脱离 Podman 独立运行；再由它调用 OCI 运行时（`crun`）创建容器的 1 号进程，之后 `crun` 退出，conmon 留下来作为容器进程的父进程。它负责：保存容器的标准输出和日志、为 `podman exec` 和 attach 转接输入输出、在容器退出时记录退出码，并按 `restart=always` 重新拉起容器。正因为有 conmon，容器不依赖 Podman API 服务或后端进程持续运行。可以用 `ps -ef | grep conmon` 看到它们。

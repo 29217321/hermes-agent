@@ -715,11 +715,16 @@ test_base_image() {
   got="$(podman_probe run --rm --pull=never --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges --init \
            --memory=64m --cpus=0.5 --pids-limit=64 "$BASE_IMAGE" id -u 2>&1)" || {
     podman_probe_failed run "$?" "$got"
+    if [[ "$got" == *"create directory"*"/sys/fs/cgroup/"*"libpod-"*".scope/"*"No such file or directory"* ]]; then
+      info "容器运行时无法创建 systemd scope 下的 cgroup 目录，尚未执行镜像内的 id 命令。"
+      todo "以 $ME 身份测试用户级资源委派：systemd-run --user --scope --slice=user.slice -p Delegate=yes -p MemoryMax=64M -p CPUQuota=50% -p TasksMax=64 cat /proc/self/cgroup"
+      todo "检查用户级日志：journalctl --user -b --since '10 minutes ago' --no-pager；核对版本：podman --version；crun --version"
+    fi
     return 0
   }
   if [ "$got" = "$MY_UID" ]; then ok "测试容器以 UID $MY_UID 运行，已应用 keep-id 和资源限制"; else
     bad "测试容器运行失败：$got"
-    todo "请先解决上方 Podman 问题；委派 cgroup 后请退出所有会话或重启主机，再重新运行"
+    todo "请先解决上方 Podman 问题；启用 linger 时退出会话不会重启用户管理器"
   fi
 }
 
@@ -2098,8 +2103,11 @@ step_quota() {
     return 0
   fi
   if ! isolation_ready || [ "$(env_value AGENT_PROJECT_QUOTA_GIB)" != "$QUOTA_GIB" ]; then
-    if [ "$CHECK_ONLY" = 1 ] || [ "$PROBLEMS" != 0 ]; then
+    if [ "$CHECK_ONLY" = 1 ]; then
       bad "主机隔离未就绪，请运行 $SETUP_CMD 完成配置"
+      return 0
+    elif [ "$PROBLEMS" != 0 ]; then
+      info "↻ 前置检查未通过，已跳过主机隔离安装。请先解决上方错误，再运行 $SETUP_CMD"
       return 0
     fi
     CURRENT_STEP="安装主机隔离服务"
@@ -2295,6 +2303,7 @@ cmd_setup_master() {
   phase "2/5 Multiusermgmt 用户端"
   step_hermes
   step_base_image
+  require_setup_ready
   step_env
   resolve_data_root
   step_data_root
@@ -2356,6 +2365,7 @@ cmd_setup_slave() {
   step_podman
   require_setup_ready
   step_base_image
+  require_setup_ready
   resolve_data_root
   step_data_root
   step_quota
