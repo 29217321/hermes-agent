@@ -1272,14 +1272,20 @@ step_database() {
 
   KEEP_DB=0
   DB_PENDING=0
-  RESET_DB=""
+  local prompted_db="" reset_db=""
+  confirm_reset() {
+    if [[ "$(ask "Delete ALL data in '$1' (users, agents, billing) and remove local agent containers? n: only reconfigure (y/n)" n)" =~ ^[Yy]$ ]]; then
+      reset_db="$1"
+    fi
+  }
   if db_works "$DB_URL"; then
-    ok "Server/.env connects: database '$(url_part db)' as user '$(url_part user)'"
-    if [ "$CHECK_ONLY" = 1 ] || [[ "$(ask "Keep this database and its data? (y/n)" y)" =~ ^[Yy] ]]; then
+    prompted_db="$(url_part db)"
+    ok "Server/.env connects: database '$prompted_db' as user '$(url_part user)'"
+    if [ "$CHECK_ONLY" = 1 ] || ! [[ "$(ask "Keep this database and its data? (y/n)" y)" =~ ^[Nn]$ ]]; then
       KEEP_DB=1
-    elif [[ "$(ask "Delete ALL data in '$(url_part db)' (users, agents, billing) and start empty? n: only configure the database again (y/n)" n)" =~ ^[Yy] ]]; then
-      RESET_DB="$(url_part db)"
-      info "'$RESET_DB' is deleted and created again empty if you keep its name below; its agent containers on this host are removed"
+    else
+      confirm_reset "$prompted_db"
+      if [ -n "$reset_db" ]; then info "'$reset_db' is recreated empty only if you keep its name below"; fi
     fi
   elif [ "$CHECK_ONLY" = 1 ] && [ "$SUDO_STATE" != no ]; then
     pending "create the database: it asks for its name, user and password (uses sudo for 'sudo -u postgres psql')"
@@ -1314,11 +1320,15 @@ step_database() {
     setup_db() {
       need_sudo || return 1
       local owner
-      owner="$(psql_su -v db="$DB_NAME" <<<"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :'db'" || true)"
+      owner="$(psql_su -v db="$DB_NAME" <<<"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :'db'")" || return 1
       if [ -n "$owner" ] && [ "$owner" != "$DB_ROLE" ]; then
         bad "database $DB_NAME already exists and belongs to '$owner', not '$DB_ROLE': choose another name"; return 1
       fi
-      if [ -n "$owner" ] && [ "$DB_NAME" = "$RESET_DB" ]; then
+      if [ -n "$owner" ] && [ "$DB_NAME" != "$prompted_db" ] &&
+         [[ "$(ask "Database '$DB_NAME' exists. Keep this database and its data? (y/n)" y)" =~ ^[Nn]$ ]]; then
+        confirm_reset "$DB_NAME"
+      fi
+      if [ -n "$owner" ] && [ "$DB_NAME" = "$reset_db" ]; then
         # WITH (FORCE): the running service's connections are closed first (PostgreSQL 13+).
         psql_su -v db="$DB_NAME" <<<"SELECT format('DROP DATABASE %I WITH (FORCE)', :'db') \gexec" || return 1
         remove_agent_containers
@@ -1375,6 +1385,7 @@ SQL
         # CREATE TABLE IF NOT EXISTS leaves existing tables as they are (no migrations: pre-release).
         bad "the existing tables differ from sql/01_schema.sql"
         todo "run $SETUP_CMD again, answer n to keeping the database and y to deleting all its data"
+        return 0
       fi
     elif [ "$CHECK_ONLY" = 1 ]; then DB_PENDING=1; fi
     if [ "$DB_PENDING" = 0 ]; then
