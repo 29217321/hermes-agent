@@ -214,18 +214,6 @@ async def _start_secondary(server: uvicorn.Server) -> asyncio.Task:
     return task
 
 
-@contextlib.asynccontextmanager
-async def management_listener(app):
-    server = _SecondaryServer(uvicorn.Config(app, host="127.0.0.1", port=8443, lifespan="off",
-                                             proxy_headers=False, access_log=False))
-    task = await _start_secondary(server)
-    try:
-        yield
-    finally:
-        server.should_exit = True
-        await task
-
-
 def files_reloader(context: ssl.SSLContext, certfile: Path, keyfile: Path) -> Callable[[], Awaitable[None]]:
     """For TLS_MODE=files: a ``refresh`` that loads the pair into ``context`` once either file has changed."""
     stamp = (certfile.stat().st_mtime_ns, keyfile.stat().st_mtime_ns)

@@ -14,8 +14,9 @@ Setup and maintenance
                                 TLS, firewall and app settings. Start or restart.
   --check [--role master|slave] Check without applying fixes. Slave: [--data-root DIR].
                                 May use sudo, test SMTP and run a temporary container.
-  --restart-service             Restart only hermes-mum.service on the master.
-                                Starts it if stopped. Briefly disconnects clients.
+  --restart-service NAME        Restart and verify one master service (starts if stopped):
+                                Multiusermgmt, ManagementConsole or BackendService (sudo).
+                                The corresponding systemd unit name is also accepted.
   --set-hermes-dir DIR          Save the Hermes path on the master and restart
                                 the running service. Existing containers keep theirs.
   --build-base-image            Rebuild and test this host's Podman image.
@@ -54,6 +55,9 @@ SERVER_DIR="$APP_DIR/Server"
 ENV_FILE="$SERVER_DIR/.env"
 VENV="$SERVER_DIR/.venv"
 UNIT_NAME="hermes-mum.service"
+ADMIN_UNIT="management-console.service"
+RESTART_UNIT=""
+FRONT_DIR="$HOME/BackendService"
 
 MIN_SYSTEMD=249          # cgroup v2 controller delegation to user managers
 MIN_PYTHON="3.11"
@@ -123,7 +127,16 @@ while [ $# -gt 0 ]; do
   esac
   case "$1" in
     --check) set_command check ;;
-    --restart-service) set_command restart-service ;;
+    --restart-service)
+      set_command restart-service
+      require_value "$1" "${2:-}"
+      case "${2,,}" in
+        multiusermgmt|hermes-mum|"$UNIT_NAME") RESTART_UNIT="$UNIT_NAME" ;;
+        managementconsole|management-console|"$ADMIN_UNIT") RESTART_UNIT="$ADMIN_UNIT" ;;
+        backendservice|backend-service|"$FRONT_UNIT") RESTART_UNIT="$FRONT_UNIT" ;;
+        *) usage_error "expected Multiusermgmt, ManagementConsole or BackendService" ;;
+      esac
+      shift ;;
     --add-slave)
       set_command add-slave
       require_value "--add-slave NAME" "${3:-}"
@@ -360,13 +373,16 @@ ask() {
 }
 
 restart_service_if_running() {
-  if ! systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null; then
-    info "$UNIT_NAME is not running; the change applies when it starts"
-  elif systemctl --user restart "$UNIT_NAME"; then
-    ok "restarted $UNIT_NAME: $1"
-  else
-    bad "could not restart $UNIT_NAME: journalctl --user -u $UNIT_NAME -n 50"
-  fi
+  local unit
+  for unit in "$UNIT_NAME" "$ADMIN_UNIT"; do
+    if ! systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+      info "$unit is not running; the change applies when it starts"
+    elif systemctl --user restart "$unit"; then
+      ok "restarted $unit: $1"
+    else
+      bad "could not restart $unit: journalctl --user -u $unit -n 50"
+    fi
+  done
 }
 
 finish() {
@@ -984,7 +1000,7 @@ step_tls() {
   if [ "$CHECK_ONLY" = 1 ] && [ "$mode" = files ] && { [ -z "$cert" ] || [ -z "$key" ]; }; then
     bad "TLS_MODE=files requires TLS_CERT_FILE and TLS_KEY_FILE in Server/.env"; return 0
   fi
-  if systemctl cat "$FRONT_UNIT" >/dev/null 2>&1; then front=1; fi
+  if [ -f "$FRONT_DIR/server.py" ] || systemctl cat "$FRONT_UNIT" >/dev/null 2>&1; then front=1; fi
   if [ -z "$cert" ] && [ "$front" = 1 ] && cert="$(front_tls_path TLS_CERT_FILE)"; then
     if [ -z "$key" ]; then key="$(front_tls_path TLS_KEY_FILE || tls_key_default "$cert")"; fi
   fi
@@ -1144,14 +1160,6 @@ step_tls() {
   else
     ok "HTTPS on port ${port:-443} with $cert; users open $(env_value PUBLIC_BASE_URL)/"
   fi
-  if systemctl is-active --quiet "$FRONT_UNIT" 2>/dev/null; then
-    ok "BackendService ($FRONT_UNIT) is active; expected upstream for $FRONT_PREFIX/ is port ${port:-8080}"
-  elif [ "$front" = 1 ]; then
-    warn "$FRONT_UNIT is installed but not running: https://<domain>$FRONT_PREFIX/ does not reach this service"
-    todo "an administrator starts it: sudo systemctl start $FRONT_UNIT"
-  else
-    info "no $FRONT_UNIT on this host: users reach this service directly at PUBLIC_BASE_URL"
-  fi
 }
 
 step_ports() {
@@ -1182,12 +1190,17 @@ step_ports() {
   fi
 
   if [[ " ${PORTS[*]} " == *" 8443 "* ]]; then bad "port 8443 is reserved for ManagementConsole"; fi
+  local listener_unit listener_pid
   for port in "${PORTS[@]}" 8443; do
+    listener_unit="$UNIT_NAME"
+    if [ "$port" = 8443 ]; then listener_unit="$ADMIN_UNIT"; fi
     if ! holder="$(ss -ltnpH "sport = :$port")"; then
       bad "could not check local TCP listeners on port $port"
       todo "check that ss is installed and run: ss -ltnp 'sport = :$port'"
     elif [ -z "$holder" ]; then ok "TCP $port: no local process is listening"
-    elif grep -q 'server.py\|python' <<<"${holder%%$'\n'*}" && systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null; then ok "TCP $port: $UNIT_NAME is listening"
+    elif listener_pid="$(systemctl --user show -p MainPID --value "$listener_unit" 2>/dev/null)" &&
+         [[ "$listener_pid" =~ ^[1-9][0-9]*$ && "$holder" == *"pid=$listener_pid,"* ]]; then
+      ok "TCP $port: $listener_unit is listening"
     else
       bad "TCP $port: already in use by a local listener: ${holder%%$'\n'*}"
       todo "stop that program (its owner or an administrator), or $ME sets another PORT / HTTP_PORT in Server/.env"
@@ -1483,91 +1496,253 @@ step_write_env() {
   info "Back up MODEL_CONFIG_KEY from Server/.env: without it, saved model tokens cannot be decrypted."
 }
 
-wait_for_health() {
-  local url="$1"
-  for _ in $(seq 1 30); do
-    if grep -q '"ok"' <<<"$(curl -fsk --max-time 3 "$url" 2>/dev/null || true)"; then return 0; fi
-    sleep 1
-  done
-  return 1
+service_url() {
+  local mode port scheme=http
+  case "$1" in
+    "$FRONT_UNIT") echo "https://127.0.0.1:443/" ;;
+    "$ADMIN_UNIT") echo "http://127.0.0.1:8443/api/health" ;;
+    "$UNIT_NAME")
+      mode="$(env_value TLS_MODE)"; port="$(env_value PORT)"
+      if [ "${mode:-off}" != off ]; then scheme=https; port="${port:-443}"; fi
+      printf '%s://127.0.0.1:%s/api/health\n' "$scheme" "${port:-8080}" ;;
+  esac
 }
 
-wait_for_service() {
-  wait_for_health http://127.0.0.1:8443/api/health &&
-    systemctl --user is-active --quiet "$UNIT_NAME"
+health_response() {
+  local url="$1" response
+  local -a options=(-fsk --noproxy '*' --max-time 3)
+  if [ "$url" = "https://127.0.0.1:443/" ]; then
+    [ "$(curl "${options[@]}" -o /dev/null -w '%{http_code}' "$url")" = 200 ]
+  else
+    response="$(curl "${options[@]}" "$url")" &&
+      grep -qE '"status"[[:space:]]*:[[:space:]]*"ok"' <<<"$response"
+  fi
+}
+
+service_healthy() {
+  local unit="$1" url="$2" deadline=$((SECONDS + $3))
+  local -a scope=(--user)
+  if [ "$unit" = "$FRONT_UNIT" ]; then scope=(); fi
+  while :; do
+    if systemctl "${scope[@]}" is-active --quiet "$unit" && health_response "$url"; then return 0; fi
+    if (( SECONDS >= deadline )); then return 1; fi
+    sleep 1
+  done
 }
 
 cmd_restart_service() {
-  section "Restart $UNIT_NAME ($ME)"
-  if ! systemctl --user restart "$UNIT_NAME" || ! wait_for_service; then
-    die "$UNIT_NAME failed to restart or is unhealthy. Run: journalctl --user -u $UNIT_NAME -n 50 --no-pager"
+  local url logs="journalctl --user" manager=(systemctl --user)
+  if [ "$RESTART_UNIT" = "$FRONT_UNIT" ]; then manager=(sudo systemctl); logs=journalctl; fi
+  url="$(service_url "$RESTART_UNIT")"
+  section "Restart $RESTART_UNIT"
+  if ! "${manager[@]}" restart "$RESTART_UNIT" || ! service_healthy "$RESTART_UNIT" "$url" 30; then
+    die "$RESTART_UNIT restart or health check failed ($url). Run: $logs -u $RESTART_UNIT -n 50 --no-pager"
   fi
-  ok "$UNIT_NAME restarted; management health check passed"
+  ok "$RESTART_UNIT restarted; health check passed: $url"
 }
 
-step_service() {
-  [ "$USER_MANAGER" = 1 ] || return 0
-  section "Service ($UNIT_NAME)"
-  UNIT_FILE="$HOME/.config/systemd/user/$UNIT_NAME"
-  UNIT="[Unit]
-Description=Hermes multi-user management
+user_unit() {
+  local start="$VENV/bin/python server.py" description="Hermes multi-user management"
+  if [ "$1" = "$ADMIN_UNIT" ]; then
+    description="Tang Gou ManagementConsole"
+    start="$VENV/bin/python -m uvicorn server:create_management_app --factory --host 127.0.0.1 --port 8443 --no-proxy-headers --no-access-log"
+  fi
+  cat <<EOF
+[Unit]
+Description=$description
 Wants=podman.socket
 # After podman-restart: at boot the server re-stops containers of paused agents that it revived.
 After=podman.socket podman-restart.service postgresql.service
 
 [Service]
 WorkingDirectory=$SERVER_DIR
-ExecStart=$VENV/bin/python server.py
+ExecStart=$start
 Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=default.target"
-  if [ -f "$UNIT_FILE" ] && [ "$(cat "$UNIT_FILE")" = "$UNIT" ]; then
-    ok "unit file $UNIT_FILE"
+WantedBy=default.target
+EOF
+}
+
+front_unit() {
+  local cert key
+  cert="$(env_value TLS_CERT_FILE)"; key="$(env_value TLS_KEY_FILE)"
+  [[ "$cert" =~ ^/[a-zA-Z0-9_./+-]+$ && "$key" =~ ^/[a-zA-Z0-9_./+-]+$ &&
+     "$FRONT_DIR" =~ ^/[a-zA-Z0-9_./+-]+$ && "$ME" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || return 1
+  cat <<EOF
+# Managed by multiusermgmt/init.sh
+[Unit]
+Description=Tang Gou BackendService
+After=network.target
+
+[Service]
+Type=exec
+User=$ME
+WorkingDirectory=$FRONT_DIR
+EnvironmentFile=/etc/backend-service/backend.env
+LoadCredential=server.crt:$cert
+LoadCredential=server.key:$key
+Environment=TLS_CERT_FILE=%d/server.crt TLS_KEY_FILE=%d/server.key
+ExecStart=$FRONT_DIR/.venv/bin/python -u $FRONT_DIR/server.py
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+write_unit() {
+  local path="$1" text="$2"
+  if [[ "$path" == /etc/systemd/system/* ]]; then
+    need_sudo && printf '%s\n' "$text" | sudo install -D -m 644 /dev/stdin "$path" &&
+      sudo systemctl daemon-reload
   else
-    write_unit() { mkdir -p "$(dirname "$UNIT_FILE")"; printf '%s\n' "$UNIT" > "$UNIT_FILE"; systemctl --user daemon-reload; }
-    fix "write $UNIT_FILE" write_unit && ok "unit file written" || true
+    mkdir -p "$(dirname "$path")" && printf '%s\n' "$text" > "$path" && systemctl --user daemon-reload
   fi
-  if [ "$CHECK_ONLY" = 1 ]; then
-    if systemctl --user is-active --quiet "$UNIT_NAME"; then ok "$UNIT_NAME running"
-    elif systemctl --user is-failed --quiet "$UNIT_NAME"; then
-      bad "$UNIT_NAME has failed"
-      todo "$ME reads why: journalctl --user -u $UNIT_NAME -n 50; then runs ./init.sh again"
+}
+
+ensure_unit() {
+  local path="$1" text="$2"
+  if [ -f "$path" ] && [ "$(cat "$path")" = "$text" ]; then
+    ok "unit configuration: $path"
+  elif [ "$CHECK_ONLY" = 1 ]; then
+    if [[ "$path" == /etc/systemd/system/* && "$SUDO_STATE" = no ]]; then
+      bad "needs administrator access to write $path"
+      todo "ask an administrator to install the BackendService unit configuration"
     else
-      pending "start $UNIT_NAME (after every check passes and Server/.env is written)"
+      pending "write $path"
+      info "↻ PENDING: setup will write $path"
     fi
-  elif [ "$PROBLEMS" -gt 0 ]; then
-    # Dependencies, base image, database, ports and data root all come first.
-    warn "not starting or restarting $UNIT_NAME: $PROBLEMS problem(s) above come first"
-  elif systemctl --user is-active --quiet "$UNIT_NAME"; then
-    systemctl --user restart "$UNIT_NAME"; info "restarted $UNIT_NAME to pick up changes"
-    ok "$UNIT_NAME running"
   else
-    fix "systemctl --user enable --now $UNIT_NAME" systemctl --user enable --now "$UNIT_NAME" && ok "$UNIT_NAME started" || true
+    fix "write $path" write_unit "$path" "$text" && ok "wrote $path" || true
   fi
-  if systemctl --user is-active --quiet "$UNIT_NAME"; then
-    healthy=0
-    if wait_for_health "$SCHEME://127.0.0.1:$PORT/api/health"; then healthy=1; fi
-    if [ "$healthy" = 1 ]; then ok "health check: $SCHEME://127.0.0.1:$PORT/api/health"; else
-      bad "service is not answering on port $PORT"
-      todo "$ME reads why: journalctl --user -u $UNIT_NAME -n 50"
+}
+
+setup_front() {
+  local path="/etc/systemd/system/$FRONT_UNIT" text
+  if { [ ! -e "$path" ] && ! systemctl cat "$FRONT_UNIT" >/dev/null 2>&1; } ||
+     grep -qxF '# Managed by multiusermgmt/init.sh' "$path" 2>/dev/null; then
+    if [ ! -f "$FRONT_DIR/server.py" ]; then
+      bad "BackendService source missing: $FRONT_DIR/server.py"
+      return 0
     fi
-    if curl -fsS --max-time 5 http://127.0.0.1:8443/api/health | grep -q '"ok"'; then
-      ok "ManagementConsole: http://127.0.0.1:8443"
-    else
-      bad "ManagementConsole is not answering on 127.0.0.1:8443"
+    if ! "$FRONT_DIR/.venv/bin/python" -c 'import uvicorn, fastapi, openai, longport, pyarrow' >/dev/null 2>&1; then
+      fix "create BackendService virtualenv and install requirements" install_front_venv || true
     fi
-    local public; public="$(env_value PUBLIC_BASE_URL)"
-    if [ "$healthy" = 1 ] && [[ "$public" == https://*"$FRONT_PREFIX" ]] && systemctl is-active --quiet "$FRONT_UNIT" 2>/dev/null; then
-      # Through BackendService on this host, whatever DNS says.
-      if grep -q '"ok"' <<<"$(curl -fsk --max-time 5 --connect-to ::127.0.0.1: "$public/api/health" 2>/dev/null || true)"; then
-        ok "through BackendService: $public/api/health"
+    if [ ! -f /etc/backend-service/backend.env ] && ! sudo -n test -f /etc/backend-service/backend.env 2>/dev/null; then
+      if [ "$CHECK_ONLY" = 1 ] && [ "$SUDO_STATE" != no ]; then
+        pending "verify or create private BackendService environment file"
+        info "↻ PENDING: setup will verify /etc/backend-service/backend.env with sudo"
       else
-        warn "BackendService does not forward $FRONT_PREFIX/ to this service: $public/api/health does not answer"
-        todo "an administrator deploys BackendService's server.py with the $FRONT_PREFIX proxy (AGENT_SERVICE_UPSTREAM=$SCHEME://127.0.0.1:$PORT) and runs: sudo systemctl restart $FRONT_UNIT"
+        fix --root "ensure private /etc/backend-service/backend.env exists" ensure_front_env || true
       fi
     fi
+    if text="$(front_unit)"; then
+      ensure_unit "$path" "$text"
+    elif [ "$CHECK_ONLY" = 1 ] && [ "$TLS_MODE" = off ]; then
+      pending "configure BackendService TLS and system unit"
+    else
+      bad "BackendService needs TLS certificate and key paths; check TLS_CERT_FILE and TLS_KEY_FILE"
+    fi
+  else
+    ok "existing $FRONT_UNIT preserved (including credentials and environment)"
+  fi
+  if [[ "$(env_value PUBLIC_BASE_URL)" == *"$FRONT_PREFIX" ]]; then
+    [[ "$PORT" =~ ^[0-9]{1,5}$ ]] || { bad "invalid upstream port"; return 0; }
+    ensure_unit "$path.d/50-multiusermgmt.conf" "[Service]
+Environment=AGENT_SERVICE_UPSTREAM=$SCHEME://127.0.0.1:$PORT"
+  fi
+}
+
+ensure_front_env() {
+  need_sudo || return 1
+  sudo sh -ec '
+    umask 077
+    mkdir -p /etc/backend-service
+    if [ ! -e /etc/backend-service/backend.env ]; then
+      set -C
+      token=$(openssl rand -hex 32)
+      printf "VALID_TOKEN=%s\n" "$token" > /etc/backend-service/backend.env
+    fi'
+}
+
+install_front_venv() {
+  python3 -m venv "$FRONT_DIR/.venv" &&
+    "$FRONT_DIR/.venv/bin/python" -m pip install -r "$FRONT_DIR/requirements.txt"
+}
+
+step_service() {
+  local unit="$1" url logs="journalctl --user" timeout=30
+  local -a scope=(--user) manager=(systemctl --user)
+  section "Service ($unit)"
+  if [ "$unit" = "$FRONT_UNIT" ]; then
+    if [ ! -f "$FRONT_DIR/server.py" ] && ! systemctl cat "$unit" >/dev/null 2>&1 &&
+       [[ "$(env_value PUBLIC_BASE_URL)" != *"$FRONT_PREFIX" ]]; then
+      info "Standalone deployment: no BackendService installed"
+      return 0
+    fi
+    scope=(); manager=(sudo systemctl); logs=journalctl
+    if [ "$CHECK_ONLY" = 0 ] && [ "$PROBLEMS" -gt 0 ]; then
+      warn "not configuring or restarting $unit: $PROBLEMS problem(s) above come first"
+      return 0
+    fi
+    setup_front
+  else
+    [ "$USER_MANAGER" = 1 ] || return 0
+    ensure_unit "$HOME/.config/systemd/user/$unit" "$(user_unit "$unit")"
+  fi
+  url="$(service_url "$unit")"
+  if [ "$CHECK_ONLY" = 1 ]; then
+    timeout=0
+    if ! systemctl "${scope[@]}" is-enabled --quiet "$unit" 2>/dev/null; then
+      pending "enable $unit"
+      info "↻ PENDING: $unit not enabled at boot"
+    fi
+    if ! systemctl "${scope[@]}" is-active --quiet "$unit"; then
+      if systemctl "${scope[@]}" is-failed --quiet "$unit"; then
+        bad "$unit failed"
+        todo "$logs -u $unit -n 50 --no-pager"
+      else
+        pending "start $unit"
+        info "↻ PENDING: $unit not running; cannot check $url"
+      fi
+      return 0
+    fi
+  elif [ "$PROBLEMS" -gt 0 ]; then
+    warn "not restarting $unit: $PROBLEMS problem(s) above come first"
+    return 0
+  elif ! "${manager[@]}" enable "$unit" || ! "${manager[@]}" restart "$unit"; then
+    bad "could not enable or restart $unit"
+    todo "$logs -u $unit -n 50 --no-pager"
+    return 0
+  fi
+  if service_healthy "$unit" "$url" "$timeout"; then
+    ok "$unit active; health check passed: $url"
+  else
+    bad "$unit unhealthy: $url"
+    todo "$logs -u $unit -n 50 --no-pager"
+    return 0
+  fi
+  if [ "$unit" = "$FRONT_UNIT" ] && [[ "$(env_value PUBLIC_BASE_URL)" == *"$FRONT_PREFIX" ]]; then
+    local target prefix
+    for target in "$UNIT_NAME" "$ADMIN_UNIT"; do
+      systemctl --user is-active --quiet "$target" || continue
+      prefix="$FRONT_PREFIX"
+      if [ "$target" = "$ADMIN_UNIT" ]; then prefix=/ManagementConsole; fi
+      if health_response "https://127.0.0.1:443$prefix/api/health"; then
+        ok "BackendService forwards $prefix/ to $target"
+      else
+        bad "BackendService proxy failed: $prefix/api/health"
+        todo "check $FRONT_UNIT upstream settings and $target"
+      fi
+    done
   fi
 }
 
@@ -1810,16 +1985,19 @@ cmd_enable_loop_quota() {
 }
 
 check_storage_service() {
-  local state
-  [ "$ROLE" = master ] && [ -f "$HOME/.config/systemd/user/$UNIT_NAME" ] || return 0
-  state="$(systemctl --user show -p SubState --value "$UNIT_NAME")" ||
-    die "cannot determine $UNIT_NAME state; check systemctl --user status $UNIT_NAME"
-  case "$state" in
-    dead|failed) return 0 ;;
-    auto-restart)
-      if [ "${1:-}" != recheck ]; then warn "$UNIT_NAME is retrying a failed start; quota setup will not manage it"; fi ;;
-    *) die "$UNIT_NAME is ${state:-unknown}; before changing storage run: systemctl --user stop $UNIT_NAME" ;;
-  esac
+  local state unit
+  [ "$ROLE" = master ] || return 0
+  for unit in "$UNIT_NAME" "$ADMIN_UNIT"; do
+    [ -f "$HOME/.config/systemd/user/$unit" ] || continue
+    state="$(systemctl --user show -p SubState --value "$unit")" ||
+      die "cannot determine $unit state; check systemctl --user status $unit"
+    case "$state" in
+      dead|failed) continue ;;
+      auto-restart)
+        if [ "${1:-}" != recheck ]; then warn "$unit is retrying a failed start; quota setup will not manage it"; fi ;;
+      *) die "$unit is ${state:-unknown}; before changing storage run: systemctl --user stop $UNIT_NAME $ADMIN_UNIT" ;;
+    esac
+  done
 }
 
 configure_loop() {
@@ -1945,13 +2123,15 @@ cmd_setup_master() {
   step_database
   step_write_env
   if [ "$CHECK_ONLY" = 1 ] || [ "$PROBLEMS" = 0 ]; then step_admin; fi
-  step_service
+  step_service "$UNIT_NAME"
+  step_service "$ADMIN_UNIT"
+  step_service "$FRONT_UNIT"
   step_slave_key
   if [ "$CHECK_ONLY" = 1 ]; then finish; fi
   listen_lines
   finish "master ready. Open $(env_value PUBLIC_BASE_URL)/ in a browser" \
     "${LISTEN_LINES[@]}" \
-    "Logs: journalctl --user -u $UNIT_NAME -f" \
+    "Logs: journalctl --user -u $UNIT_NAME -u $ADMIN_UNIT -f; journalctl -u $FRONT_UNIT -f" \
     "Hosts: (cd Server && .venv/bin/python hosts.py)    Agents and data: hosts.py --list-agents"
 }
 

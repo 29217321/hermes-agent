@@ -28,7 +28,7 @@ from podman.errors import NotFound
 from secretbox import SecretBox
 from agent_runtime import RuntimeUnavailable
 from config import ConfigError, Settings, load_settings
-from server import create_app
+from server import create_app, create_management_app
 
 FETCH = {"X-Requested-With": "fetch"}
 
@@ -1080,7 +1080,8 @@ def admin_client(env, monkeypatch):
     c = env.client
     assert c.get("/api/defaults").status_code == 404
     # Mount only in the test transport to emulate the HTTPS prefix on the same event loop.
-    c.app.router.routes.insert(0, Mount("/ManagementConsole", app=c.app.state.management))
+    console = create_management_app(env.settings, runtime=env.runtime)
+    c.app.router.routes.insert(0, Mount("/ManagementConsole", app=console))
     with monkeypatch.context() as setup:
         setup.setenv("DATABASE_URL", env.database_url)
         setup.setattr(management.sys, "stdin", SimpleNamespace(isatty=lambda: True))
@@ -1092,7 +1093,19 @@ def admin_client(env, monkeypatch):
         management.bootstrap()
         setup.setattr(management.getpass, "getpass", lambda prompt: pytest.fail("unexpected password reset"))
         management.bootstrap()
-    return c
+    with c.portal.wrap_async_context_manager(console.router.lifespan_context(console)):
+        yield c
+
+
+def test_management_shutdown_leaves_user_service_running(env):
+    c = env.client
+    console = create_management_app(env.settings, runtime=env.runtime)
+    with c.portal.wrap_async_context_manager(console.router.lifespan_context(console)):
+        assert console.state.pool is not c.app.state.pool
+        assert not hasattr(console.state, "terminals")
+    assert console.state.pool.closed
+    assert c.get("/api/health").json() == {"status": "ok"}
+    register_and_verify(env)
 
 
 def admin_login(c):

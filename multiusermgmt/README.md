@@ -63,8 +63,8 @@ cd ~/hermes-mum/multiusermgmt
 
 | 命令 | 在哪台主机运行 | 作用 | 修改什么 |
 |---|---|---|---|
-| `./init.sh --restart-service` | Master | 以服务用户重启 `hermes-mum.service`（已停止则启动），检查管理接口和服务状态；失败时返回非零退出码并提示查看日志 | 客户端连接短暂中断，不重新安装或改写配置，不重启 BackendService |
-| `./init.sh` | Master | 安装和配置 Master 缺少的部分并检查全部项目（包括询问 HTTPS 证书位置，见第 5 节）；全部通过后，最后一步写入 `Server/.env`，然后启动（或重启）Web 服务，并在结尾打印服务监听的地址和端口 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像（缺少时构建）、PostgreSQL 角色/库/表、`Server/.venv`、`Server/.env`、Agent 数据目录、端口 sysctl 与 ufw、证书的读取权限（ACL）与 certbot 续期 hook（`/etc/letsencrypt/renewal-hooks/deploy/50-hermes-mum-tls.sh`）、没有任何续期任务时的 `/etc/cron.d/hermes-mum-certbot-renew`、`hermes-mum.service`、`~/.ssh/hermes_nodes` |
+| `./init.sh --restart-service NAME` | Master | 只重启并验证指定的 `Multiusermgmt`、`ManagementConsole` 或 `BackendService`（已停止则启动） | 不改写配置或重启其他服务；前置服务使用 sudo。省略名称或名称无效返回 2 |
+| `./init.sh` | Master | 安装和配置 Master 缺少的部分并检查全部项目（包括询问 HTTPS 证书位置，见第 5 节）；写入 `Server/.env` 后依次启动（或重启）Web 服务，并在结尾打印服务监听的地址和端口 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像（缺少时构建）、PostgreSQL 角色/库/表、`Server/.venv`、`Server/.env`、Agent 数据目录、端口 sysctl 与 ufw、证书的读取权限（ACL）与 certbot 续期 hook（`/etc/letsencrypt/renewal-hooks/deploy/50-hermes-mum-tls.sh`）、没有任何续期任务时的 `/etc/cron.d/hermes-mum-certbot-renew`、`hermes-mum.service`、`management-console.service`、`backend-service.service`（前置部署）、`~/.ssh/hermes_nodes` |
 | `./init.sh --role slave --master-key '…' [--data-root DIR]` | 每台 Slave | 准备无 root Podman、基础镜像、数据目录和 Master 的 SSH 访问，打印要在 Master 上执行的 `--add-slave` 命令 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像、数据目录、`/etc/ssh/sshd_config.d/50-hermes-mum.conf`、ufw 的 SSH 规则、`~/.ssh/authorized_keys` |
 | `./init.sh --add-slave NAME URL [--data-root DIR] [--max-agents N]` | Master | 核对 Slave 主机指纹，经 SSH 隧道检查 Slave，加入主机清单 | `~/.ssh/known_hosts`、`Server/hosts.json`、`.env` 的 `AGENT_HOSTS_FILE`，重启服务 |
 | `./init.sh --set-hermes-dir DIR` | Master | 检查 DIR 是完整的 Hermes 安装后，让 Agent 使用它（默认 `~/.hermes/hermes-agent`，装在别处时在 `./init.sh` 之前运行） | `.env` 的 `HERMES_INSTALL_DIR`（`.env` 不存在时先创建），服务运行中时重启 |
@@ -94,7 +94,7 @@ cd ~/hermes-mum/multiusermgmt
 | 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和密码（留空则随机生成），创建或更新角色和库，执行 `sql/01_schema.sql` 并检查全部表。已有数据库可选择保留；仅在确认清空并沿用库名时删除库中所有数据及本机智能体容器。首次安装交互设置 Admin 密码 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
 | HTTPS 端口 | 仅当服务端口低于 1024 时（如 `TLS_MODE=acme` 的 80/443），允许普通用户绑定 |
-| 服务 | 写入用户级 systemd 单元 `hermes-mum.service`；所有检查（依赖、Podman 与基础镜像、Hermes、HTTPS 证书、数据库与表、端口、数据目录）都通过并写入 `.env` 后才启动（或重启），然后检查 `/api/health`，以及经 BackendService 访问的 `https://<域名>/AgentService/api/health`；成功后在结尾列出服务监听的地址和端口 |
+| 服务 | 分别检查用户级 `hermes-mum.service`、`management-console.service` 和系统级 `backend-service.service` 的配置、开机启动、运行状态和健康接口。普通安装配置并依次启动或重启服务；使用前置代理时还检查 `/AgentService/api/health` 和 `/ManagementConsole/api/health` |
 | Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；已有 Slave 时，用与 `--add-slave` 相同的方式重新检查每台主机（`hosts.py --probe-hosts`：无 root Podman、基础镜像、数据目录、Hermes 能否启动，以及版本是否与 Master 相同）；`--role slave` 与 `--add-slave` 见第 7 节 |
 
 每一项输出 ✓（正常）、!（提醒）、✗（问题）或（仅 `--check`）↻（留给 `./init.sh` 自行完成），最后汇总；有 ✗ 时退出码为 1。`./init.sh` 有任何 ✗ 时既不写入 `Server/.env`，也不启动服务。每个 ✗ 下面都有一行 `→ to fix:`，说明由谁（当前用户或管理员）运行哪条命令来修复、是否需要 sudo。例如 `--check` 报告缺少基础镜像时，提示运行 `./init.sh`（需要 sudo；也可以只运行 `./init.sh --build-base-image`）；`init.sh` 无法修复的（如系统版本、端口被占用），则说明需要手动做什么。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
@@ -103,7 +103,19 @@ cd ~/hermes-mum/multiusermgmt
 
 首次交互运行 `./init.sh` 时为 `Admin` 设置 10–256 位初始密码，数据库仅保存带随机盐的 scrypt 哈希。然后循环添加 OpenAI 兼容模型、选择默认模型并初始化容器和全局策略。密钥不回显。再次运行保留现有发布；`--check` 只检查，不创建账号或发布。微信和 QQ 按需手动配置。
 
-`hermes-mum.service` 用 `python server.py` 启动两个独立的 ASGI 应用。用户端保持原端口；管理端仅监听 `http://127.0.0.1:8443`，不在防火墙开放。更新并重启 BackendService 后访问 `https://cloudtools.ltd/ManagementConsole/`，由 443 终止 TLS、去除前缀并转发。域名与 `PUBLIC_BASE_URL` 同源。直接用 `uvicorn server:create_app` 只启动用户端。
+用户端和管理端分别运行在独立进程中，共用 `Server/.env` 和 PostgreSQL，各自维护连接池。只有用户端启动终端管理和容器后台任务。管理端仅监听 `http://127.0.0.1:8443`，不在防火墙开放。访问 `https://<域名或 IP>/ManagementConsole/` 时，由 BackendService 终止 TLS、去除前缀并转发，域名与 `PUBLIC_BASE_URL` 同源。
+
+首次部署先运行 `./init.sh` 创建单元。之后按需选择一个服务重启（名称不区分大小写，也接受下列 systemd 单元名）：
+
+```bash
+./init.sh --restart-service Multiusermgmt     # hermes-mum.service：按 TLS_MODE、PORT 检查 /api/health
+./init.sh --restart-service ManagementConsole # management-console.service：HTTP 8443 /api/health
+./init.sh --restart-service BackendService    # backend-service.service：HTTPS 443 首页返回 200
+```
+
+重启前置服务会短暂中断两个入口的代理连接，但不会重启后端进程。查看日志：`journalctl --user -u hermes-mum.service -u management-console.service`，前置服务用 `journalctl -u backend-service.service`。
+
+前置服务新装时先把源码和 `requirements.txt` 放在 `~/BackendService/`，选择共享证书模式。安装器创建独立 `.venv`，用当前用户运行系统级服务，仅授予绑定低端口的能力。若 `/etc/backend-service/backend.env` 不存在则生成私有文件及随机 `VALID_TOKEN`，其他业务凭据由管理员填写。已有自定义单元、环境文件和证书配置不覆盖；使用 `/AgentService` 时通过 `backend-service.service.d/50-multiusermgmt.conf` 设置 `AGENT_SERVICE_UPSTREAM`，不要在环境文件内重复覆盖该值。未部署前置服务且选择直连时不安装它。
 
 管理 PWA 位于 `ManagementConsole/`，接口在 `Server/management.py`。与用户端共用 PostgreSQL，但使用独立的 `admin_users`、`admin_sessions` 和 `platform_defaults` 表。登录会话 8 小时有效，连续 5 次密码错误锁定 15 分钟。退出使服务器端会话失效。离线只缓存静态界面，不缓存接口数据。
 
@@ -297,7 +309,7 @@ sudo repquota -P /srv/tanggou-agents
 
 重复执行 `./init.sh --enable-loop-quota` 时，通过 sudo 读取已有镜像容量并沿用已配置的用户额度（首次默认 50/5 GiB）。显式指定容量必须与原镜像一致，例如 `./init.sh --enable-loop-quota 40 8` 将 40 GiB 镜像的每用户额度调为 8 GiB，下次确保容器运行时应用，不批量调整正在运行的容器。不会重建已有镜像或自动扩容。启动时挂载失败不会阻止系统启动；恢复镜像并重新挂载后再启动服务。备份时要保证文件系统一致性，不要直接复制使用中的镜像作为唯一备份。
 
-`findmnt --verify` 可能提示镜像是普通文件；对于 Loop 挂载，`0 parse errors, 0 errors` 且仅有该警告不影响安装。`--enable-loop-quota` 和 `--enable-quota` 只配置存储、隔离服务和相关配置，不启停或检查 `hermes-mum.service` 的健康接口。Master 上管理服务正在运行时，先执行 `systemctl --user stop hermes-mum.service`。旧服务处于 `auto-restart` 时只提示，不接管重试。首次部署完成配额设置后运行 `./init.sh`，由完整初始化写入管理服务单元并启动。
+`findmnt --verify` 可能提示镜像是普通文件；对于 Loop 挂载，`0 parse errors, 0 errors` 且仅有该警告不影响安装。`--enable-loop-quota` 和 `--enable-quota` 只配置存储、隔离服务和相关配置，不启停业务服务或检查健康接口。Master 上用户端或管理端正在运行时，先执行 `systemctl --user stop hermes-mum.service management-console.service`。服务处于 `auto-restart` 时只提示，不接管重试。首次部署完成配额设置后运行 `./init.sh`，由完整初始化写入服务单元并启动。
 
 #### 方式 B：直接使用现有 ext4 分区
 

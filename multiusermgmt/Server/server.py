@@ -76,22 +76,44 @@ async def _check_schema(pool: AsyncConnectionPool) -> None:
                            "run ./init.sh (it offers to recreate them)")
 
 
+@asynccontextmanager
+async def _resources(app: FastAPI) -> AsyncIterator[None]:
+    settings = app.state.settings
+    pool = AsyncConnectionPool(settings.database_url, min_size=1, max_size=10, open=False,
+                               kwargs={"row_factory": dict_row}, name=app.title)
+    try:
+        await pool.open(wait=True, timeout=15)
+        await _check_schema(pool)
+        await policy.validate_startup(pool, app.state.secret_box, settings.public_base_url)
+        app.state.pool = pool
+        yield
+    finally:
+        await pool.close()
+        await asyncio.to_thread(app.state.runtime.close)
+
+
+def create_management_app(settings: Settings | None = None, *, runtime: AgentRuntime | None = None) -> FastAPI:
+    settings = settings or load_settings()
+    app = FastAPI(title="ManagementConsole", lifespan=_resources, openapi_url=None, docs_url=None, redoc_url=None)
+    app.state.settings = settings
+    app.state.runtime = runtime or PodmanRuntime(settings)
+    app.state.secret_box = SecretBox(settings.model_config_key)
+    management.configure_console(app)
+    return app
+
+
 def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None = None,
                http_client: httpx.AsyncClient | None = None, mailer: Mailer | None = None) -> FastAPI:
     settings = settings or load_settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        pool = AsyncConnectionPool(settings.database_url, min_size=1, max_size=10, open=False,
-                                   kwargs={"row_factory": dict_row}, name="multiusermgmt")
-        await pool.open(wait=True, timeout=15)
-        try:
-            await _check_schema(pool)
-            await policy.validate_startup(pool, app.state.secret_box, settings.public_base_url)
-        except BaseException:
-            await pool.close()
-            raise
-        app.state.pool = pool
+        async with _resources(app), user_tasks(app):
+            yield
+
+    @asynccontextmanager
+    async def user_tasks(app: FastAPI) -> AsyncIterator[None]:
+        pool = app.state.pool
         app.state.file_slots = asyncio.Semaphore(3)
         app.state.http = http_client or httpx.AsyncClient(timeout=10, follow_redirects=False)
         # In the background: stopping revived containers can take a while and must not delay start-up.
@@ -102,9 +124,7 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
         try:
             await agents_routes.fail_interrupted_provisioning(pool)
             app.state.terminals.start(pool)
-            listener = tls.management_listener(app.state.management) if app.state.listen_admin else contextlib.nullcontext()
-            async with listener:
-                yield
+            yield
         finally:
             await app.state.terminals.close()
             for task in background:
@@ -113,8 +133,6 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
                     await task
             if http_client is None:
                 await app.state.http.aclose()
-            await pool.close()
-            await asyncio.to_thread(app.state.runtime.close)
 
     app = FastAPI(title="Tang Gou Agent Platform", version="1.0.0", lifespan=lifespan,
                   docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url=None)
@@ -124,8 +142,6 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
     app.state.secret_box = SecretBox(settings.model_config_key)
     app.state.host_health = placement.HostHealth()
     app.state.console_tickets = console_routes.ConsoleTickets()
-    app.state.management = management.create_console(app)
-    app.state.listen_admin = False
     app.state.terminals = TerminalManager(app.state.runtime, prepare=lambda user_id, agent_id:
                                           agents_routes.apply_running_profile(app.state.pool, app.state.runtime,
                                                                              app.state.secret_box, user_id, agent_id))
@@ -176,7 +192,6 @@ def main() -> None:
     # proxy_headers: behind a reverse proxy the client address comes from X-Forwarded-For (trusted from localhost only).
     options = {"proxy_headers": True, "forwarded_allow_ips": "127.0.0.1"}
     app = create_app(settings)
-    app.state.listen_admin = True
     if settings.tls_mode == "off":
         uvicorn.run(app, host=settings.host, port=settings.port, **options)
     else:

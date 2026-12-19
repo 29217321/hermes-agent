@@ -1,4 +1,4 @@
-"""ManagementConsole's separate loopback ASGI app, sharing the platform's pool and Podman runtime."""
+"""ManagementConsole's loopback-only routes and interactive Admin bootstrap."""
 
 import asyncio
 import getpass
@@ -47,9 +47,8 @@ class Login(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
-def create_console(platform: FastAPI) -> FastAPI:
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
-    state = platform.state
+def configure_console(app: FastAPI) -> None:
+    state = app.state
     public = urlsplit(state.settings.public_base_url)
     origin = f"{public.scheme}://{public.netloc}"
     publishing = asyncio.Lock()
@@ -210,7 +209,6 @@ def create_console(platform: FastAPI) -> FastAPI:
 
     app.mount("/icons", StaticFiles(directory=ROOT / "Client" / "icons"))
     app.mount("/", StaticFiles(directory=ROOT / "ManagementConsole", html=True))
-    return app
 
 
 if __name__ == "__main__":
