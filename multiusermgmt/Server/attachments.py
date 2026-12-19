@@ -28,10 +28,14 @@ router = APIRouter(prefix="/api/agents/{agent_id}/attachments", tags=["attachmen
 logger = logging.getLogger(__name__)
 MB = 1024**2
 OFFICE = "application/vnd.openxmlformats-officedocument."
+MEDIA = {"avi": "video/x-msvideo", "mp3": "audio/mpeg", "mkv": "video/x-matroska",
+         "mp4": "video/mp4", "webm": "video/webm", "mov": "video/quicktime", "m4a": "audio/mp4",
+         "wav": "audio/wav", "flac": "audio/flac", "ogg": "audio/ogg", "aac": "audio/aac",
+         "m4v": "video/x-m4v", "flv": "video/x-flv", "mpg": "video/mpeg", "mpeg": "video/mpeg"}
 TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
          "txt": "text/plain", "md": "text/markdown", "log": "text/plain", "csv": "text/csv",
          "json": "application/json", "pdf": "application/pdf", "docx": OFFICE + "wordprocessingml.document",
-         "xlsx": OFFICE + "spreadsheetml.sheet", "pptx": OFFICE + "presentationml.presentation"}
+         "xlsx": OFFICE + "spreadsheetml.sheet", "pptx": OFFICE + "presentationml.presentation", **MEDIA}
 PUBLIC = "id,original_name,mime_type,size_bytes,status,created_at,expires_at"
 MARKER = re.compile(r"\[TG:([a-f0-9]{32})\]")
 
@@ -66,7 +70,30 @@ async def transfer(runtime, agent, action, name, data=b""):
         raise api_error(503, "file_unavailable", "智能体文件操作失败，请检查文件和运行环境") from exc
 
 
+def media_header(data, ext):
+    """Check the container signature without decoding untrusted streams."""
+    if len(data) < 12:
+        return False
+    if ext in ("avi", "wav"):
+        return data[:4] in (b"RIFF", b"RF64") and data[8:12] == (b"AVI " if ext == "avi" else b"WAVE")
+    if ext in ("mkv", "webm"):
+        return data.startswith(b"\x1a\x45\xdf\xa3")
+    if ext in ("mp4", "mov", "m4a", "m4v"):
+        return data[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free")
+    if ext in ("mpg", "mpeg"):
+        return data.startswith((b"\x00\x00\x01\xba", b"\x00\x00\x01\xb3", b"\x47\x40"))
+    if ext == "mp3":
+        return data.startswith(b"ID3") or (data[0] == 0xff and (data[1] & 0xfe) in (0xfa, 0xf2, 0xe2))
+    if ext == "aac":
+        return data.startswith((b"ID3", b"ADIF")) or (data[0] == 0xff and (data[1] & 0xf6) == 0xf0)
+    return data.startswith({"flac": b"fLaC", "ogg": b"OggS", "flv": b"FLV"}[ext])
+
+
 def parse(data, ext):
+    if ext in MEDIA:
+        if not media_header(data, ext):
+            raise api_error(422, "invalid_file", "音视频文件头与格式不符")
+        return "音视频原件，请使用可用的媒体工具处理，不要推测文件内容。"
     try:
         worker = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("document_reader.py")), ext],
                                 input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12,

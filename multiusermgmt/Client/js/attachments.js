@@ -1,34 +1,45 @@
 import { api } from './api.js';
-import { confirmDialog, dialogHeader, h, formatTime } from './dom.js';
+import { confirmDialog, h, formatTime } from './dom.js';
 
 const button = (text, onClick) => h('button', { class: 'btn btn-small', type: 'button', onClick }, text);
-const size = bytes => `${Math.ceil(bytes / 1024)} KiB`;
+const size = bytes => bytes < 1024 ** 2 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1024 ** 2).toFixed(2)} MB`;
 const labels = { ready: '未发送', attached: '已发送', generated: '智能体生成' };
 
 export function attachments(agent, element, latest, send, notice) {
   const path = `api/agents/${agent.id}/attachments`;
   const tray = h('div', { class: 'file-tray', hidden: true });
-  const list = h('div', { role: 'tabpanel', id: 'file-list' });
-  const error = h('p', { role: 'alert' });
-  const picker = h('input', { type: 'file', multiple: true, hidden: true });
-  const camera = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
-  const fileTitle = '上传与下载';
-  const tabs = ['上传', '下载'].map((text, index) => h('button', {
-    class: 'tab', type: 'button', role: 'tab', id: `file-tab-${index}`, 'aria-controls': list.id,
-    onClick: () => select(index),
-    onKeyDown: event => {
+  const dialog = document.querySelector('#file-dialog').content.firstElementChild.cloneNode(true);
+  const content = dialog.querySelector('.file-content');
+  const error = content.querySelector('[role=alert]');
+  const pickers = content.querySelector('.file-pickers');
+  const [picker, camera] = pickers.querySelectorAll('input');
+  const [choose, photo] = pickers.querySelectorAll('button');
+  choose.onclick = () => picker.click();
+  photo.onclick = () => camera.click();
+  photo.hidden = !(navigator.userAgentData?.mobile ?? /Android.+Mobile|iPhone|iPod/i.test(navigator.userAgent));
+  dialog.querySelector('.dialog-close').onclick = () => dialog.close();
+  const hint = content.querySelector('.file-limits');
+  const countLabel = content.querySelector('h4 span');
+  const panels = content.querySelectorAll('[role=tabpanel]');
+  panels[1].querySelector('span').textContent = `/opt/data/profiles/${agent.profile}/exports/`;
+  const tabs = dialog.querySelectorAll('[role=tab]');
+  tabs.forEach((tab, index) => {
+    tab.onclick = () => select(index);
+    tab.onkeydown = event => {
       if (['ArrowLeft', 'ArrowRight'].includes(event.key)) {
         event.preventDefault();
         tabs[1 - index].focus();
         tabs[1 - index].click();
       }
-    },
-  }, text));
-  const content = h('div', { class: 'file-content' }, error, list, picker, camera);
-  const dialog = h('dialog', { class: 'confirm-dialog file-panel', 'aria-label': fileTitle },
-    dialogHeader(fileTitle), h('div', { class: 'tabs', role: 'tablist', 'aria-label': fileTitle }, tabs), content);
+    };
+  });
+  let uploadInfo;
   let request = 0;
-  dialog.addEventListener('close', () => { request++; });
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return;
+    request++;
+    uploadInfo = null;
+  });
   const drafts = new Set();
   let writable = false;
   let pending = false;
@@ -69,7 +80,7 @@ export function attachments(agent, element, latest, send, notice) {
     if (!files.length || pending || !writable) return;
     const version = epoch;
     try {
-      const { limits, vision, extensions } = await api(path);
+      const { limits, vision, extensions } = await (uploadInfo ?? api(path));
       if (version !== epoch || pending) return;
       if (!limits.enabled) throw new Error('平台未开启附件功能');
       if (drafts.size + files.length > limits.count) throw new Error(`每条消息最多 ${limits.count} 个附件`);
@@ -128,63 +139,71 @@ export function attachments(agent, element, latest, send, notice) {
     tabs.forEach((tab, i) => {
       tab.setAttribute('aria-selected', String(i === index));
       tab.tabIndex = i === index ? 0 : -1;
+      panels[i].hidden = i !== index;
     });
-    list.setAttribute('aria-labelledby', tabs[index].id);
+    const rows = panels[index].querySelector('.file-rows');
     content.scrollTop = 0;
     error.textContent = '';
-    list.textContent = '加载中…';
+    rows.textContent = '加载中…';
+    if (!index) {
+      countLabel.textContent = '';
+      pickers.hidden = !writable || pending;
+      hint.textContent = !writable ? '当前窗口只读' : pending ? '正在发送附件…' : '正在读取上传限制…';
+      uploadInfo = api(path);
+    }
     try {
-      const data = await api(index ? `${path}/exports` : path);
+      const data = await (index ? api(`${path}/exports`) : uploadInfo);
       if (version !== request) return;
-      list.replaceChildren();
-      if (index) showDownloads(data);
-      else showUploads(data);
+      rows.replaceChildren();
+      if (index) showDownloads(data, rows);
+      else showUploads(data, rows);
     } catch (e) {
       if (version !== request) return;
-      list.replaceChildren();
+      rows.replaceChildren();
+      if (!index) {
+        hint.textContent = '';
+        uploadInfo = null;
+      }
       report(e);
     }
   }
-  function showDownloads(names) {
-    const rows = h('div', { class: 'file-rows file-exports' });
-    list.append(h('p', {}, `默认生成目录：/opt/data/profiles/${agent.profile}/exports/`), rows);
+  function showDownloads(names, rows) {
     if (!names.length) rows.textContent = '暂无生成文件';
     for (const name of names) {
       rows.append(h('div', { class: 'file-history' }, h('strong', { title: name }, name),
         action('下载', () => download(`exports/download?name=${encodeURIComponent(name)}`, name.split('/').pop()))));
     }
   }
-  function showUploads(data) {
+  function showUploads(data, rows) {
     const canAdd = data.limits.enabled && writable && !pending;
     picker.accept = data.extensions.map(ext => `.${ext}`).join(',');
+    pickers.hidden = !canAdd;
     if (canAdd) {
-      list.append(button('选取图片或文件', () => picker.click()));
-      if (navigator.userAgentData?.mobile ?? /Android.+Mobile|iPhone|iPod/i.test(navigator.userAgent)) {
-        list.append(button('拍照', () => camera.click()));
-      }
       const { count, images_mb: images, files_mb: files } = data.limits;
-      const limit = images === files ? `单文件小于${files}M` : `图片小于${images}M，文档小于${files}M`;
-      list.append(h('small', {}, `提醒：每次最多上传${count}个文件，${limit}，仅限${data.extensions.join('/')}.`),
-        h('small', {}, data.vision ? '单次发送图片合计不超过30M。' : '当前模型不支持图片，请先切换模型。'));
+      const limit = images === files ? `每个文件小于 ${files} MB` : `每张图片小于 ${images} MB，每个音视频或文档小于 ${files} MB`;
+      hint.textContent = `每次最多 ${count} 个附件，${limit}。` +
+        (data.vision ? '单次发送图片合计不超过 30 MB。' : '当前模型不支持图片，请先切换模型。');
     } else {
-      list.append(h('small', {}, !data.limits.enabled ? '平台未开启附件功能' : pending ? '正在发送附件…' : '当前窗口只读'));
+      hint.textContent = !data.limits.enabled ? '平台未开启附件功能' : pending ? '正在发送附件…' : '当前窗口只读';
     }
-    const rows = h('div', { class: 'file-rows' });
-    list.append(h('h4', {}, `历史附件（${data.items.length}）`), rows);
+    countLabel.textContent = `（${data.items.length}）`;
     if (!data.items.length) rows.textContent = '暂无历史附件';
     for (const file of data.items) {
       const draft = [...drafts].find(d => d.id === file.id);
-      const info = `${labels[file.status]} · ${size(file.size_bytes)} · ${formatTime(file.expires_at)} 到期`;
-      const row = h('div', { class: 'file-history' }, h('strong', { title: `${file.original_name} · ${info}` }, file.original_name),
-        action('下载', () => download(file.id, file.original_name)));
-      if (writable && !pending) row.append(action('删除', async () => {
+      const actions = h('div', { class: 'file-actions' }, action('下载', () => download(file.id, file.original_name)));
+      const row = h('div', { class: 'file-history' },
+        h('strong', { title: `${file.original_name} · ${labels[file.status]}` }, file.original_name),
+        h('span', {}, size(file.size_bytes)),
+        h('time', { datetime: file.created_at }, `上传 ${formatTime(file.created_at)}`),
+        h('time', { datetime: file.expires_at }, `过期 ${formatTime(file.expires_at)}`), actions);
+      if (writable && !pending) actions.append(action('删除', async () => {
         if (!await confirmDialog({ title: '删除附件', body: `确认删除「${file.original_name}」？`, confirmLabel: '删除' })) return;
         if (draft) await remove(draft);
         else await api(`${path}/${file.id}`, { method: 'DELETE' });
         if (dialog.open && tabs[0].tabIndex === 0) await select(0);
       }));
       if (canAdd && !draft && file.current_session && file.status === 'ready') {
-        row.append(action('加入', () => {
+        actions.append(action('加入', () => {
           if (drafts.size >= data.limits.count) throw new Error('已达附件数量限制');
           const item = card(file.original_name, file.size_bytes);
           item.id = file.id;
@@ -195,7 +214,7 @@ export function attachments(agent, element, latest, send, notice) {
       rows.append(row);
     }
   }
-  const files = button(fileTitle, () => {
+  const files = button(dialog.querySelector('h2').textContent, () => {
     select(0);
     dialog.showModal();
   });

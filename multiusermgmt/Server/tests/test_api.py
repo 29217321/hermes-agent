@@ -411,6 +411,8 @@ def test_attachment_policy_and_expiry(env, admin_client):
 
 
 def test_console_attachments(env, admin_client, monkeypatch):
+    import wave
+
     from PIL import Image
 
     c, auth = env.client, register_and_verify(env)
@@ -429,6 +431,14 @@ def test_console_attachments(env, admin_client, monkeypatch):
         return c.post(url, files={"file": (name, data)}, headers=auth)
 
     assert upload("bad.png", b"text").status_code == 422
+    assert upload("bad.mp4", b"not a media file").status_code == 422
+    sound = io.BytesIO()
+    with wave.open(sound, "wb") as wav:
+        wav.setparams((1, 1, 8000, 0, "NONE", ""))
+        wav.writeframes(b"\x80" * 800)
+    audio = upload("voice.WAV", sound.getvalue()).json()
+    assert audio["mime_type"] == "audio/wav"
+    assert c.get(url + "/" + audio["id"], headers=auth).content == sound.getvalue()
     assert upload("bad.webp", b"text").json()["detail"]["code"] == "bad_filename"
     assert upload("large.txt", b"x" * (20 * 1024**2)).status_code == 413
     assert upload("../test.txt", b"text").status_code == 422
@@ -443,37 +453,44 @@ def test_console_attachments(env, admin_client, monkeypatch):
     ticket = c.post(base + "/console/ticket", headers=auth).json()["ticket"]
     with c.websocket_connect(base + "/console/terminal?ticket=" + ticket, headers={"origin": "https://testserver"}) as ws:
         _read_until(ws, lambda out, ev: {"type": "readonly", "active": False} in ev)
-        for selected, expected in [(ids * 2, "rejected"), (ids, "submitted"), (ids, "rejected")]:
+        for selected, expected in [(ids * 2, "rejected"), ([audio["id"]], "submitted"),
+                                   (ids, "submitted"), (ids, "rejected")]:
             ws.send_json({"type": "attachments", "attachment_ids": selected})
             _, events = _read_until(ws, lambda out, ev: ev)
             assert events[0]["type"] == expected, events
 
     async def send(request, **kwargs):
         parts = json.loads(request.content)["messages"][0]["content"]
-        assert sum(p["type"] == "image_url" for p in parts) == 2
-        assert any("visible in relay" in p.get("text", "") for p in parts)
+        if "voice.WAV" in parts[0]["text"]:
+            assert any("voice.WAV" in p.get("text", "") and "/attachments/" in p["text"] for p in parts)
+        else:
+            assert sum(p["type"] == "image_url" for p in parts) == 2
+            assert any("visible in relay" in p.get("text", "") for p in parts)
         return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=b"data: [DONE]\n\n")
 
     monkeypatch.setattr(env.http, "send", send)
     received = env.runtime.terminals[0].received
     wait_until(lambda: received.endswith(b"\x1b[201~\r"))
-    submitted = received.decode().removeprefix("\x1b[200~").removesuffix("\x1b[201~\r")
+    media, submitted = [turn.removeprefix("\x1b[200~") for turn in received.decode().split("\x1b[201~\r") if turn]
+    assert "voice.WAV" in media
     assert "visible in relay" not in submitted and "note.txt" in submitted
     body = {"model": profile["MUM_MODEL_NAME"], "stream": True,
             "messages": [{"role": "user", "content": submitted}]}
     headers = {"Authorization": "Bearer " + profile["MUM_MODEL_TOKEN"]}
+    assert c.post("/api/relay/v1/chat/completions", headers=headers,
+                  json={**body, "messages": [{"role": "user", "content": media}]}).status_code == 200
     assert c.post("/api/relay/v1/chat/completions", headers=headers, json=body).status_code == 200
     assert c.post(base + "/console/new-session", headers=auth).status_code == 200
     assert c.post("/api/relay/v1/chat/completions", headers=headers, json=body).status_code == 422
     assert c.delete(url + "/" + ids[0], headers=auth).status_code == 204
-    assert len(env.runtime.files) == 2
+    assert len(env.runtime.files) == 3
     assert c.get(url + "/exports", headers=auth).json() == ["report.txt", "图表/plot.svg"]
     direct = url + "/exports/download"
     assert c.get(direct, params={"name": "../config.yaml"}, headers=auth).status_code == 422
     assert c.get(direct, params={"name": "report.txt"}, headers=other).status_code == 404
     response = c.get(direct, params={"name": "图表/plot.svg"}, headers=auth)
     assert response.content == b"report" and "plot.svg" in response.headers["Content-Disposition"]
-    assert len(env.runtime.files) == 2
+    assert len(env.runtime.files) == 3
     assert c.post(url + "?export=../config.yaml", headers=auth).status_code == 422
     result = c.post(url + "?export=report.txt", headers=auth).json()
     assert result["status"] == "generated"

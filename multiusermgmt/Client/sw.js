@@ -3,7 +3,7 @@
 // Paths are relative to this script, so the app works at the site root or under a prefix such as
 // /AgentService/ (behind BackendService).
 const CACHE_PREFIX = 'hermes-mum-shell-';
-const CACHE = `${CACHE_PREFIX}v18`;
+const CACHE = `${CACHE_PREFIX}v19`;
 const API_PREFIX = new URL('api/', self.location).pathname;
 const SHELL = [
   './',
@@ -53,7 +53,8 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
-  if (request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith(API_PREFIX)) {
+  if (request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith(API_PREFIX)
+      || url.pathname === '/AgentService/AgentConnectorDownload') {
     return;
   }
   // Network first, so a deploy reaches users on their next load; the cache keeps the app opening offline.

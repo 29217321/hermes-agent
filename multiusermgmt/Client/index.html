@@ -23,6 +23,37 @@
   <div id="app" class="boot" aria-busy="true">
     <p class="boot-text">正在加载…</p>
   </div>
+  <template id="file-dialog">
+    <dialog class="confirm-dialog file-panel" aria-labelledby="file-title">
+      <div class="dialog-head">
+        <h2 id="file-title">上传与下载</h2>
+        <button class="dialog-close" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="tabs" role="tablist" aria-label="上传与下载">
+        <button class="tab" role="tab" id="file-upload" aria-controls="upload-panel" aria-selected="true">上传</button>
+        <button class="tab" role="tab" id="file-download" aria-controls="download-panel" aria-selected="false" tabindex="-1">下载</button>
+      </div>
+      <div class="file-content">
+        <p role="alert"></p>
+        <section role="tabpanel" id="upload-panel" aria-labelledby="file-upload">
+          <div class="file-pickers">
+            <button class="btn btn-small" type="button">选取图片、音视频或文件</button>
+            <input type="file" multiple hidden accept=".png,.jpg,.jpeg,.txt,.md,.log,.csv,.json,.pdf,.docx,.xlsx,.pptx,.avi,.mp3,.mkv,.mp4,.webm,.mov,.m4a,.wav,.flac,.ogg,.aac,.m4v,.flv,.mpg,.mpeg">
+            <button class="btn btn-small" type="button" hidden>拍照</button>
+            <input type="file" accept="image/*" capture="environment" hidden>
+          </div>
+          <small class="file-limits" role="status"></small>
+          <small>图片：PNG、JPG、JPEG。音视频：AVI、MP3、MKV、MP4、WEBM、MOV、M4A、WAV、FLAC、OGG、AAC、M4V、FLV、MPG、MPEG。文档：TXT、MD、LOG、CSV、JSON、PDF、DOCX、XLSX、PPTX。</small>
+          <h4>历史附件<span></span></h4>
+          <div class="file-rows"></div>
+        </section>
+        <section role="tabpanel" id="download-panel" aria-labelledby="file-download" hidden>
+          <p>默认生成目录：<span></span></p>
+          <div class="file-rows file-exports"></div>
+        </section>
+      </div>
+    </dialog>
+  </template>
   <dialog id="agent-config" class="confirm-dialog config-dialog" aria-labelledby="config-dialog-title">
     <div class="config-form">
       <div class="dialog-head">
@@ -30,22 +61,21 @@
         <button class="dialog-close" type="button" data-close aria-label="关闭" title="关闭">×</button>
       </div>
       <div class="tabs" role="tablist" aria-label="配置项">
-        <button class="tab" role="tab" id="config-tab-connectors" aria-controls="config-panel-connectors" aria-selected="true">连接器</button>
-        <button class="tab" role="tab" id="config-tab-model" aria-controls="config-panel-model" aria-selected="false" tabindex="-1">模型选择</button>
+        <button class="tab" role="tab" id="config-tab-model" aria-controls="config-panel-model" aria-selected="true">模型配置</button>
+        <button class="tab" role="tab" id="config-tab-connectors" aria-controls="config-panel-connectors" aria-selected="false" tabindex="-1">连接器</button>
         <button class="tab" role="tab" id="config-tab-identity" aria-controls="config-panel-identity" aria-selected="false" tabindex="-1">身份与性格</button>
         <button class="tab" role="tab" id="config-tab-tasks" aria-controls="config-panel-tasks" aria-selected="false" tabindex="-1">任务与工具</button>
         <button class="tab" role="tab" id="config-tab-memory" aria-controls="config-panel-memory" aria-selected="false" tabindex="-1">记忆与上下文</button>
         <button class="tab" role="tab" id="config-tab-console" aria-controls="config-panel-console" aria-selected="false" tabindex="-1">控制台窗口</button>
       </div>
       <div class="tab-panels">
-        <section class="tab-panel" role="tabpanel" id="config-panel-connectors" aria-labelledby="config-tab-connectors">
-          <p class="dialog-note">连接器让智能体为你使用你的电脑、网盘和邮箱。凭据加密保存，页面不会再显示；智能体只在你要求时使用它们，改动外部数据前会先向你确认。保存后从下一个话题起智能体会自动知道，当前话题中也可以直接告诉它使用哪个连接器。</p>
+        <section class="tab-panel" role="tabpanel" id="config-panel-connectors" aria-labelledby="config-tab-connectors" hidden>
           <p class="form-status" role="status" hidden></p>
           <div class="connector-list">
             <details class="connector-group">
               <summary><span class="connector-title">连接本地电脑</span><span class="connector-badge"></span></summary>
               <form class="connector-form" data-kind="local_pc" autocomplete="off" spellcheck="false" inert>
-                <p class="field-hint">让智能体通过 SSH 登录你的电脑，查看文件、运行命令。你的电脑需要开启 SSH 服务，并且能从互联网访问（有公网地址，或用路由器端口映射、frp 等内网穿透）。建议为智能体单独建一个权限受限的账户。</p>
+                <p class="field-hint">让云端智能体通过安全传输通道访问你本地电脑，查看文件、执行命令等。你的本地电脑需要先<a href="/AgentService/AgentConnectorDownload" download="AgentConnector.zip">下载并安装“云狗连接器”</a>，并且访问互联网登录云狗服务。</p>
                 <label class="field"><span class="field-label">电脑地址 *</span>
                   <input name="host" maxlength="500" required>
                   <span class="field-hint">公网 IP 或域名，例如 home.example.com</span>
@@ -128,7 +158,7 @@
             </details>
           </div>
         </section>
-        <section class="tab-panel" role="tabpanel" id="config-panel-model" aria-labelledby="config-tab-model" hidden>
+        <section class="tab-panel" role="tabpanel" id="config-panel-model" aria-labelledby="config-tab-model">
           <form class="model-form" inert>
             <p class="dialog-note">跟随平台默认时，管理员更换默认模型后会自动切换。保存后将开始新话题，保留记忆和对话记录。</p>
             <div class="model-fields">
@@ -141,14 +171,13 @@
         </section>
         <section class="tab-panel" role="tabpanel" id="config-panel-identity" aria-labelledby="config-tab-identity" hidden>
           <form class="model-form" data-settings autocomplete="off" inert>
-            <p class="dialog-note">只保存此页配置。留空或选择跟随默认可恢复默认值，平台设置的限制始终有效。</p>
             <label class="field"><span class="field-label">身份设定（SOUL.md）</span>
-              <textarea name="soul" rows="7" maxlength="20000" placeholder="例如：你是一位耐心的老师，请用中文和生活中的例子解释概念。"></textarea>
-              <span class="field-hint">描述角色、目标和交流方式，最多 20000 个字符。</span>
+              <textarea name="soul" rows="7" maxlength="20000" placeholder="例如：你是我的旅行顾问，负责规划行程、比较交通方案，并控制每日预算。"></textarea>
+              <span class="field-hint">描述角色、职责和目标，最多 20000 个字符。</span>
             </label>
             <label class="field"><span class="field-label">性格</span>
-              <input name="display.personality" maxlength="40" placeholder="留空跟随默认">
-              <span class="field-hint">内置或 personalities 中定义的性格名称，如 concise、teacher</span>
+              <input name="display.personality" maxlength="40" placeholder="例如：concise（简洁）或 teacher（耐心讲解）">
+              <span class="field-hint">身份设定决定智能体是谁、做什么；性格调整它怎样回答。填写性格名称，留空跟随默认。</span>
             </label>
             <label class="field field-check"><input type="checkbox" name="new_session">保存后立即开始新话题，否则下个话题生效</label>
             <p class="form-status" role="status" hidden></p>
@@ -157,7 +186,6 @@
         </section>
         <section class="tab-panel" role="tabpanel" id="config-panel-tasks" aria-labelledby="config-tab-tasks" hidden>
           <form class="model-form" data-settings autocomplete="off" inert>
-            <p class="dialog-note">只保存此页配置。留空或选择跟随默认可恢复默认值，平台设置的限制始终有效。</p>
             <label class="field"><span class="field-label">单次任务最多轮数</span>
               <input name="agent.max_turns" type="number" min="1" max="500" placeholder="留空跟随默认">
               <span class="field-hint">每条指令最多调用工具的轮数；留空使用平台上限（1～500）</span>
@@ -171,12 +199,18 @@
             </label>
             <fieldset class="tool-choices">
               <legend>禁用的工具集</legend>
-              <span class="field-hint">智能体不能使用的工具集</span>
+              <span class="field-hint">勾选后禁用对应工具集。未勾选不代表平台或模型已启用。</span>
               <div>
-                <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="web">联网</label>
-                <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="search">搜索</label>
+                <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="web">网页搜索与提取</label>
+                <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="x_search">X 平台搜索</label>
                 <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="vision">图像理解</label>
                 <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="image_gen">图像生成</label>
+                <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="video">视频分析</label>
+                <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="video_gen">视频生成</label>
+                <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="computer_use">电脑操作</label>
+                <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="connections">远程连接</label>
+                <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="clarify">澄清提问</label>
+                <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="kanban">任务看板</label>
                 <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="browser">浏览器</label>
                 <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="terminal">终端</label>
                 <label class="field field-check"><input type="checkbox" name="agent.disabled_toolsets" value="file">文件</label>
@@ -204,7 +238,6 @@
         </section>
         <section class="tab-panel" role="tabpanel" id="config-panel-memory" aria-labelledby="config-tab-memory" hidden>
           <form class="model-form" data-settings autocomplete="off" inert>
-            <p class="dialog-note">只保存此页配置。留空或选择跟随默认可恢复默认值，平台设置的限制始终有效。</p>
             <label class="field"><span class="field-label">长期记忆</span>
               <select name="memory.memory_enabled" data-bool><option value="">跟随默认</option><option value="true">开启</option><option value="false">关闭</option></select>
               <span class="field-hint">智能体是否记住跨对话的信息</span>
@@ -227,8 +260,9 @@
           </form>
         </section>
         <section class="tab-panel" role="tabpanel" id="config-panel-console" aria-labelledby="config-tab-console" hidden>
-          <label class="field field-check"><input type="checkbox" name="follow">自动跟随最新输出（向上滚动时暂停）</label>
-          <p class="field-hint">此偏好按智能体保存在本浏览器。</p>
+          <label class="field field-check"><input type="checkbox" name="follow">自动滚动到控制台最新输出</label>
+          <p class="field-hint">勾选后自动跟随新输出，向上滚动时暂停，回到底部后继续。不勾选时保留当前阅读位置，需手动滚动查看新输出。</p>
+          <p class="field-hint">此偏好设置按智能体保存在本浏览器客户端。</p>
           <p class="form-status" role="status" hidden></p>
         </section>
       </div>

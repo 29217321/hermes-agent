@@ -68,7 +68,7 @@ export function renderAgentConsole(pane, agentId) {
   const heading = h('h1', {}, '智能体');
   const badgeSlot = h('span', {});
   const meta = h('div', { class: 'agent-meta console-properties', id: 'agent-properties', hidden: true });
-  const properties = h('button', { class: 'btn btn-ghost btn-small', type: 'button',
+  const properties = h('button', { class: 'badge badge-running', type: 'button',
     'aria-controls': meta.id, 'aria-expanded': 'false' }, '属性 +');
   properties.addEventListener('click', () => {
     meta.hidden = !meta.hidden;
@@ -203,7 +203,7 @@ export function renderAgentConsole(pane, agentId) {
     current = agent;
     heading.textContent = agent.name;
     showActions(agent);
-    meta.textContent = `${modelSummaryText(agent)} * 智能体运行环境：${agent.container_name} * 配置方案：${agent.profile}`;
+    meta.textContent = `${modelSummaryText(agent)}　·　智能体运行环境：${agent.container_name}　·　配置方案：${agent.profile}`;
     if (agent.status === 'creating') {
       setStatus(status, '智能体正在创建，完成后会自动打开交互窗口…', 'info');
       await sleep(2000);

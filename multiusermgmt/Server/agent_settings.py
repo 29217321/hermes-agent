@@ -27,9 +27,10 @@ from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 
 SOUL_MAX_CHARS = 20_000
-# Toolsets a user may switch off (agent.disabled_toolsets); names from toolsets.TOOLSETS.
-TOOLSET_CHOICES = ("web", "search", "vision", "image_gen", "browser", "terminal", "file", "code_execution",
-                   "skills", "memory", "session_search", "cronjob", "delegation", "todo", "tts")
+# Visible CONFIGURABLE_TOOLSETS with a registered toolset in tools/toolsets.py.
+TOOLSET_CHOICES = ("web", "browser", "terminal", "file", "code_execution", "vision", "video", "image_gen",
+                   "video_gen", "x_search", "tts", "skills", "todo", "kanban", "memory", "session_search",
+                   "connections", "clarify", "delegation", "cronjob", "computer_use")
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
 _TIMEZONE = re.compile(r"[A-Za-z0-9_+/-]{1,64}")
 
@@ -52,11 +53,11 @@ SETTINGS: tuple[SettingSpec, ...] = (
                 "支持推理的模型思考的深度；不设置为模型默认",
                 choices=("minimal", "low", "medium", "high", "xhigh")),
     SettingSpec("agent.disabled_toolsets", "list", "禁用的工具集",
-                "智能体不能使用的工具集", choices=TOOLSET_CHOICES),
+                "勾选后禁用对应工具集。未勾选不代表平台或模型已启用。", choices=TOOLSET_CHOICES),
     SettingSpec("agent.gateway_timeout", "int", "空闲超时（秒）",
                 "智能体完全空闲多久后结束当前任务；0 为不限制", minimum=0, maximum=86_400),
     SettingSpec("display.personality", "name", "性格",
-                "内置或 personalities 中定义的性格名称，如 concise、teacher"),
+                "身份设定定义角色和职责，性格调整回答风格。填写性格名称，如 concise（简洁）或 teacher（耐心讲解）。"),
     SettingSpec("memory.memory_enabled", "bool", "长期记忆", "智能体是否记住跨对话的信息"),
     SettingSpec("memory.user_profile_enabled", "bool", "用户画像", "智能体是否维护对你的了解（偏好、习惯）"),
     SettingSpec("compression.enabled", "bool", "上下文压缩", "对话过长时自动压缩早期内容"),

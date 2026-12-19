@@ -21,8 +21,9 @@ export function formatMoney(cents, currency = 'CNY') {
   return new Intl.NumberFormat('zh-CN', { style: 'currency', currency }).format(cents / 100);
 }
 
+const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 export function formatTime(iso) {
-  return new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(iso));
+  return dateTime.format(new Date(iso));
 }
 
 // Terminal colour and cursor sequences are noise in an HTML log.

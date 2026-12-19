@@ -93,7 +93,7 @@ export async function openAgentConfigDialog(agent, { onSessionChange, onConsoleP
       const result = await api(`${path}/model`, { method: 'PUT', body: { selected_model_id } });
       onSessionChange?.();
       return result;
-    }, '模型选择已保存。');
+    }, '模型配置已保存。');
   });
   load(`${path}/settings`, settings, (saved) => bindSettings(settings, `${path}/settings`, saved, onSessionChange, signal));
   return new Promise((resolve) => {

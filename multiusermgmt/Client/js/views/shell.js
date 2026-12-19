@@ -41,6 +41,8 @@ function agentSubmenu(currentId) {
   return { element: list, dispose: () => window.removeEventListener(AGENTS_CHANGED, load) };
 }
 
+let collapsed = false;
+
 export function renderShell(root, route) {
   const view = pickView(route);
   const submenu = agentSubmenu(view.agentId);
@@ -52,7 +54,7 @@ export function renderShell(root, route) {
     navigate('/login');
   });
 
-  const menu = h('nav', { class: 'sidebar', 'aria-label': '功能菜单' },
+  const menu = h('nav', { class: 'sidebar', id: 'main-menu', 'aria-label': '功能菜单' },
     h('ul', {}, MENU.map((item) => h('li', {},
       h('a', {
         href: `#/app/${item.key}`, class: `menu-item${view.menu === item.key ? ' active' : ''}`,
@@ -61,6 +63,15 @@ export function renderShell(root, route) {
         h('span', { class: 'menu-label' }, item.label), h('span', { class: 'menu-short' }, item.short)),
       item.key === 'agents' ? submenu.element : null))));
 
+  const toggle = h('button', { class: 'menu-toggle', type: 'button', 'aria-controls': menu.id });
+  function setCollapsed(value) {
+    collapsed = menu.hidden = value;
+    toggle.title = value ? '展开菜单' : '收起菜单';
+    toggle.setAttribute('aria-label', toggle.title);
+    toggle.setAttribute('aria-expanded', String(!value));
+  }
+  toggle.onclick = () => setCollapsed(!collapsed);
+  setCollapsed(collapsed);
   root.replaceChildren(h('div', { class: 'shell' },
     h('header', { class: 'topbar' },
       h('a', { class: 'topbar-brand', href: '#/app/agents', 'aria-label': 'Tang Gou（唐狗）您的云端智能体' },
@@ -69,9 +80,11 @@ export function renderShell(root, route) {
           h('span', { class: 'brand-sub' }, '您的云端智能体'))),
       h('div', { class: 'topbar-actions' },
         installButton(),
-        h('span', { class: 'user-chip', title: session.user?.email ?? '' }, session.user?.display_name ?? ''),
+        h('a', { class: 'user-chip', href: '#/app/account', title: '账户信息' },
+          session.user?.display_name || session.user?.email || '账户信息'),
         logout)),
     menu,
+    toggle,
     pane));
   const disposeView = view.render(pane);
   return () => {

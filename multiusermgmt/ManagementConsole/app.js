@@ -22,9 +22,11 @@ const defaultModel = fields.default_model_id;
 const runtimeFields = ["memory_mb", "cpus", "pids", "timeout"];
 const storageFields = ["images_mb", "files_mb", "agent_mb", "user_mb", "draft_hours", "keep_days"];
 const toolsets = {
-  web: "联网", search: "搜索", vision: "图像理解", image_gen: "图像生成", browser: "浏览器",
-  terminal: "终端", file: "文件", code_execution: "代码执行", skills: "技能", memory: "记忆",
-  session_search: "会话搜索", cronjob: "定时任务", delegation: "任务委派", todo: "待办事项", tts: "语音合成"
+  web: "网页搜索与提取", browser: "浏览器", terminal: "终端", file: "文件", code_execution: "代码执行",
+  vision: "图像理解", video: "视频分析", image_gen: "图像生成", video_gen: "视频生成", x_search: "X 平台搜索",
+  tts: "语音合成", skills: "技能", todo: "待办事项", kanban: "任务看板", memory: "记忆",
+  session_search: "会话搜索", connections: "远程连接", clarify: "澄清提问", delegation: "任务委派",
+  cronjob: "定时任务", computer_use: "电脑操作"
 };
 let published;
 

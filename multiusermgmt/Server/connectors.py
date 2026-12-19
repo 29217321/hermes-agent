@@ -57,8 +57,8 @@ _USER = r"[A-Za-z0-9._-][A-Za-z0-9._@-]{0,63}"
 
 KINDS: dict[str, Kind] = {k.key: k for k in (
     Kind("local_pc", "连接本地电脑",
-         "让智能体通过 SSH 登录你的电脑，在上面查看文件、运行命令。你的电脑需要开启 SSH 服务，并且能从互联网访问"
-         "（有公网地址，或用路由器端口映射、frp 等内网穿透）。建议为智能体单独建一个权限受限的账户。",
+         "让云端智能体通过安全传输通道访问你本地电脑，查看文件、执行命令等。"
+         "你的本地电脑需要先下载并安装“云狗连接器”，并且访问互联网登录云狗服务。",
          (Field("host", "电脑地址", required=True, pattern=_HOST, hint="公网 IP 或域名，例如 home.example.com"),
           Field("port", "SSH 端口", "number", required=True, default=22),
           Field("username", "登录用户名", required=True, pattern=_USER),

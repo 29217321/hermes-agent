@@ -37,7 +37,7 @@ FastAPI + uvicorn (Server/server.py)，内置 HTTPS 与 Let's Encrypt 自动证�
 | `Server/policy.py`、`policy_setup.py`、`relay.py`、`secretbox.py` | 平台策略、首次引导、模型请求转发和凭据加密 |
 | `Server/agent_settings.py` | 每个 Agent 可调整的 Hermes 运行参数（白名单、类型校验）和身份设定 SOUL.md，以及交给容器的方式 |
 | `Server/connectors.py`、`connector_routes.py` | 连接器（本地电脑、百度网盘、QQ邮箱）：表单定义、校验、加密保存，写入智能体的 profile；交互窗口偏好 |
-| `Client/js/views/agent-config.js` | “配置智能体”对话框：连接器、模型选择、分类设置及控制台窗口 |
+| `Client/js/views/agent-config.js` | “配置智能体”对话框：模型配置、连接器、分类设置及控制台窗口 |
 | `Server/sql/` | 建库脚本 `00_create_database.sql`，表结构 `01_schema.sql`（可重复执行；没有升级脚本：表结构变化后清空数据库重建） |
 | `Server/tests/` | 后端测试：使用真实 PostgreSQL，Podman、SMTP、微信和 QQ 接口用替身代替 |
 | `Client/` | 无需构建的 HTML5 + JavaScript 模块、样式、PWA 清单、Service Worker 和图标 |
@@ -557,13 +557,14 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 
 **历史记录与配额。** Hermes 在剩余空间不足 2 GiB 时会询问是否自动清理历史。2 GiB 配额下少量写入即可触发，显示值可能仍为 2.0 GB。新建 Profile 时通过 Hermes CLI 设置 `sessions.auto_prune=false`，保留历史、不再询问，后续同步不覆盖用户选择。已有 Profile 在提示处输入 `n` 即可。此设置不会增加可用空间，真正接近配额时仍需清理文件。
 
-**上传与下载。** 在「上传」选取图片或文件，手机也可以拍照。先处理终端中未提交的文字，上传完成后点「发送附件」。历史附件支持下载、删除和重新加入本次对话未发送的附件，超过 5 行滚动。删除不会撤回已发给模型的内容。
+**上传与下载。** 弹窗和选取控件预置在 `Client/index.html`，打开即可选择图片、音视频或文档，手机也可以拍照。上传限制和历史记录异步读取。先处理终端中未提交的文字，上传完成后点「发送附件」。历史附件显示大小、上传时间和过期时间，窄屏按文件分组；支持下载、删除和重新加入本次对话未发送的附件，超过 5 行滚动。删除不会撤回已发给模型的内容。
 
 每次打开「下载」自动扫描当前智能体的 `/opt/data/profiles/<profile>/exports/` 及子目录，超过 3 行滚动。可直接下载普通文件（单文件最多 40 MiB，不跟随符号链接，不读取多重硬链接），不另存附件副本。原生 Console 从此目录启动，新 Profile 的 `terminal.cwd` 也设为此目录；工具或用户指定其他路径时，需让智能体将交付文件另存到此目录。点击状态旁的「属性」可查看模型、运行环境和配置方案。
 
 - **上传格式：** PNG、JPG、JPEG（静态、最多 2000 万像素，仅支持图像理解的模型可发送）；UTF-8 的 TXT、MD、CSV、JSON、LOG；有文字层的 PDF、DOCX、XLSX、PPTX。使用常规文件名（字母、汉字、数字、空格、下划线、短横线、括号、点）。不做 OCR，不运行宏，不支持加密文件、旧式 Office 二进制文件。文档解析在独立进程运行，Linux 限制为 512 MiB 地址空间、8 秒 CPU、12 秒总时长。
 - **存储：** 按新版 `Server/sql/01_schema.sql` 初始化，`init.sh` 安装 `Server/requirements.txt`。数据库 `agent_attachments` 只保存元数据，通过 `agents` 确定归属。原件在 Profile 的 `attachments/` 下使用 UUID 命名。通过相应主机的 Podman API 和无网络的临时容器传输，无需 Master 挂载 Slave 文件系统；使用预装模式的只读 Python 环境，独立镜像须有 `python3`。拒绝符号链接，读取时限制普通文件、单一硬链接，复核托管附件 SHA-256。同一用户的多个 Profile 仍共享容器身份。
-- **管理后台 → 附件与存储管理：** 默认开启，每条最多 5 个，图片和文档单文件均小于 20 MiB，可调低。智能体 500 MiB、用户 2048 MiB。单次发送图片合计最多 30 MiB，每用户最多 2000 个托管文件。未发送默认 24 小时、已发送及已导入 30 天。每 15 分钟回收过期文件及中断上传的预留；主机不可用时重试。仅统计托管文件，不是工作区磁盘配额。
+- **音视频：** 支持 AVI、MP3、MKV、MP4、WebM、MOV、M4A、WAV、FLAC、OGG、AAC、M4V、FLV、MPG、MPEG。校验扩展名和文件头，不做完整解码或自动转写。发送时提供智能体内的原件路径，不把二进制当成文档或图片；实际分析能力取决于可用的媒体工具。
+- **管理后台 → 附件与存储管理：** 默认开启，每条最多 5 个，图片、文档和音视频单文件均小于 20 MiB，可调低。文档和音视频共用非图片限制。智能体 500 MiB、用户 2048 MiB。单次发送图片合计最多 30 MiB，每用户最多 2000 个托管文件。未发送默认 24 小时、已发送及已导入 30 天。每 15 分钟回收过期文件及中断上传的预留；主机不可用时重试。仅统计托管文件，不是工作区磁盘配额。
 - **网页 / 桌面 API：** 在站点服务前缀下用 Bearer 访问 `/api/agents/{id}/attachments`：`GET` 返回 `items`、`limits`、`vision`、`extensions` 和生成目录；`POST` 用 multipart 字段 `file` 一次上传一个文件，返回含 `id` 的元数据；`GET /exports` 列出生成文件，`GET /exports/download?name=<编码后的相对路径>` 直接下载，`POST ?export=<编码后的文件名>` 导入顶层附件；`GET /{file_id}` 下载、`DELETE /{file_id}` 删除。
 - **提交与推理：** WebSocket 发送 `{"type":"attachments","attachment_ids":["UUID1","UUID2"]}`，`submitted` 只表示已交给终端，不代表模型已回答。仅同智能体、当前话题、就绪且未过期的文件可提交一次。Hermes 看到文件名及 `[TG:…]` 引用；平台 Relay 在最新用户消息中校验并展开引用，多图按顺序发送为独立 `image_url`，每份文档最多提取 12000 字符，附原件路径供工具读取。历史消息不反复展开。展开内容占用真实上游上下文和流量，终端本地预估可能偏低。请勿上传敏感信息。
 
@@ -577,7 +578,7 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 
 - **关闭页面、刷新、断网都不影响任务：** 断开的只是浏览器到本服务的 WebSocket，终端里的程序继续运行，已提交的任务一直执行到结束。服务端缓存最近 1 MB 的终端输出；重新附着时先收到 `attached`，再收到这段缓存（页面先清屏再回放，所以不会重复），然后是实时输出。同一个智能体最多同时打开 3 个窗口，它们看到同一个终端；跟不上输出（积压超过 4 MB）的窗口会被断开，重连后重新回放。
 - **终端何时结束：** 暂停、删除智能体时；修改模型配置、点击"开始新话题"或保存设置时带 `"new_session": true` 时（结束后立即在新的会话标题 `web-console-<n>` 上重新启动，已附着的窗口收到 `reset` 并清屏）；没有窗口附着且 6 小时没有输出时；本服务停止时。程序自己退出时，窗口收到 `exited`，下一次输入会重新启动它。重新启动的程序按标题继续同一个 Hermes 会话。
-- **终端尺寸和输入：** 第一个窗口可输入、提交附件及通过 FitAddon 发送 `resize`。其他窗口只读，收到 `readonly` 通知；当前窗口断开后由下一窗口自动接管。自动跟随偏好只保存在本地浏览器。
+- **终端尺寸和输入：** 点击顶部用户名可进入账户信息。点击侧栏分界处的小三角可收起或展开菜单（手机在顶部操作），终端随可用空间重新适配。第一个窗口可输入、提交附件及通过 FitAddon 发送 `resize`。其他窗口只读，收到 `readonly` 通知；当前窗口断开后由下一窗口自动接管。自动跟随偏好只保存在本地浏览器。
 - **权限边界：** Hermes 的 `/` 命令和 `!` Shell 可操作该用户的整个容器。不同用户由容器隔离，同一用户的多个 Profile 不是安全边界。每 15 秒复核登录会话和容器隔离。
 - **暂停智能体**关闭控制台并暂停该智能体和定时任务，保留历史和配置。若该用户没有其他运行中的智能体，容器也会停止。网页不提供 Ctrl+C 按钮，因为 Hermes 会根据终端状态执行不同操作。
   - 终端里的 `EDITOR`、`VISUAL` 为 `/bin/false`，编辑器（可以执行 shell 命令）打不开。程序退出后不会留下 shell。
@@ -602,9 +603,9 @@ hermes -p <profile> chat -Q --continue=web-console --create-if-missing --query=<
   |---|---|---|
   | `agent.max_turns` | 整数 1–平台上限 | 单次任务最多调用工具的轮数 |
   | `agent.reasoning_effort` | `minimal`/`low`/`medium`/`high`/`xhigh` | 推理强度 |
-  | `agent.disabled_toolsets` | 列表 | 禁用的工具集，如 `web`、`browser`、`terminal` |
+  | `agent.disabled_toolsets` | 列表 | 禁用的工具集，如 `web`、`browser`、`terminal`。选项取自 Hermes `tools/toolsets.py` 中可见且已注册的可配置工具集；不表示平台已启用 |
   | `agent.gateway_timeout` | 整数（秒） | 空闲超时，0 为不限制 |
-  | `display.personality` | 名称 | 性格 |
+  | `display.personality` | 名称 | 回答风格，如 `concise`（简洁）、`teacher`（耐心讲解）；角色和职责写在 `SOUL.md` |
   | `memory.memory_enabled`、`memory.user_profile_enabled` | 布尔 | 长期记忆、用户画像 |
   | `compression.enabled`、`compression.threshold` | 布尔、0.1–0.95 | 上下文压缩 |
   | `timezone` | IANA 时区 | 如 `Asia/Shanghai` |
@@ -625,7 +626,7 @@ hermes -p <profile> chat -Q --continue=web-console --create-if-missing --query=<
 
 数据目录在宿主机上，不会随容器消失；平台不做自动备份，需要时请备份 `AGENT_DATA_ROOT`。
 
-**连接器（配置智能体 → 连接器）：** 让智能体使用用户的电脑、网盘和邮箱。每种连接器是一个表单（`Server/connectors.py` 的 `KINDS`）：
+**连接器（配置智能体 → 连接器）：** 前置服务的 `GET /AgentService/AgentConnectorDownload` 从该服务运行用户的 `~/clientdownload/AgentConnector.zip` 提供云狗连接器安装包，文件未发布时返回 404。部署时只放置可公开下载的安装包，确保服务用户可读。下载入口不改变现有 SSH 连接方式。每种连接器是一个表单（`Server/connectors.py` 的 `KINDS`）：
 
 | 连接器 | 填写 | 智能体如何使用 |
 |---|---|---|
