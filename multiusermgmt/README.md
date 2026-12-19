@@ -91,6 +91,7 @@ cd ~/hermes-mum/multiusermgmt
 | 步骤 | 内容 |
 |---|---|
 | 系统 | Ubuntu 24.04 及以上、systemd 为 1 号进程且版本 ≥ 249、cgroup v2 |
+| BackendService 依赖 | 分别检查虚拟环境、pip 安装和 Python 模块导入。若安装成功但导入失败，查看最后验证的模块和错误信息；可用 `~/BackendService/.venv/bin/python -I -m pip check` 检查依赖冲突。`./init.sh --check` 只检查，不安装。 |
 | 软件包 | 缺少时用 apt 安装：podman、uidmap、slirp4netns、passt、catatonit、dbus-user-session、python3、curl，Master 另装 postgresql、python3-venv、python3-pip、git、openssh-client、acl、openssl（Slave 另装 openssh-server）；并检查 Python ≥ 3.11、Podman ≥ 4.4、PostgreSQL ≥ 13。本服务只用到 PostgreSQL 核心功能（`gen_random_uuid`、advisory lock），不需要 `postgresql-contrib` |
 | Agent 基础镜像 | 在本机构建 `localhost/hermes-agent-base:24.04`（见第 3a 节），不从任何镜像仓库拉取，并写入 `AGENT_BASE_IMAGE` |
 | 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（以当前生效的控制器为准，见第 3 节） |

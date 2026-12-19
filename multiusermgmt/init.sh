@@ -1705,10 +1705,19 @@ ensure_unit() {
 }
 
 front_venv_ready() {
-  "$FRONT_DIR/.venv/bin/python" -c 'import uvicorn, fastapi, pydantic, aiofiles, multipart, openai, httpx, websockets, longport, numpy, pandas, pyarrow' >/dev/null 2>&1
+  "$FRONT_DIR/.venv/bin/python" -I -c '
+from importlib import import_module
+import sys
+
+for name in ("uvicorn", "fastapi", "pydantic", "aiofiles", "multipart", "openai",
+             "httpx", "websockets", "longport", "numpy", "pandas", "pyarrow"):
+    print(f"    正在验证 BackendService 模块：{name}", file=sys.stderr)
+    import_module(name)
+'
 }
 
 step_front_dependencies() {
+  local diagnostic
   section "BackendService 运行依赖"
   FRONT_ENABLED=1
   FRONT_MANAGED=1
@@ -1726,12 +1735,18 @@ step_front_dependencies() {
   elif [ ! -f "$FRONT_DIR/server.py" ] || [ ! -f "$FRONT_DIR/requirements.txt" ]; then
     bad "未找到 BackendService 源码或依赖清单：$FRONT_DIR"
     todo "请将 server.py 和 requirements.txt 等项目文件部署到 $FRONT_DIR"
-  elif front_venv_ready; then
+  elif [ ! -x "$FRONT_DIR/.venv/bin/python" ]; then
+    install_front_venv
+  elif diagnostic="$(front_venv_ready 2>&1)"; then
     ok "BackendService 虚拟环境和依赖可用：$FRONT_DIR/.venv"
-  elif fix "创建 BackendService 虚拟环境并安装依赖" install_front_venv; then
-    ok "BackendService 依赖安装完成"
-  elif [ "$CHECK_ONLY" = 1 ]; then
-    info "↻ 待配置：安装 BackendService 的 Python 依赖"
+  else
+    info "BackendService 依赖导入检查未通过（退出码 $?）"
+    if [ "$CHECK_ONLY" = 0 ]; then
+      install_front_venv
+      return 0
+    fi
+    printf '%s\n' "$diagnostic" >&2
+    pending "修复 BackendService 的 Python 依赖"
   fi
 }
 
@@ -1776,9 +1791,18 @@ ensure_front_env() {
 }
 
 install_front_venv() {
-  python3 -m venv "$FRONT_DIR/.venv" &&
-    "$FRONT_DIR/.venv/bin/python" -m pip install -r "$FRONT_DIR/requirements.txt" &&
-    front_venv_ready
+  local python="$FRONT_DIR/.venv/bin/python" rc
+  if [ ! -x "$python" ]; then
+    fix "创建 BackendService 虚拟环境" python3 -m venv "$FRONT_DIR/.venv" || return 0
+  fi
+  fix "安装 BackendService 的 Python 依赖" "$python" -m pip install -q -r "$FRONT_DIR/requirements.txt" || return 0
+  if front_venv_ready; then
+    ok "BackendService 依赖安装及导入验证通过"
+  else
+    rc=$?
+    bad "BackendService 依赖已安装，但 Python 导入验证失败（退出码 $rc）"
+    todo "请查看上方最后验证的模块及错误信息，并运行 $python -I -m pip check 检查依赖冲突"
+  fi
 }
 
 configure_unit() {
