@@ -79,6 +79,7 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
   background: var(--neutral); color: var(--muted); white-space: nowrap;
 }
 .badge-running { background: var(--success-bg); color: var(--success); }
+:is(.agent-card-head, .console-title) .badge-running { background: #ffe58a; color: #603b10; }
 .badge-creating { background: var(--warning-bg); color: var(--warning); }
 .badge-failed, .badge-missing { background: var(--danger-bg); color: var(--danger); }
 .badge-paused, .badge-exited { background: var(--neutral); color: var(--muted); }
@@ -190,7 +191,7 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .submenu-item.active { background: var(--tint); color: var(--brand-2); font-weight: 600; }
 .submenu-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .submenu-dot { flex: none; width: .5rem; height: .5rem; border-radius: 50%; background: #907869; }
-.dot-running { background: var(--success); }
+.dot-running { background: #ffcb32; box-shadow: inset 0 0 0 1px #a56806; }
 .dot-creating, .dot-deleting { background: var(--accent); }
 .dot-failed { background: var(--danger); }
 
