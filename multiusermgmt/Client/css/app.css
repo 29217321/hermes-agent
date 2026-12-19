@@ -136,7 +136,7 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .topbar-brand img { flex: none; }
 .brand-text { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: .15rem; min-width: 0; line-height: 1.2; }
 .brand-name { white-space: nowrap; }
-.brand-sub { font-size: .9rem; color: var(--brand-2); font-weight: 600; text-wrap: balance; }
+.brand-sub { text-wrap: balance; }
 .topbar-actions { display: flex; align-items: center; gap: .6rem; min-width: 0; }
 .topbar-actions .btn { white-space: nowrap; flex: none; }
 .user-chip { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: .92rem; }
@@ -411,9 +411,7 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
   .menu-toggle { grid-area: top; width: 2.5rem; height: 2.5rem; margin-top: env(safe-area-inset-top); border: 0; }
   .menu-toggle::before { transform: rotate(90deg); margin: 0; }
   .menu-toggle[aria-expanded=false]::before { transform: rotate(-90deg); margin: 0; }
-  .brand-text { flex-direction: column; align-items: flex-start; gap: .2rem; }
-  .brand-name { font-size: .92rem; }
-  .brand-sub { font-size: .74rem; }
+  .brand-text { flex-direction: column; align-items: flex-start; gap: .2rem; font-size: .92rem; }
   .sidebar { padding: .4rem; overflow-x: auto; }
   .sidebar ul { grid-auto-flow: column; grid-auto-columns: 1fr; }
   .sidebar .submenu { display: none; }
