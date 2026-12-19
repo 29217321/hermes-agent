@@ -1709,8 +1709,8 @@ front_venv_ready() {
 from importlib import import_module
 import sys
 
-for name in ("uvicorn", "fastapi", "pydantic", "aiofiles", "multipart", "openai",
-             "httpx", "websockets", "longport", "numpy", "pandas", "pyarrow"):
+for name in ("uvicorn", "fastapi", "pydantic", "aiofiles", "multipart", "httpx",
+             "websockets.asyncio.client"):
     print(f"    正在验证 BackendService 模块：{name}", file=sys.stderr)
     import_module(name)
 '
@@ -1732,9 +1732,9 @@ step_front_dependencies() {
   fi
   if [ "$FRONT_MANAGED" = 0 ] && [ "$(systemctl show -p WorkingDirectory --value "$FRONT_UNIT")" != "$FRONT_DIR" ]; then
     info "前置服务使用自定义工作目录，保留其运行环境，稍后验证服务状态和 HTTPS"
-  elif [ ! -f "$FRONT_DIR/server.py" ] || [ ! -f "$FRONT_DIR/requirements.txt" ]; then
+  elif [ ! -f "$FRONT_DIR/server.py" ] || [ ! -f "$FRONT_DIR/requirements-tanggou.txt" ]; then
     bad "未找到 BackendService 源码或依赖清单：$FRONT_DIR"
-    todo "请将 server.py 和 requirements.txt 等项目文件部署到 $FRONT_DIR"
+    todo "请将 server.py 和 requirements-tanggou.txt 等项目文件部署到 $FRONT_DIR"
   elif [ ! -x "$FRONT_DIR/.venv/bin/python" ]; then
     install_front_venv
   elif diagnostic="$(front_venv_ready 2>&1)"; then
@@ -1795,7 +1795,7 @@ install_front_venv() {
   if [ ! -x "$python" ]; then
     fix "创建 BackendService 虚拟环境" python3 -m venv "$FRONT_DIR/.venv" || return 0
   fi
-  fix "安装 BackendService 的 Python 依赖" "$python" -m pip install -q -r "$FRONT_DIR/requirements.txt" || return 0
+  fix "安装 BackendService 唐狗网站和代理依赖" "$python" -m pip install -q -r "$FRONT_DIR/requirements-tanggou.txt" || return 0
   if front_venv_ready; then
     ok "BackendService 依赖安装及导入验证通过"
   else
