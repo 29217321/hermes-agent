@@ -16,14 +16,31 @@ const CLOSE_REASONS = {
   4503: '与智能体的连接中断，正在重新连接…',
 };
 const FINAL_CLOSE = new Set([4403, 4409, 4412]);
+const THEMES = {
+  dark: {
+    background: '#0b1716', foreground: '#d8efe7', cursor: '#79e2bc', cursorAccent: '#0b1716',
+    selectionBackground: '#30584f', black: '#152522', red: '#ff9085', green: '#79e2bc',
+    yellow: '#ffd07b', blue: '#8dbaff', magenta: '#daa6ff', cyan: '#72d9ec', white: '#d8efe7',
+  },
+  light: {
+    background: '#fafcfb', foreground: '#18332d', cursor: '#00634f', cursorAccent: '#ffffff',
+    selectionBackground: '#bce6db', black: '#162b26', red: '#b42318', green: '#00634f',
+    yellow: '#895100', blue: '#174ea6', magenta: '#85349c', cyan: '#006476', white: '#465c56',
+    brightBlack: '#596d68', brightRed: '#ca302a', brightGreen: '#007452', brightYellow: '#975c00',
+    brightBlue: '#215fc2', brightMagenta: '#903ab0', brightCyan: '#007284', brightWhite: '#344e47',
+  },
+};
 
 export function consolePrefs(agent) {
   try {
-    return { follow: localStorage.getItem(`console:${agent.id}:follow`) !== 'off' };
+    return {
+      follow: localStorage.getItem(`console:${agent.id}:follow`) !== 'off',
+      theme: localStorage.getItem(`console:${agent.id}:theme`) === 'light' ? 'light' : 'dark',
+    };
   } catch (error) {
     if (error.name !== 'SecurityError') throw error;
     console.warn('浏览器已禁用本地存储，无法读取控制台偏好。');
-    return { follow: true };
+    return { follow: true, theme: 'dark' };
   }
 }
 
@@ -58,9 +75,15 @@ export function createTerminal(agent, { paused = false } = {}) {
       h('span', { class: 'term-title' }, agent.name), newChat, state),
     screen, notice);
   const files = attachments(agent, element, latest, sendJson, showNotice);
+  function applyFrameTheme() {
+    element.dataset.theme = prefs.theme;
+    element.style.setProperty('--term-bg', THEMES[prefs.theme].background);
+  }
+  applyFrameTheme();
   const term = new Terminal({
     disableStdin: true, cursorBlink: true, altClickMovesCursor: false,
-    scrollback: 10000, convertEol: false, allowProposedApi: false, minimumContrastRatio: 1,
+    scrollback: 10000, convertEol: false, allowProposedApi: false, minimumContrastRatio: 4.5,
+    theme: THEMES[prefs.theme],
     fontSize: mobile.matches ? 13 : 14,
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", "Microsoft YaHei Mono", monospace',
   });
@@ -250,10 +273,20 @@ export function createTerminal(agent, { paused = false } = {}) {
     url.searchParams.set('ticket', ticket);
     url.searchParams.set('cols', term.cols);
     url.searchParams.set('rows', term.rows);
+    const initialTheme = prefs.theme;
+    url.searchParams.set('theme', initialTheme);
     ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
+    ws.addEventListener('open', ({ target }) => {
+      if (target === ws && prefs.theme !== initialTheme) sendTheme();
+    });
     ws.addEventListener('message', onMessage);
     ws.addEventListener('close', onClose);
+  }
+
+  function sendTheme() {
+    // Read-only viewers also keep their own preference for a future handover.
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'theme', theme: prefs.theme }));
   }
 
   async function startNewSession() {
@@ -297,8 +330,14 @@ export function createTerminal(agent, { paused = false } = {}) {
     element,
     lock,
     setPrefs: (next) => {
+      const changed = next.theme !== prefs.theme;
+      if (next.follow && !prefs.follow) term.scrollToBottom();
       prefs = next;
-      if (prefs.follow) term.scrollToBottom();
+      if (changed) {
+        applyFrameTheme();
+        term.options.theme = THEMES[prefs.theme];
+        sendTheme();
+      }
     },
     dispose: () => {
       files.reset();

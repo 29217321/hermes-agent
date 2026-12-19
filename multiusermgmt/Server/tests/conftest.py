@@ -182,11 +182,12 @@ class FakeRuntime:
     def check_native_console(self, host, container_name, user_id, *, verify_only=False):
         return "100:42"
 
-    def open_terminal(self, host, container_name, argv, cols, rows, *, profile):
+    def open_terminal(self, host, container_name, argv, cols, rows, *, profile, light):
         self._reach(host)
         assert self.containers[container_name].state == "running"
         ours, theirs = socket.socketpair()
         program = FakeTerminalProgram(theirs, argv)
+        program.light = light
         program.start()
         self.terminals.append(program)
         exec_id = f"exec-{len(self.terminals)}"

@@ -57,6 +57,7 @@ class Viewer:
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     backlog: int = 0
     close_code: int | None = None
+    light: bool = False
 
     def send(self, item: bytes | dict) -> bool:
         if isinstance(item, bytes):
@@ -157,7 +158,7 @@ class TerminalManager:
                 restarted = not session.running
                 if restarted:
                     try:
-                        await self._start(session)
+                        await self._start(session, viewer)
                     except BaseException:
                         if not session.viewers:
                             self._sessions.pop(agent_id, None)
@@ -201,7 +202,7 @@ class TerminalManager:
             if not session.owns_input(viewer):
                 raise InputRejected("当前窗口没有终端输入权。")
             if not session.running:
-                await self._start(session)
+                await self._start(session, viewer)
                 session.broadcast({"type": "attached", "restarted": True, "cols": session.cols, "rows": session.rows})
                 for other in session.viewers:
                     other.send({"type": "readonly", "active": not session.owns_input(other)})
@@ -235,7 +236,7 @@ class TerminalManager:
             if restart and session.viewers:
                 session.broadcast({"type": "reset"})
                 try:
-                    await self._start(session)
+                    await self._start(session, session.viewers[0])
                 except (AgentNotRunning, RuntimeUnavailable):
                     logger.warning("restarting the console of %s failed", agent_id, exc_info=True)
                     self._close_viewers(session, 4503, reason)
@@ -256,7 +257,7 @@ class TerminalManager:
             viewer.close(code, {"type": "closed", "reason": reason})
         session.viewers.clear()
 
-    async def _start(self, session: TerminalSession) -> None:
+    async def _start(self, session: TerminalSession, viewer: Viewer) -> None:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """SELECT a.user_id, a.status, a.profile, a.console_session, c.host, c.container_name
@@ -278,7 +279,8 @@ class TerminalManager:
         session.container_name, session.user_id = row["container_name"], row["user_id"]
         exec_id, sock = await run_in_threadpool(
             self._runtime.open_terminal, row["host"], row["container_name"],
-            terminal_command(row["profile"], row["console_session"]), session.cols, session.rows, profile=row["profile"])
+            terminal_command(row["profile"], row["console_session"]), session.cols, session.rows,
+            profile=row["profile"], light=viewer.light)
         sock.setblocking(False)
         reader, writer = await asyncio.open_connection(sock=sock)
         session.generation = row["console_session"]

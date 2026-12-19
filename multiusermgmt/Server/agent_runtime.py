@@ -397,7 +397,7 @@ class AgentRuntime(Protocol):
     def resume(self, host: str, container_name: str) -> None: ...
     def exec_stream(self, host: str, container_name: str, argv: list[str], timeout: int = 900) -> Iterator[ExecEvent]: ...
     def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
-                      rows: int, *, profile: str) -> tuple[str, socket.socket]: ...
+                      rows: int, *, profile: str, light: bool) -> tuple[str, socket.socket]: ...
     def check_native_console(self, host: str, container_name: str, user_id: uuid.UUID, *,
                              verify_only: bool = False) -> str: ...
     def resize_terminal(self, host: str, exec_id: str, cols: int, rows: int) -> None: ...
@@ -425,8 +425,7 @@ def terminal_command(profile: str, generation: int = 0) -> list[str]:
 
 
 # The console's pseudo-terminal. EDITOR/VISUAL: Hermes' /prompt opens an editor, and editors run shell commands.
-# The web terminal is dark. Skip OSC 11 probing across the asynchronous PTY/WebSocket bridge.
-TERMINAL_ENV = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "HERMES_LIGHT": "0",
+TERMINAL_ENV = {"TERM": "xterm-256color", "COLORTERM": "truecolor",
                 "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
                 "EDITOR": "/bin/false", "VISUAL": "/bin/false"}
 
@@ -994,7 +993,7 @@ class PodmanRuntime:
                                user=user, container=container, pid=pid)
 
     def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
-                      rows: int, *, profile: str) -> tuple[str, socket.socket]:
+                      rows: int, *, profile: str, light: bool) -> tuple[str, socket.socket]:
         """Start ``argv`` in the container on a pseudo-terminal and return (exec id, the connection carrying it).
 
         Like ``podman exec -it``: the exec is created through the API, then started on a raw connection to the
@@ -1009,10 +1008,12 @@ class PodmanRuntime:
             command = ["/bin/sh", "-c",
                        'test "$(/usr/bin/id -u)" = "$1" || exit 126; shift; exec "$@"',
                        "console", user.split(":")[0], *self._container_argv(argv)]
+            # Explicit in both modes: avoid OSC 11 probing over the asynchronous WebSocket.
+            env = {**TERMINAL_ENV, "HERMES_LIGHT": "1" if light else "0"}
             created = client.api.post(f"/containers/{container_name}/exec", data=json.dumps(
                 {"AttachStdin": True, "AttachStdout": True, "AttachStderr": True, "Tty": True,
                  "User": user, "Privileged": False, "WorkingDir": f"{AGENT_DATA_DIR}/profiles/{profile}/exports",
-                 "Env": [f"{k}={v}" for k, v in TERMINAL_ENV.items()], "Cmd": command}))
+                 "Env": [f"{k}={v}" for k, v in env.items()], "Cmd": command}))
             created.raise_for_status()
             exec_id = created.json()["Id"]
         try:

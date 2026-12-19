@@ -1,13 +1,13 @@
 """Web console routes: a single-use ticket, then a WebSocket attached to the agent's terminal session.
 
     POST /api/agents/{id}/console/ticket      (Bearer) a ticket for the WebSocket, valid TICKET_TTL_SECONDS, once
-    WS   /api/agents/{id}/console/terminal?ticket=…&cols=…&rows=…
+    WS   /api/agents/{id}/console/terminal?ticket=…&cols=…&rows=…&theme=dark|light
 
 On the WebSocket the server sends binary frames (terminal output; the first one replays the scrollback) and
 JSON text frames: ``attached`` (program started anew or not, terminal size), ``exited`` (the program ended;
 the next input starts it again), ``reset`` (a new conversation: clear the screen), ``rejected`` (an input
 refused, with the reason) and ``closed`` (before the server closes the connection, with the reason). The
-browser sends ``input`` (native terminal data), ``attachments`` (uploaded IDs) and ``resize``.
+browser sends ``input`` (native terminal data), ``attachments`` (uploaded IDs), ``theme`` and ``resize``.
 The first viewer owns input. Other viewers receive ``readonly`` until ownership transfers.
 Close codes 4401 (ticket),
 4403 (origin), 4409 (agent not running), 4412 (no model configured), 4429 (too many windows / fell behind) and 4503 (runtime) tell the
@@ -156,7 +156,7 @@ async def console_terminal(websocket: WebSocket, agent_id: uuid.UUID, ticket: st
     if terminals.viewers(agent_id) >= MAX_VIEWERS_PER_AGENT:
         await websocket.close(code=CLOSE_TOO_MANY, reason="too many windows")
         return
-    viewer = Viewer()
+    viewer = Viewer(light=websocket.query_params.get("theme") == "light")
     try:
         await terminals.attach(agent_id, viewer, *_size(websocket))
     except AgentNotRunning:
@@ -209,7 +209,11 @@ async def _from_browser(websocket: WebSocket, viewer: Viewer, terminals: Termina
         try:
             message = json.loads(text)
             kind = message.get("type") if isinstance(message, dict) else None
-            if kind == "resize":
+            if kind == "theme":
+                if message.get("theme") not in ("dark", "light"):
+                    raise InputRejected("控制台配色无效。")
+                viewer.light = message["theme"] == "light"
+            elif kind == "resize":
                 await terminals.resize(agent_id, *clamp_size(message.get("cols"), message.get("rows")), viewer=viewer)
             elif kind == "input":
                 data = message.get("data")

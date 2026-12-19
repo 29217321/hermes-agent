@@ -231,17 +231,23 @@ function bindSettings(forms, path, saved, onSessionChange, signal) {
 function bindConsole(panel, agent, onConsolePrefs, signal) {
   const status = panel.querySelector('.form-status');
   const follow = panel.querySelector('[name="follow"]');
+  const theme = panel.querySelector('[name="theme"]');
   const prefs = consolePrefs(agent);
   follow.checked = prefs.follow;
-  follow.addEventListener('change', () => {
+  theme.value = prefs.theme;
+  panel.addEventListener('change', ({ target }) => {
+    const value = target === follow ? (follow.checked ? 'on' : 'off') : theme.value;
     try {
-      localStorage.setItem(`console:${agent.id}:follow`, follow.checked ? 'on' : 'off');
-      prefs.follow = follow.checked;
-      onConsolePrefs?.(prefs);
-      setStatus(status, '已保存。', 'success');
+      localStorage.setItem(`console:${agent.id}:${target.name}`, value);
     } catch (error) {
       follow.checked = prefs.follow;
+      theme.value = prefs.theme;
       setStatus(status, error.message, 'error');
+      return;
     }
+    prefs.follow = follow.checked;
+    prefs.theme = theme.value;
+    onConsolePrefs?.({ ...prefs });
+    setStatus(status, '已保存。', 'success');
   }, { signal });
 }

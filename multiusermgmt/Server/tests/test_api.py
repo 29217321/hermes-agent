@@ -1050,16 +1050,17 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin
     # before the console starts Hermes.
     env.runtime.profiles[container][profile] = {"MUM_MODEL_NAME": "changed-inside"}
 
-    def connect(cols=120, rows=40, headers=None):
+    def connect(cols=120, rows=40, headers=None, theme="dark"):
         ticket = c.post(f"{base}/ticket", headers=auth).json()["ticket"]
-        return c.websocket_connect(f"{base}/terminal?ticket={ticket}&cols={cols}&rows={rows}",
+        return c.websocket_connect(f"{base}/terminal?ticket={ticket}&cols={cols}&rows={rows}&theme={theme}",
                                    headers=headers or {"origin": "https://testserver"})
 
     def send(ws, **message):
         ws.send_text(json.dumps(message))
 
-    with connect() as ws:
+    with connect(theme="light") as ws:
         output, events = _read_until(ws, lambda out, ev: "❯ ".encode() in out)
+        assert env.runtime.terminals[0].light
         assert output == env.runtime.terminals[0].banner
         assert events[0] == {"type": "attached", "restarted": True, "cols": 120, "rows": 40}
         assert env.runtime.profiles[container][profile] == managed
@@ -1099,6 +1100,8 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin
         _, events = _read_until(ws, lambda out, ev: {"type": "reset"} in ev)
         wait_until(lambda: len(env.runtime.terminals) == 2)
         assert env.runtime.terminals[1].argv == terminal_command(agent["profile"], 1)
+        assert not env.runtime.terminals[1].light
+        send(ws, type="theme", theme="light")
         # A program that ends (a crash) is started again by the next input.
         send(ws, type="input", data="exit")
         _read_until(ws, lambda out, ev: {"type": "exited"} in ev)
@@ -1106,6 +1109,7 @@ def test_console_terminal_outlives_its_viewers_and_replays_its_output(env, admin
         _, events = _read_until(ws, lambda out, ev: {"type": "readonly", "active": False} in ev)
         assert any(e.get("restarted") for e in events)
         wait_until(lambda: len(env.runtime.terminals) == 3)
+        assert env.runtime.terminals[2].light
         # Pausing the agent ends the program and tells the window why.
         assert c.post(f"/api/agents/{agent['id']}/pause", headers=auth).status_code == 200
         _, events = _read_until(ws, lambda out, ev: ev and ev[-1]["type"] == "websocket.close")

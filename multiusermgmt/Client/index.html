@@ -258,6 +258,13 @@
           </form>
         </section>
         <section class="tab-panel" role="tabpanel" id="config-panel-console" aria-labelledby="config-tab-console" hidden>
+          <label class="field">控制台配色
+            <select name="theme">
+              <option value="dark">深色模式（默认）</option>
+              <option value="light">浅色模式</option>
+            </select>
+          </label>
+          <p class="field-hint">窗口立即换色，不中断当前任务。Hermes 的强调色在下次启动控制台进程时更新，例如开始新话题时。</p>
           <label class="field field-check"><input type="checkbox" name="follow">自动滚动到控制台最新输出</label>
           <p class="field-hint">勾选后自动跟随新输出，向上滚动时暂停，回到底部后继续。不勾选时保留当前阅读位置，需手动滚动查看新输出。</p>
           <p class="field-hint">此偏好设置按智能体保存在本浏览器客户端。</p>
