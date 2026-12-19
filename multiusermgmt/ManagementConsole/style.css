@@ -1,69 +1,91 @@
+:root {
+  --ink:#402b20;
+  --muted:#70513e;
+  --brand:#7f5534;
+  --rust:#934513;
+  --paper:#fcf0e7;
+  --card:#fffaf5;
+  --line:#eed8c2;
+  --tint:#fbe4c9;
+  --danger:#a02e24;
+  --success:#38603a;
+  --warning:#854506;
+  accent-color:var(--brand);
+}
+::selection { color:var(--ink); background:#fdd094 }
+input::placeholder { color:#806653; opacity:1 }
 * { box-sizing:border-box }
 [hidden] { display:none !important }
-body { margin:0; color:#172e39; background:#f3f6f8; font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif }
+body { margin:0; color:var(--ink); background:var(--paper); font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif }
 h1 { font-size:26px; letter-spacing:.02em; margin:12px 0 4px }
-p,footer span { color:#5b6e7a; font-size:14px; margin:6px 0 20px }
+p,footer span { color:var(--muted); font-size:14px; margin:6px 0 20px }
 button,input,select { font:inherit; border-radius:9px; padding:10px 16px; min-height:44px }
-button { cursor:pointer; background:#087868; color:white; font-weight:600; border:0 }
-button:hover { filter:brightness(1.1) }
+button { cursor:pointer; background:var(--brand); color:white; font-weight:600; border:0 }
+button:hover:not(:disabled) { background:#603d25 }
 button:disabled { opacity:.6; cursor:wait }
 label { display:block; margin:0 0 20px; font-weight:600 }
-input,select { display:block; width:100%; font-size:16px; border:1px solid #cdd9df; background:white; color:inherit; margin-top:7px; font-weight:400 }
-:focus-visible { outline:3px solid #49bfaa; outline-offset:2px }
+input,select { display:block; width:100%; font-size:16px; border:1px solid #ddc6b2; background:white; color:inherit; margin-top:7px; font-weight:400 }
+:focus-visible { outline:3px solid #af591a; outline-offset:2px }
 .check { display:flex; gap:10px; align-items:center }
-input[type=checkbox] { accent-color:#087868; margin:0; min-height:0; width:19px; height:19px }
+input[type=checkbox] { accent-color:var(--brand); margin:0; min-height:0; width:19px; height:19px }
 fieldset { min-width:0; border:0; padding:0; margin:0 }
 legend { font-weight:600 }
 .grid,.checks { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr)); column-gap:16px }
 .checks { grid-template-columns:repeat(auto-fit,minmax(125px,1fr)); row-gap:12px }
 .checks label,.model-card footer label { margin:0 }
-.model-card { padding:16px 20px; background:white; border:1px solid #dde6eb; border-radius:14px; margin:12px 0; overflow-wrap:anywhere }
+.model-card { padding:16px 20px; background:var(--card); border:1px solid var(--line); border-radius:14px; margin:12px 0; overflow-wrap:anywhere }
 .model-card[open] summary { margin-bottom:20px }
-.remove { margin-left:auto; color:#b63223; background:#fff0ec }
-#add-model { margin-top:12px; background:#e0eeeb; color:#07675a }
-#deploy { background:#975b04 }
-#welcome { min-height:100vh; min-height:100dvh; display:grid; place-items:center; padding:20px; background:radial-gradient(ellipse at top,#235661,#122734 72%) }
-#login,article { background:white; border-radius:16px; padding:clamp(20px,4vw,36px); border:1px solid #dde6eb; box-shadow:0 5px 22px #12273408 }
+.remove { margin-left:auto; color:var(--danger); background:#fce4de }
+#add-model { margin-top:12px; background:var(--tint); color:var(--rust) }
+#deploy { background:var(--warning) }
+#deploy:hover:not(:disabled), #refresh:hover:not(:disabled) { background:#603d25 }
+#add-model:hover:not(:disabled), dialog .secondary:hover:not(:disabled) { background:#fdd094 }
+.remove:hover:not(:disabled) { background:#f8cfc4 }
+#welcome { min-height:100vh; min-height:100dvh; display:grid; place-items:center; padding:20px; background:radial-gradient(ellipse at center,var(--tint),transparent 70%),var(--paper) }
+#login,article { background:var(--card); border-radius:16px; padding:clamp(20px,4vw,36px); border:1px solid var(--line); box-shadow:0 5px 22px #7f553415 }
 #login { width:min(100%,390px) }
 #login h1 { display:flex; align-items:center; gap:12px; margin-top:0; white-space:nowrap; font-size:clamp(18px,6vw,26px) }
 #login h1 img { width:clamp(40px,13vw,56px); height:auto }
 img { border-radius:24% }
 #login button { width:100% }
-#error,.error { color:#b63223 }
+#error,.error { color:var(--danger) }
 #error:empty { display:none }
-header { display:flex; gap:14px; align-items:center; padding:12px 4vw; background:#142b36; color:white }
+header { display:flex; gap:14px; align-items:center; padding:12px 4vw; background:#543621; color:white }
 header strong { font-size:18px }
 #user { margin-left:auto; overflow:hidden; text-overflow:ellipsis }
-#logout { background:#ffffff16 }
+#logout { background:#fffaf51c }
+#logout:hover { background:#fffaf534 }
 .layout { display:grid; grid-template-columns:235px minmax(0,1fr); min-height:calc(100dvh - 68px) }
-nav { background:white; border-right:1px solid #dbe4e9; padding:38px 16px }
-small { color:#607583; font-size:12px; letter-spacing:.12em; font-weight:600 }
+nav { background:var(--card); border-right:1px solid var(--line); padding:38px 16px }
+small { color:var(--muted); font-size:12px; letter-spacing:.12em; font-weight:600 }
 nav small { display:block; margin:0 16px 18px }
-nav button { display:block; width:100%; background:none; color:#425a67; text-align:left; margin-bottom:6px }
-nav [aria-current] { color:#07675a; background:#dcf4ee }
+nav button { display:block; width:100%; background:none; color:var(--muted); text-align:left; margin-bottom:6px }
+nav button:hover:not(:disabled) { color:var(--rust); background:var(--paper) }
+nav [aria-current], nav [aria-current]:hover:not(:disabled) { color:var(--rust); background:var(--tint) }
 main { width:min(100%,840px); padding:clamp(20px,4vw,54px); min-width:0 }
 article > :last-child { margin-bottom:0 }
 footer { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin:24px 0 14px }
 footer span { margin:0 }
 .save-actions { justify-content:flex-end }
 .save-actions span { margin-right:auto }
-dialog { width:min(440px,94vw); padding:0; border:0; border-radius:16px; color:inherit; box-shadow:0 20px 64px #12273438 }
-dialog::backdrop { background:#102a3590 }
+dialog { width:min(440px,94vw); padding:0; border:0; border-radius:16px; color:inherit; background:var(--card); box-shadow:0 20px 64px #402b203d }
+dialog::backdrop { background:#3020167a }
 .dialog-head,.dialog-actions { display:flex; align-items:center; gap:12px; padding:14px 20px }
-.dialog-head { justify-content:space-between; border-bottom:1px solid #dde6eb }
+.dialog-head { justify-content:space-between; border-bottom:1px solid var(--line) }
 .dialog-head h2 { margin:0; font-size:18px }
 .dialog-head button { padding:0; width:44px; font-size:24px }
 dialog p { margin:20px; font-size:15px }
-dialog .secondary { color:#425a67; background:#f3f6f8 }
-.dialog-actions { justify-content:flex-end; border-top:1px solid #dde6eb }
-#status:not(:empty) { padding:14px; background:white; border-left:4px solid currentColor }
+dialog .secondary { color:var(--muted); background:var(--paper) }
+.dialog-actions { justify-content:flex-end; border-top:1px solid var(--line) }
+#status:not(:empty) { padding:14px; background:var(--card); border-left:4px solid currentColor }
 .counts { display:grid; grid-template-columns:repeat(3,1fr); gap:8px }
-.counts div,#records article { padding:14px; background:white; border:1px solid #dde6eb; border-radius:12px }
+.counts div,#records article { padding:14px; background:var(--card); border:1px solid var(--line); border-radius:12px }
 .counts strong { display:block; font-size:24px }
-#version,#applied,.applied { color:#087868 }
-#failed,.failed { color:#b63223 }
-#pending,.pending { color:#975b04 }
-#refresh { background:#425a67 }
+#version { color:var(--brand) }
+#applied,.applied { color:var(--success) }
+#failed,.failed { color:var(--danger) }
+#pending,.pending { color:var(--warning) }
+#refresh { background:var(--muted) }
 summary { cursor:pointer; font-weight:600 }
 #records article { margin-top:10px; overflow-wrap:anywhere }
 #records span { margin-left:12px; white-space:nowrap }
@@ -73,7 +95,7 @@ summary { cursor:pointer; font-weight:600 }
   header strong { font-size:15px }
   header button { padding:8px 12px }
   .layout { display:block }
-  nav { display:grid; grid-template-columns:1fr 1fr; padding:10px 8px; gap:5px; border-bottom:1px solid #dbe4e9 }
+  nav { display:grid; grid-template-columns:1fr 1fr; padding:10px 8px; gap:5px; border-bottom:1px solid var(--line) }
   nav small { display:none }
   nav button { text-align:center; margin:0; padding:8px 2px }
   .counts div { padding:10px; font-size:14px }

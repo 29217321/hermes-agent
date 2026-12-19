@@ -18,16 +18,20 @@ const CLOSE_REASONS = {
 const FINAL_CLOSE = new Set([4403, 4409, 4412]);
 const THEMES = {
   dark: {
-    background: '#0b1716', foreground: '#d8efe7', cursor: '#79e2bc', cursorAccent: '#0b1716',
-    selectionBackground: '#30584f', black: '#152522', red: '#ff9085', green: '#79e2bc',
-    yellow: '#ffd07b', blue: '#8dbaff', magenta: '#daa6ff', cyan: '#72d9ec', white: '#d8efe7',
+    background: '#211a16', foreground: '#f9e9d7', cursor: '#fcc986', cursorAccent: '#211a16',
+    selectionBackground: '#714827', selectionForeground: '#fffaf5',
+    black: '#a28a79', red: '#ff9982', green: '#a8cf91', yellow: '#f6ba72',
+    blue: '#9dbce6', magenta: '#e8a6c7', cyan: '#84ccc2', white: '#f9e9d7',
+    brightBlack: '#bea996', brightRed: '#ffb5a0', brightGreen: '#cae8ad', brightYellow: '#ffda99',
+    brightBlue: '#c2d9ff', brightMagenta: '#f8c5dc', brightCyan: '#abe6db', brightWhite: '#fffaf5',
   },
   light: {
-    background: '#fafcfb', foreground: '#18332d', cursor: '#00634f', cursorAccent: '#ffffff',
-    selectionBackground: '#bce6db', black: '#162b26', red: '#b42318', green: '#00634f',
-    yellow: '#895100', blue: '#174ea6', magenta: '#85349c', cyan: '#006476', white: '#465c56',
-    brightBlack: '#596d68', brightRed: '#ca302a', brightGreen: '#007452', brightYellow: '#975c00',
-    brightBlue: '#215fc2', brightMagenta: '#903ab0', brightCyan: '#007284', brightWhite: '#344e47',
+    background: '#fffaf5', foreground: '#402b20', cursor: '#934513', cursorAccent: '#fffaf5',
+    selectionBackground: '#fdd094', selectionForeground: '#402b20',
+    black: '#281d17', red: '#a02e24', green: '#38603a', yellow: '#854506',
+    blue: '#345783', magenta: '#883c66', cyan: '#23605d', white: '#654b3a',
+    brightBlack: '#806653', brightRed: '#b63929', brightGreen: '#457341', brightYellow: '#99580f',
+    brightBlue: '#386ba2', brightMagenta: '#a1497b', brightCyan: '#237570', brightWhite: '#51382a',
   },
 };
 
