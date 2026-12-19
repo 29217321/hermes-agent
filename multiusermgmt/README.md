@@ -292,7 +292,7 @@ AGENT_BASE_IMAGE=localhost/hermes-agent-base:24.04
 - **谁来创建和删除目录：** 后端通过 Podman API 运行一个短暂的辅助容器（无网络、`no-new-privileges`），由它在数据根目录下创建或删除一个用户容器的目录 `users/<用户>/containers/<容器>`（用户的所有 Agent 都是其中 `hermes-home/profiles/` 下的 profile）。这样远程主机也不需要额外的访问方式，镜像模式下属于 subuid 的文件也能删除。本机的数据根目录由后端自动创建；**远程主机需要事先创建好**，可在 `hosts.json` 中用 `data_root` 为每台主机单独指定（绝对路径）。
 - **持久化：** 暂停时容器会停止，目录保留，记忆和会话不受影响。删除 Agent 只删除它的 profile；删除用户的最后一个 Agent 时才删除整个目录。备份：`tar -C <AGENT_DATA_ROOT>/users/<用户>/containers -czf user.tgz <容器 ID>`（镜像模式下在命令前加 `podman unshare`）。
 
-**容器之间的网络：** 容器使用无 root 网络，可以访问外网（用于调用模型服务），但不能访问宿主机的 `127.0.0.1`。Agent 可以访问宿主机所在的局域网，所以 PostgreSQL 应只监听 `127.0.0.1`（Ubuntu 默认如此），其他内网服务也不应依赖“只有内网能访问”来保证安全。
+**容器之间的网络：** 宿主机安装模式的受隔离容器默认禁止访问局域网、宿主机回环和元数据地址。若 `PUBLIC_BASE_URL` 使用明确的 RFC1918 IPv4 地址和 HTTPS，初始化时仅为该地址和 TCP 端口添加例外；该例外按网络地址和端口而非 URL 路径生效。PostgreSQL 仍应只监听宿主机的 `127.0.0.1`。
 
 ### 3b. 每台主机的 ext4 用户配额与原生 Console
 
@@ -347,7 +347,7 @@ sudo repquota -P /srv/tanggou-agents
 
 创建本机容器前，服务提交用户 UUID，由 root 安装的助手为新空目录设置项目硬限额和继承标志，并复核内核报告的容量；失败则拒绝创建。重复使用同一项目号，改额度后在下次 `ensure_container` 时应用，不批量更新运行中的用户。**不接管已有非空数据目录**。用全新测试账号创建智能体后，可检查 `df -h "<AGENT_DATA_ROOT>/users/<用户UUID>"` 及 `sudo repquota -P <挂载点>`。使用 loop 镜像时分别替换为 `/srv/tanggou-agents/data` 和 `/srv/tanggou-agents`。
 
-**网络隔离自动生效。** 网页终端要求宿主机安装模式、rootless Podman、keep-id、只读根文件系统、slirp4netns 和统一 cgroup v2。隔离服务核对进程身份、权限、资源上限、数据挂载和配额，在容器网络命名空间应用 nftables，限制内网及元数据地址。每容器上下行各 10 Mbps（超速丢包，回环除外）是 `Server/isolation.py` 的固定规则，不读取 `.env`。确保模型中继可通过公网 HTTPS 访问。网关等待与本次启动和网络命名空间匹配的就绪标记。创建、恢复和重启时自动检查，隔离服务定期复核；验证失败时拒绝终端连接。
+**网络隔离自动生效。** 网页终端要求宿主机安装模式、rootless Podman、keep-id、只读根文件系统、slirp4netns 和统一 cgroup v2。隔离服务核对进程身份、权限、资源上限、数据挂载和配额，在容器网络命名空间应用 nftables，限制内网及元数据地址。每容器上下行各 10 Mbps（超速丢包，回环除外）是 `Server/isolation.py` 的固定规则，不读取 `.env`。内网中继例外由安装器写入 root 管理的 `/etc/tanggou-quota.json`，容器不能通过隔离套接字修改。域名不自动解析为内网例外，`10.0.2.0/24` 为 slirp 保留。从机须在初始化前配置与主机一致的 `PUBLIC_BASE_URL`。网关等待与本次启动和网络命名空间匹配的就绪标记。创建、恢复和重启时自动检查，隔离服务定期复核；验证失败时拒绝终端连接。
 
 ```bash
 systemctl status tanggou-isolation.socket tanggou-isolation.service --no-pager
@@ -423,7 +423,7 @@ sudo sysctl --system
 
 BackendService（`backend-service.service`，监听 443）去掉 `/AgentService` 前缀后流式转发到本服务的 8080 端口（`AGENT_SERVICE_UPSTREAM` 默认 `https://127.0.0.1:8080`）。`./init.sh` 优先保留 `Server/.env` 中的路径；未指定时读取前置服务的 systemd `Environment=` 中的 `TLS_CERT_FILE` 和 `TLS_KEY_FILE`，对 `%d/文件名` 通过 `LoadCredential=文件名:源路径` 查找持久文件。其他部署方式可手动指定。
 
-例如内网自签名证书 `/etc/backend-service/server.crt` 或 `server.pem` 均可配合 `server.key`。脚本按 PEM 内容检查，私钥单独保存；手动更换后须确保服务用户仍可读。默认网址选用证书 SAN 中第一个非回环、非通配符的域名或 IP，如 `https://10.79.17.47/AgentService`。自签名证书需客户端另行信任。
+例如内网自签名证书 `/etc/backend-service/server.crt` 或 `server.pem` 均可配合 `server.key`。脚本按 PEM 内容检查，私钥单独保存；手动更换后须确保服务用户仍可读。默认网址选用证书 SAN 中第一个非回环、非通配符的域名或 IP，如 `https://10.79.17.47/AgentService`。`TLS_MODE=files` 使用自签名证书时，平台从 `TLS_CERT_FILE` 提取公开证书，发布到共享目录的 `relay.crt`，通过 Hermes 的 `providers.tanggou-relay.ssl_ca_cert` 仅用于中继 URL，保持证书校验开启。更换证书后重新发布全局策略并重新启动使用旧配置的 Hermes 进程。浏览器仍需另行信任自签名证书。
 
 未检测到前置服务证书时默认使用以下 Let's Encrypt 路径，`fullchain.pem` 配对同目录下的 `privkey.pem`：
 

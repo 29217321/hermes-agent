@@ -1849,6 +1849,9 @@ step_slave_key() {
   fi
   if [ -f "$SLAVE_KEY_DEFAULT.pub" ]; then
     info "添加从机（Ubuntu 24.04，用户名和 Hermes 安装路径与本机一致）："
+    if [ -n "$(relay_endpoint)" ]; then
+      info "  内网中继：从机初始化前，请在从机 Server/.env 设置 PUBLIC_BASE_URL=$(env_value PUBLIC_BASE_URL)"
+    fi
     info "  1. 在从机的 multiusermgmt/ 目录运行：./init.sh --role slave --master-key '$(cat "$SLAVE_KEY_DEFAULT.pub")'"
     info "  2. 在主机运行从机输出的 ./init.sh --add-slave ... 命令"
   fi
@@ -1954,24 +1957,33 @@ storage_advice() {
   bad "必须启用隔离存储，请配置回环镜像或使用受保护的 ext4 数据挂载点"
 }
 
+relay_endpoint() {
+  python3 -I "$SERVER_DIR/isolation.py" relay "$(env_value PUBLIC_BASE_URL)"
+}
+
 isolation_ready() {
+  local relay
+  relay="$(relay_endpoint)" || return 1
   cmp -s "$SERVER_DIR/isolation.py" "$QUOTA_HELPER" &&
     systemctl is-enabled --quiet tanggou-isolation.socket &&
     systemctl is-enabled --quiet tanggou-isolation.service &&
     systemctl is-active --quiet tanggou-isolation.socket &&
     systemctl is-active --quiet tanggou-isolation.service &&
-    python3 -I "$SERVER_DIR/isolation_client.py" "$DATA_ROOT" "$QUOTA_GIB"
+    python3 -I "$SERVER_DIR/isolation_client.py" "$DATA_ROOT" "$QUOTA_GIB" "$relay"
 }
 
 isolation_files() {
   info "系统级隔离组件：/etc/systemd/system/tanggou-isolation.service 和 tanggou-isolation.socket"
   info "运行程序：$QUOTA_HELPER（来自 Server/isolation.py，以 root 身份运行）"
-  info "主机策略：/etc/tanggou-quota.json（数据目录、目录 inode、服务用户 UID、每用户配额）"
+  info "主机策略：/etc/tanggou-quota.json（数据目录、目录 inode、服务用户 UID、每用户配额、内网 HTTPS 中继）"
 }
 
 step_quota() {
   section "主机隔离：存储、容器资源和网络"
   isolation_files
+  local relay
+  relay="$(relay_endpoint)" || die "PUBLIC_BASE_URL 中的模型中继地址无效"
+  if [ -n "$relay" ]; then info "内网访问例外：仅允许模型中继 $relay 的 TCP 连接，其他内网限制不变。"; fi
   if [ "$CHECK_ONLY" = 1 ]; then
     info "仅检查隔离状态，不安装组件或重启服务。"
   else
@@ -2137,12 +2149,14 @@ cmd_enable_quota() {
 }
 
 install_quota() {
+  local relay
+  relay="$(relay_endpoint)" || die "PUBLIC_BASE_URL 中的模型中继地址无效"
   findmnt -n -t ext4 -O prjquota,noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null ||
     die "请使用启用 prjquota,noexec,nosuid,nodev 的独立 ext4 数据挂载点，禁止应用到根分区"
   info "正在安装主机隔离组件：数据目录 $DATA_ROOT，每用户 $QUOTA_GIB GiB。"
   sudo install -d -o root -g root -m 700 /var/lib/tanggou-projects
   sudo install -D -o root -g root -m 644 "$SERVER_DIR/isolation.py" "$QUOTA_HELPER"
-  sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" policy "$DATA_ROOT" "$MY_UID" "$QUOTA_GIB"
+  sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" policy "$DATA_ROOT" "$MY_UID" "$QUOTA_GIB" "$relay"
   info "正在重新加载 systemd，启用并重启 tanggou-isolation.socket 和 tanggou-isolation.service。"
   sudo systemctl daemon-reload
   sudo systemctl enable tanggou-isolation.socket tanggou-isolation.service
@@ -2200,8 +2214,8 @@ cmd_setup_master() {
   step_env
   resolve_data_root
   step_data_root
-  step_quota
   step_tls
+  step_quota
   step_smtp
   step_ports
   step_write_env

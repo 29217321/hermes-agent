@@ -34,6 +34,8 @@ def request(path: Path, action: str, root: str, gib: int, **target) -> str:
 
 if __name__ == "__main__":
     try:
-        request(SOCKET, "check", sys.argv[1], int(sys.argv[2]))
+        relay = request(SOCKET, "check", sys.argv[1], int(sys.argv[2]))
+        if relay != sys.argv[3]:
+            raise ValueError("主机的模型中继地址与配置不一致")
     except (OSError, ValueError) as exc:
         raise SystemExit(f"主机隔离检查失败：{exc}") from exc

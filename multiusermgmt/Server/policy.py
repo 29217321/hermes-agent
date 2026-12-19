@@ -7,12 +7,14 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import psycopg
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import agent_settings
-from agent_runtime import MAX_PROFILE_FILE_MIB, AgentRuntime, RuntimePolicy, RuntimeUnavailable
+from agent_runtime import MANAGED_DIR, MAX_PROFILE_FILE_MIB, AgentRuntime, RuntimePolicy, RuntimeUnavailable
 from config import Settings
 from schemas import ModelConfigIn
 from secretbox import SecretBox
@@ -171,14 +173,28 @@ def runtime_policy(row: dict) -> RuntimePolicy:
                          timeout=values["timeout"])
 
 
-def managed_files(values: dict, public_url: str) -> tuple[str, str]:
+def relay_certificate(settings: Settings) -> str:
+    if not settings.tls_cert_file:
+        return ""
+    # Re-encode only the public leaf: a PEM file may also contain a private key.
+    cert = x509.load_pem_x509_certificate(settings.tls_cert_file.read_bytes())
+    if cert.issuer != cert.subject:
+        return ""
+    return cert.public_bytes(Encoding.PEM).decode("ascii").strip()
+
+
+def managed_files(values: dict, public_url: str, certificate: str) -> tuple[str, str]:
+    relay_url = public_url.rstrip("/") + "/api/relay/v1"
     managed = {
-        "model": {"provider": "custom", "base_url": public_url.rstrip("/") + "/api/relay/v1",
+        "model": {"provider": "custom", "base_url": relay_url,
                   "api_mode": "chat_completions"},
         "approvals": {"mode": values["approvals"], "single_query_mode": "deny"},
         "terminal": {"backend": "local"},
         "mcp": {"auto_reload_on_config_change": False},
     }
+    if certificate:
+        managed["providers"] = {"tanggou-relay": {"base_url": relay_url, "ssl_verify": True,
+                                                   "ssl_ca_cert": f"{MANAGED_DIR}/relay.crt"}}
     # Catalog aliases only. No provider addresses, provider credentials or user input in dotenv.
     names = ",".join(alias(UUID(item["id"])) for item in values["models"] if item["enabled"])
     return json.dumps(managed), f"TANGGOU_MODELS={names}\nTANGGOU_POLICY_VERSION={values['config_version']}"
@@ -192,10 +208,15 @@ def sync_hosts(settings: Settings, runtime: AgentRuntime, *, check: bool = False
         values = read_policy(conn)
         if not values["config_version"]:
             raise ValueError("尚未初始化平台策略")
-        config, dotenv = managed_files(values, settings.public_base_url)
+        try:
+            certificate = relay_certificate(settings)
+        except (OSError, ValueError):
+            logging.getLogger(__name__).exception("Cannot read the relay TLS certificate; policy not published")
+            return [host.name for host in settings.hosts()]
+        config, dotenv = managed_files(values, settings.public_base_url, certificate)
         for host in settings.hosts():
             try:
-                runtime.sync_policy(host.name, config, dotenv, check=check)
+                runtime.sync_policy(host.name, config, dotenv, certificate, check=check)
             except RuntimeUnavailable:
                 logging.getLogger(__name__).exception("Global policy sync failed on %s", host.name)
                 failed.append(host.name)

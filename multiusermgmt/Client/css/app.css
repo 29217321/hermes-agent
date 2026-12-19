@@ -135,7 +135,8 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .topbar-brand { display: flex; align-items: center; gap: .6rem; color: var(--ink); font-weight: 700; text-decoration: none; min-width: 0; }
 .topbar-brand img { flex: none; }
 .brand-text { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: .15rem; min-width: 0; line-height: 1.2; }
-.brand-name, .brand-sub { white-space: nowrap; }
+.brand-name { white-space: nowrap; }
+.brand-sub { font-size: .9rem; color: var(--brand-2); font-weight: 600; text-wrap: balance; }
 .topbar-actions { display: flex; align-items: center; gap: .6rem; min-width: 0; }
 .topbar-actions .btn { white-space: nowrap; flex: none; }
 .user-chip { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: .92rem; }
@@ -410,10 +411,9 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
   .menu-toggle { grid-area: top; width: 2.5rem; height: 2.5rem; margin-top: env(safe-area-inset-top); border: 0; }
   .menu-toggle::before { transform: rotate(90deg); margin: 0; }
   .menu-toggle[aria-expanded=false]::before { transform: rotate(-90deg); margin: 0; }
-  /* Same brand as on desktop, stacked in two short lines beside the buttons. */
-  .brand-text { flex-direction: column; align-items: flex-start; }
+  .brand-text { flex-direction: column; align-items: flex-start; gap: .2rem; }
   .brand-name { font-size: .92rem; }
-  .brand-sub { font-size: .74rem; font-weight: 600; color: var(--brand-2); }
+  .brand-sub { font-size: .74rem; }
   .sidebar { padding: .4rem; overflow-x: auto; }
   .sidebar ul { grid-auto-flow: column; grid-auto-columns: 1fr; }
   .sidebar .submenu { display: none; }
@@ -446,11 +446,13 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
   .console-properties { font-size: .78rem; line-height: 1.4; }
 }
 @media (max-width: 420px) {
-  .topbar .brand-text { display: none; }
   .topbar .install-btn { font-size: .8rem; padding-inline: .35rem; }
 }
-@media (max-width: 550px) {
-  .topbar:has(.install-btn:not([hidden])) .brand-text { display: none; }
+@media (max-width: 640px) {
+  .topbar { flex-wrap: wrap; }
+  .topbar-brand { flex-basis: 100%; }
+  .topbar-actions { margin-left: auto; }
+  .menu-toggle { align-self: start; margin-top: calc(env(safe-area-inset-top) + .6rem); }
 }
 @media (max-height: 750px) {
   .panel-console h1 { font-size: 1rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

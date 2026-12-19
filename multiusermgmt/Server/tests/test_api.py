@@ -1734,6 +1734,23 @@ def self_signed(name):
                               serialization.NoEncryption()))
 
 
+def test_relay_trust_is_scoped_to_the_model_endpoint_and_excludes_the_private_key(tmp_path):
+    from policy import managed_files, relay_certificate
+
+    cert, key = self_signed("testserver")
+    pem = tmp_path / "bundle.pem"
+    pem.write_bytes(cert + key)
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, tls_cert_file=pem, podman_url="unix:///test")
+    public = relay_certificate(settings)
+    assert public.encode() == cert.strip()
+    values = {"approvals": "manual", "models": [], "config_version": 1}
+    config, _ = managed_files(values, "https://testserver/AgentService", public)
+    route = json.loads(config)["providers"]["tanggou-relay"]
+    assert route["base_url"] == "https://testserver/AgentService/api/relay/v1"
+    assert route["ssl_verify"] and route["ssl_ca_cert"] == "/etc/hermes/managed/relay.crt"
+    assert "providers" not in json.loads(managed_files(values, "https://testserver", "")[0])
+
+
 def served_name(context):
     """The common name a client sees in a handshake with ``context``."""
     import ssl
@@ -2397,6 +2414,10 @@ def test_probe_checks_podman_the_data_root_and_the_hermes_install_on_the_target_
     assert root_check["mounts"] == [{"type": "bind", "source": "/srv/node2-data", "target": "/agent-data", "read_only": False}]
     assert hermes_check["userns_mode"] == "keep-id" and hermes_check["command"] == [PROBE_HERMES_SCRIPT]
     assert {m["source"] for m in hermes_check["mounts"]} == {m["source"] for m in install.mounts()}
+
+    private = dataclasses.replace(settings, public_base_url="https://10.0.0.10/AgentService")
+    with pytest.raises(RuntimeUnavailable, match="内网中继策略"):
+        PodmanRuntime(private, client_factory=lambda host: _probe_client([])()).probe("node-2")
 
     with pytest.raises(RuntimeUnavailable, match="data root /srv/node2-data is missing"):
         PodmanRuntime(settings, client_factory=lambda host: _probe_client([], root_ok=False)()).probe("node-2")

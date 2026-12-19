@@ -154,10 +154,10 @@ def install(path: Path, text: str, mode: int, validate: list[str], *, backup=Fal
         tmp.unlink(missing_ok=True)
 
 
-def policy(root: Path, uid: int, gib: int):
+def policy(root: Path, uid: int, gib: int, relay: str):
     if not (0 < uid and root.stat().st_uid == uid and 1 <= gib <= 65536):
         raise ValueError("配额策略无效")
-    config = dict(root=str(root), uid=uid, inode=root.stat().st_ino, gib=gib)
+    config = dict(root=str(root), uid=uid, inode=root.stat().st_ino, gib=gib, relay=relay)
     install(Path("/etc/tanggou-quota.json"), json.dumps(config), 0o600, [])
     units = Path("/etc/systemd/system")
     install(units / "tanggou-isolation.socket", f"""[Unit]
@@ -206,6 +206,6 @@ if __name__ == "__main__":
     elif sys.argv[1] == "loop":
         loop_storage(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
     elif sys.argv[1] == "policy":
-        policy(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
+        policy(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])
     else:
         raise SystemExit("请指定 recommend、image-size、fstab、loop 或 policy")

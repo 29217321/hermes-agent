@@ -124,6 +124,8 @@ def setup(check: bool) -> None:
             save_policy(conn, SecretBox(settings.model_config_key), prompt_policy())
             print("模型和运行策略已写入数据库。")
     action = "只读校验" if check else "发布并校验"
+    if settings.tls_cert_file:
+        print("    自签名证书仅发布公开证书 relay.crt，供 Hermes 校验中继 HTTPS；不发布私钥。")
     for host in settings.hosts():
         print(f"    {action}全局 config.yaml 和 .env：{host.name}:{settings.data_root(host.name)}/managed"
               f" → 所有用户容器 {MANAGED_DIR}（只读）")

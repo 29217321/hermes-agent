@@ -66,6 +66,7 @@ from podman.errors import APIError, NotFound, PodmanError
 
 import host_install
 import isolation_client
+from isolation import private_relay
 from config import LOCAL_HOST, HostConfig, Settings
 
 logger = logging.getLogger(__name__)
@@ -324,6 +325,11 @@ managed="$HELPER_ROOT/managed"
 test ! -L "$managed"
 test "$(cat "$managed/config.yaml")" = "$MANAGED_YAML"
 test "$(cat "$managed/.env")" = "$MANAGED_ENV"
+if [ -n "${RELAY_CERT:-}" ]; then
+  test "$(cat "$managed/relay.crt")" = "$RELAY_CERT"
+else
+  test ! -e "$managed/relay.crt"
+fi
 """
 PUBLISH_SCRIPT = """\
 set -eu
@@ -332,11 +338,17 @@ test ! -L "$managed"
 mkdir -p "$managed"
 chmod 755 "$managed"
 tmp=$(mktemp -d "$managed/.publish.XXXXXXXX")
-trap 'rm -f "$tmp/config.yaml" "$tmp/.env"; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp/config.yaml" "$tmp/.env" "$tmp/relay.crt"; rmdir "$tmp"' EXIT
 printf '%s\\n' "$MANAGED_YAML" > "$tmp/config.yaml"
 printf '%s\\n' "$MANAGED_ENV" > "$tmp/.env"
 chmod 644 "$tmp/config.yaml" "$tmp/.env"
+if [ -n "${RELAY_CERT:-}" ]; then
+  printf '%s\\n' "$RELAY_CERT" > "$tmp/relay.crt"
+  chmod 644 "$tmp/relay.crt"
+  mv -fT "$tmp/relay.crt" "$managed/relay.crt"
+fi
 mv -fT "$tmp/config.yaml" "$managed/config.yaml"
+if [ -z "${RELAY_CERT:-}" ]; then rm -f "$managed/relay.crt"; fi
 mv -fT "$tmp/.env" "$managed/.env"
 """ + CHECK_POLICY_SCRIPT
 PREPARE_SCRIPT = """\
@@ -398,7 +410,7 @@ class AgentRuntime(Protocol):
 
     def profile_file(self, spec: ContainerSpec, profile: str, action: str, name: str, data: bytes = b"") -> bytes: ...
 
-    def sync_policy(self, host: str, config: str, dotenv: str, *, check: bool) -> None: ...
+    def sync_policy(self, host: str, config: str, dotenv: str, certificate: str, *, check: bool) -> None: ...
     def apply_resources(self, spec: ContainerSpec) -> None: ...
     def ensure_container(self, spec: ContainerSpec) -> str: ...
     def configure_profile(self, host: str, container_name: str, profile: str, env: dict[str, str]) -> None: ...
@@ -620,13 +632,13 @@ class PodmanRuntime:
                 cpu={"period": CPU_PERIOD_US, "quota": round(spec.policy.cpus * CPU_PERIOD_US)},
                 memory={"limit": spec.policy.memory_mb * 1024**2}, pids={"limit": spec.policy.pids})
 
-    def sync_policy(self, host: str, config: str, dotenv: str, *, check: bool) -> None:
+    def sync_policy(self, host: str, config: str, dotenv: str, certificate: str, *, check: bool) -> None:
         root = self._settings.data_root(host)
         mount = {"type": "bind", "source": root, "target": HELPER_ROOT, "read_only": check}
         with self._client(host) as client:
             self._run_helper(client, self._settings.container_image(), None,
                              CHECK_POLICY_SCRIPT if check else PUBLISH_SCRIPT,
-                             {"MANAGED_YAML": config, "MANAGED_ENV": dotenv}, mounts=[mount])
+                             {"MANAGED_YAML": config, "MANAGED_ENV": dotenv, "RELAY_CERT": certificate}, mounts=[mount])
 
     def ensure_container(self, spec: ContainerSpec) -> str:
         """The user's container, running: created (with its data directory) when missing, started when
@@ -866,8 +878,8 @@ class PodmanRuntime:
         s = self._settings
         image = s.container_image()
         root = s.data_root(host)
-        if s.hermes_install:
-            self._isolation(host, "check")
+        if s.hermes_install and self._isolation(host, "check") != private_relay(s.public_base_url):
+            raise IsolationUnavailable(f"{host} 的内网中继策略与主机不一致，请核对 PUBLIC_BASE_URL 后重新初始化")
         with self._client(host) as client:
             info = client.info()
             facts = {"podman": info["version"]["Version"], "rootless": info["host"]["security"]["rootless"],

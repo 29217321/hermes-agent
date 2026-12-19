@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+from ipaddress import IPv4Address, IPv4Network
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ import subprocess
 import time
 import uuid
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 GATES = Path("/var/lib/tanggou-gates")
 POLICY = Path("/etc/tanggou-quota.json")
@@ -126,9 +128,30 @@ def _provision(root: Path, uid: int, user: uuid.UUID, gib: int, assign: bool) ->
         os.close(fd)
 
 
-def network_rules() -> str:
+def private_relay(url: str) -> str:
+    """Only a literal RFC1918 HTTPS endpoint can be pinned by the host administrator."""
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return ""
+    try:
+        address = IPv4Address(parsed.hostname)
+    except ValueError:
+        return ""
+    if not any(address in IPv4Network(block) for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        return ""
+    _require(address not in IPv4Network("10.0.2.0/24") and parsed.port != 0 and parsed.username is None,
+             "Invalid relay address or reserved slirp network")
+    return f"https://{address}:{parsed.port or 443}"
+
+
+def network_rules(relay: str = "") -> str:
     # nft byte rates use KiB. Police the two directions independently, inside the container netns.
     rate = 10 * 1_000_000 // 8192
+    exception = ""
+    if relay:
+        _require(private_relay(relay) == relay, "Invalid host relay policy")
+        endpoint = urlsplit(relay)
+        exception = f"  ip daddr {endpoint.hostname} tcp dport {endpoint.port} accept\n"
     return f"""add table inet tanggou
 delete table inet tanggou
 table inet tanggou {{
@@ -137,7 +160,7 @@ table inet tanggou {{
   oifname "lo" accept
   limit rate over {rate} kbytes/second burst 128 kbytes drop
   ip daddr 10.0.2.3 meta l4proto {{ tcp, udp }} th dport 53 accept
-  ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 }} drop
+{exception}  ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 }} drop
   meta nfproto ipv4 accept
  }}
  chain inbound {{
@@ -187,7 +210,7 @@ def protect(directory: Path, args, records, *, verify_only):
         _require(identity == _identity(pid), "Container changed")
         cmd = ["nsenter", f"--net=/proc/self/fd/{net}", "--", "nft"]
         key = (identity, inode, args.container)
-        rules = _enforce(cmd, net, key, records.get(args.user), verify_only)
+        rules = _enforce(cmd, net, key, records.get(args.user), verify_only, args.relay)
     finally:
         os.close(net)
     _require(identity == _identity(pid) and (proc / "ns/net").stat().st_ino == inode,
@@ -204,7 +227,7 @@ def protect(directory: Path, args, records, *, verify_only):
     return identity
 
 
-def _enforce(cmd, net, key, previous, verify_only):
+def _enforce(cmd, net, key, previous, verify_only, relay=""):
     def nft(*args, data=None, check=True):
         return subprocess.run([*cmd, *args], pass_fds=(net,), input=data, text=True, check=check,
                               capture_output=True, timeout=5)
@@ -215,7 +238,7 @@ def _enforce(cmd, net, key, previous, verify_only):
         if current.returncode == 0 and current.stdout == previous[1]:
             return current.stdout
     _require(not verify_only, "Network isolation changed")
-    nft("-f", "-", data=network_rules())
+    nft("-f", "-", data=network_rules(relay))
     rules = nft(*listing).stdout
     _require("chain outbound" in rules and "chain inbound" in rules, "Missing network policy")
     return rules
@@ -255,6 +278,8 @@ class Isolation:
         self.root = Path(config["root"])
         self.uid, self.gib, self.inode = config["uid"], config["gib"], config["inode"]
         self.records = {}
+        self.relay = config.get("relay", "")
+        _require(private_relay(self.relay) == self.relay, "Invalid host relay policy")
         _require(self.uid > 0 and 1 <= self.gib <= 65536, "Invalid quota policy")
 
     def check_root(self):
@@ -266,7 +291,7 @@ class Isolation:
     def apply(self, user, container, pid, verify_only=False):
         self.check_root()
         project = _provision(self.root, self.uid, user, self.gib, False)
-        target = SimpleNamespace(user=user, container=container, pid=pid, uid=self.uid, project=project)
+        target = SimpleNamespace(user=user, container=container, pid=pid, uid=self.uid, project=project, relay=self.relay)
         return protect(self.root / "users" / str(user), target, self.records, verify_only=verify_only)
 
     def handle(self, request):
@@ -278,7 +303,7 @@ class Isolation:
         keys = {"root", "gib", "action"}
         if action == "check" and request.keys() == keys:
             _limits(_filesystem(self.root), 0)
-            return ""
+            return self.relay
         user = uuid.UUID(str(request["user"]))
         if action == "provision" and request.keys() == keys | {"user"}:
             _filesystem(self.root)
@@ -324,8 +349,12 @@ def _respond(conn, service):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("serve",))
-    parser.parse_args()
+    parser.add_argument("action", choices=("serve", "relay"))
+    parser.add_argument("url", nargs="?", default="")
+    args = parser.parse_args()
+    if args.action == "relay":
+        print(private_relay(args.url))
+        return
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
     _require(os.geteuid() == 0 and os.environ.get("LISTEN_PID") == str(os.getpid())
              and os.environ.get("LISTEN_FDS") == "1", "Expected systemd socket activation")

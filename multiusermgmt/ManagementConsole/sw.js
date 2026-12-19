@@ -1,6 +1,6 @@
 const shell = ["./", "./style.css", "./app.js", "./icons/icon-192.png", "./manifest.webmanifest"]
   .map(path => new URL(path, self.registration.scope).href);
-const cacheName = "tanggou-management-v8";
+const cacheName = "tanggou-management-v9";
 self.addEventListener("install", event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(shell)));
 });

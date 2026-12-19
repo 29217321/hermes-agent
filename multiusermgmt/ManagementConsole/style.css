@@ -25,6 +25,8 @@ legend { font-weight:600 }
 #welcome { min-height:100vh; min-height:100dvh; display:grid; place-items:center; padding:20px; background:radial-gradient(ellipse at top,#235661,#122734 72%) }
 #login,article { background:white; border-radius:16px; padding:clamp(20px,4vw,36px); border:1px solid #dde6eb; box-shadow:0 5px 22px #12273408 }
 #login { width:min(100%,390px) }
+#login h1 { display:flex; align-items:center; gap:12px; margin-top:0; white-space:nowrap; font-size:clamp(18px,6vw,26px) }
+#login h1 img { width:clamp(40px,13vw,56px); height:auto }
 img { border-radius:24% }
 #login button { width:100% }
 #error,.error { color:#b63223 }

@@ -79,7 +79,7 @@ class FakeRuntime:
             return self.files[key]
         return b""
 
-    def sync_policy(self, host, config, dotenv, *, check):
+    def sync_policy(self, host, config, dotenv, certificate, *, check):
         self._reach(host)
         if check:
             if self.policies.get(host) != (config, dotenv):

@@ -74,10 +74,10 @@ export function renderShell(root, route) {
   setCollapsed(collapsed);
   root.replaceChildren(h('div', { class: 'shell' },
     h('header', { class: 'topbar' },
-      h('a', { class: 'topbar-brand', href: '#/app/agents', 'aria-label': 'Tang Gou（唐狗）您的云端智能体' },
+      h('a', { class: 'topbar-brand', href: '#/app/agents' },
         h('img', { src: 'icons/icon-192.png', alt: '', width: 32, height: 32 }),
-        h('span', { class: 'brand-text' }, h('span', { class: 'brand-name' }, 'Tang Gou（唐狗）'),
-          h('span', { class: 'brand-sub' }, '您的云端智能体'))),
+        h('span', { class: 'brand-text' }, h('span', { class: 'brand-name' }, '唐狗（Tang Gou）'),
+          h('span', { class: 'brand-sub' }, '您的云端AI智能体，7x24小时在线运行，安全隔离'))),
       h('div', { class: 'topbar-actions' },
         installButton(),
         h('a', { class: 'user-chip', href: '#/app/account', title: '账户信息' },

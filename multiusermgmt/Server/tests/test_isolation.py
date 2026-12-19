@@ -6,6 +6,20 @@ import pytest
 import isolation
 
 
+def test_private_relay_is_limited_to_the_admin_https_endpoint():
+    relay = isolation.private_relay("https://192.168.5.6/AgentService")
+    rules = isolation.network_rules(relay)
+    allow = "ip daddr 192.168.5.6 tcp dport 443 accept"
+    assert rules.index("limit rate over") < rules.index(allow) < rules.index("10.0.0.0/8")
+    assert isolation.private_relay("https://172.16.1.2:8443/") == "https://172.16.1.2:8443"
+    for url in ("http://10.1.1.1", "https://example.com", "https://169.254.169.254", "https://127.0.0.1"):
+        assert not isolation.private_relay(url)
+    with pytest.raises(ValueError):
+        isolation.network_rules("https://192.168.5.6:443/unsafe")
+    with pytest.raises(ValueError):
+        isolation.private_relay("https://10.0.2.2")
+
+
 def test_host_policy_requires_matching_container_and_never_accepts_overrides(tmp_path, monkeypatch):
     service = isolation.Isolation(dict(root=str(tmp_path), uid=1000, gib=2, inode=1))
     monkeypatch.setattr(service, "check_root", lambda: None)
@@ -14,7 +28,8 @@ def test_host_policy_requires_matching_container_and_never_accepts_overrides(tmp
     calls = []
     monkeypatch.setattr(service, "apply", lambda *args, **kwargs: calls.append((args, kwargs)))
     request = dict(action="verify", root=str(tmp_path), gib=2, user=str(user), container=str(container), pid=42)
-    for change in (dict(root="/other"), dict(gib=5), dict(mbps=100), dict(pid=43), dict(user=str(uuid.uuid4()))):
+    for change in (dict(root="/other"), dict(gib=5), dict(mbps=100), dict(pid=43), dict(user=str(uuid.uuid4())),
+                   dict(relay="https://192.168.5.6:443")):
         with pytest.raises(ValueError):
             service.handle(request | change)
     service.handle(request)
