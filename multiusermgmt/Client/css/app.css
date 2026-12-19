@@ -88,18 +88,14 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 }
 .auth-brand { display: flex; flex-direction: column; gap: .5rem; align-items: center; text-align: center; }
 .auth-logo { width: min(280px, 85%); height: auto; }
-/* Headline: always one line. On phones the card's text width is about 100vw - 60px and the headline is
-   ~19.8em wide, so dividing by 21.5 leaves ~8% for fonts that set it wider (e.g. iOS PingFang).
-   Viewport units only: no container queries, so older WebViews (WeChat, iOS < 16) get it right too. */
+.auth-brand span { display: inline-block; }
 .auth-brand h1 {
-  margin: 0; white-space: nowrap; font-weight: 600; letter-spacing: .01em; color: var(--brand);
-  font-size: min(1.375rem, calc((100vw - 64px) / 21.5));
+  margin: 0; font-weight: 600; line-height: 1.5; color: var(--brand);
+  font-size: clamp(1rem, 4.8vw, 1.125rem);
 }
-.auth-brand p { margin: .1rem 0 0; color: var(--muted); font-size: .9rem; }
-/* Supporting line: one even style under the headline, two balanced lines at most. */
 .auth-brand .auth-tagline {
-  margin: .45rem auto 0; max-width: 30em; line-height: 1.7; color: var(--muted); text-wrap: balance;
-  font-size: clamp(12px, calc((100vw - 64px) / 25), .9rem);  /* ~85% of the headline, so it stays secondary */
+  margin: .35rem 0 0; line-height: 1.6; color: var(--muted);
+  font-size: clamp(.875rem, 3.8vw, 1rem);
 }
 .auth-title { margin: 0; font-size: 1.2rem; }
 .auth-tabs { display: grid; grid-template-columns: 1fr 1fr; background: #edf2f0; border-radius: 12px; padding: 4px; }
