@@ -653,6 +653,8 @@ hermes -p <profile> chat -Q --continue=web-console --create-if-missing --query=<
 
 上游拒绝请求（HTTP 400/422）时，Relay 返回 400。管理员可查看 `journalctl --user -u hermes-mum --since '10 minutes ago' --no-pager | grep 'upstream_status='`。`field_hint` 仅提示上游错误中提及的已知字段，`-` 表示未识别；不记录原始错误正文。
 
+若 `journalctl --user -u hermes-mum --since '10 minutes ago' --no-pager | grep 'Model relay'` 显示 `upstream_ip_denied=True`，供应商明确拒绝了该 API Key 的来源 IP。请在供应商控制台核对中继服务器经 NAT 或代理后的公网出口 IP 白名单，而非浏览器或容器的内网 IP。其他 `upstream_status=403` 不能据此判断为 IP 问题。
+
 - **信任边界：** 真实密钥由 `MODEL_CONFIG_KEY` 按模型 ID 加密，不下发容器。容器内的转发凭据可被同一运行身份读取，只能用于对应运行中智能体的当前模型；暂停、删除或禁用模型后新请求会被拒绝。它不是用户登录令牌。仅配置可信上游；本阶段不包含按用户限额、计费或完整网关能力。
 - **修改配置不重启容器。** 配置直接写入运行中的容器里该 Agent 的 profile，同一用户的其他 Agent 继续工作。修改模型后，交互窗口的终端在新的会话上重新启动（会话启动时确定模型）。如果连不上 Podman，配置照样保存，接口返回 `applied: false`，页面提示稍后重新保存（恢复 Agent 时也会重新应用）。已暂停的 Agent 需要先恢复才能修改配置。
 

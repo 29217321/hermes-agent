@@ -574,6 +574,16 @@ def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_
     assert overflow.status_code == 400 and overflow.json()["detail"]["code"] == "context_length_exceeded"
     assert "upstream_status=400 context_overflow=True" in caplog.text
     assert MODEL["api_token"] not in overflow.text + caplog.text and "private-text" not in caplog.text
+
+    async def denied(*args, **kwargs):
+        return httpx.Response(403, json={"error": {"code": "access_denied", "id": "private-text",
+                                                   "message": "IP access denied by API-Key restrictions."}})
+
+    monkeypatch.setattr(env.http, "send", denied)
+    rejected = c.post(url, json=body, headers=headers)
+    assert rejected.status_code == 502 and "upstream_ip_denied=True" in caplog.text
+    assert "private-text" not in caplog.text + rejected.text
+    assert "API-Key restrictions" not in caplog.text + rejected.text
     c.post(f"/api/agents/{agent['id']}/pause", headers=auth)
     assert c.post(url, json=body, headers=headers).status_code == 403
 

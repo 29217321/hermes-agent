@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 async def _request_error(response: httpx.Response) -> tuple[bool, str]:
     """Only return known categories and field names, never provider-supplied text."""
-    if response.status_code not in (400, 422):
+    if response.status_code not in (400, 403, 422):
         return False, "-"
     body = bytearray()
     try:
@@ -38,6 +38,10 @@ async def _request_error(response: httpx.Response) -> tuple[bool, str]:
         return False, "-"
     overflow = error.get("code") in ("context_length_exceeded", "context_window_exceeded")
     message = error.get("message")
+    if response.status_code == 403:
+        if error.get("code") == "access_denied" and message == "IP access denied by API-Key restrictions.":
+            logger.warning("Model relay upstream_ip_denied=True: check the API key's outbound IP allowlist")
+        return False, "-"
     fields = ("reasoning_effort", "enable_thinking", "temperature", "top_p", "max_tokens",
               "max_completion_tokens", "tool_choice", "parallel_tool_calls", "tools", "stream_options",
               "response_format", "messages", "model")
