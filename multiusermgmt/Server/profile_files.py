@@ -12,6 +12,20 @@ def directory(parent, name):
     return os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
 
 
+def export_names(folder):
+    def fail(error):
+        raise error
+
+    for base, _, files, parent in os.fwalk(".", dir_fd=folder, follow_symlinks=False, onerror=fail):
+        for filename in files:
+            try:
+                info = os.stat(filename, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                yield os.path.join(base, filename).removeprefix("./")
+
+
 def main():
     action, profile, name = json.loads(os.environ["FILE_REQUEST"])
     root = os.open("/agent-data", os.O_DIRECTORY)
@@ -19,16 +33,17 @@ def main():
     home = os.open(profile, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=profiles)
     folder = directory(home, "exports" if action in ("list", "export") else "attachments")
     if action == "list":
-        names = []
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if entry.is_file(follow_symlinks=False):
-                    names.append(entry.name)
-                    if len(names) >= 200:
-                        break
         with open("/tmp/result", "x") as result:
-            json.dump(names, result)
+            json.dump(sorted(export_names(folder)), result)
         return
+    if action == "export":
+        *parents, name = name.split("/")
+        for part in parents:
+            if part in ("", ".", ".."):
+                raise ValueError("invalid export directory")
+            child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = child
     if not name or name in (".", "..") or "/" in name:
         raise ValueError("invalid file name")
     if action == "delete":

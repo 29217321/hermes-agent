@@ -429,6 +429,8 @@ def test_console_attachments(env, admin_client, monkeypatch):
         return c.post(url, files={"file": (name, data)}, headers=auth)
 
     assert upload("bad.png", b"text").status_code == 422
+    assert upload("bad.webp", b"text").json()["detail"]["code"] == "bad_filename"
+    assert upload("large.txt", b"x" * (20 * 1024**2)).status_code == 413
     assert upload("../test.txt", b"text").status_code == 422
     files = [upload("picture.png", image.getvalue()), upload("second.png", image.getvalue()),
              upload("note.txt", b"visible in relay")]
@@ -465,7 +467,13 @@ def test_console_attachments(env, admin_client, monkeypatch):
     assert c.post("/api/relay/v1/chat/completions", headers=headers, json=body).status_code == 422
     assert c.delete(url + "/" + ids[0], headers=auth).status_code == 204
     assert len(env.runtime.files) == 2
-    assert c.get(url + "/exports", headers=auth).json() == ["report.txt"]
+    assert c.get(url + "/exports", headers=auth).json() == ["report.txt", "图表/plot.svg"]
+    direct = url + "/exports/download"
+    assert c.get(direct, params={"name": "../config.yaml"}, headers=auth).status_code == 422
+    assert c.get(direct, params={"name": "report.txt"}, headers=other).status_code == 404
+    response = c.get(direct, params={"name": "图表/plot.svg"}, headers=auth)
+    assert response.content == b"report" and "plot.svg" in response.headers["Content-Disposition"]
+    assert len(env.runtime.files) == 2
     assert c.post(url + "?export=../config.yaml", headers=auth).status_code == 422
     result = c.post(url + "?export=report.txt", headers=auth).json()
     assert result["status"] == "generated"
@@ -561,8 +569,11 @@ def test_profile_script_creates_the_profile_and_writes_and_reverts_the_model(tmp
                                       MUM_MODEL_TOKEN="sk-1")
     assert code == 0 and calls == [
         f"profile create {p} --no-alias --no-credentials",
+        f"-p {p} config set sessions.auto_prune false",
+        f"-p {p} config set terminal.cwd {tmp_path}/profiles/{p}/exports",
         f"-p {p} config set model.default {tricky}", f"-p {p} config set model.api_key sk-1"]
     home = tmp_path / "profiles" / p
+    assert (home / "exports").is_dir()
     assert (home / ".multiusermgmt-model").exists() and not (tmp_path / "pwned").exists()
 
     calls, _ = _run_profile_script(tmp_path)  # model removed: exactly what was set is unset; no re-create
@@ -584,7 +595,9 @@ def test_profile_script_applies_managed_settings_and_soul_and_restores_hermes_so
     tricky = "x $(touch pwned) `touch pwned`"
     calls, code = _run_profile_script(tmp_path, MUM_CONFIG_SET="agent.max_turns=40\ndisplay.personality=concise",
                                       MUM_SOUL=f"你是小唐。\n{tricky}")
-    assert code == 0 and calls[1:] == [f"-p {p} config set agent.max_turns 40",
+    assert code == 0 and calls[1:] == [f"-p {p} config set sessions.auto_prune false",
+                                       f"-p {p} config set terminal.cwd {tmp_path}/profiles/{p}/exports",
+                                       f"-p {p} config set agent.max_turns 40",
                                        f"-p {p} config set display.personality concise"]
     assert (home / "SOUL.md").read_text(encoding="utf-8") == f"你是小唐。\n{tricky}\n"
     assert not (tmp_path / "pwned").exists()

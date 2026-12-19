@@ -21,14 +21,14 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from agent_runtime import RuntimeUnavailable
 from agents_routes import _owned_agent, _user_guard, container_spec, load_agent
 from deps import CurrentUserDep, PoolDep, RuntimeDep, api_error
-from policy import Storage
+from policy import MAX_ATTACHMENTS, Storage
 from terminal_sessions import AgentNotRunning, InputRejected
 
 router = APIRouter(prefix="/api/agents/{agent_id}/attachments", tags=["attachments"])
 logger = logging.getLogger(__name__)
 MB = 1024**2
 OFFICE = "application/vnd.openxmlformats-officedocument."
-TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp",
+TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
          "txt": "text/plain", "md": "text/markdown", "log": "text/plain", "csv": "text/csv",
          "json": "application/json", "pdf": "application/pdf", "docx": OFFICE + "wordprocessingml.document",
          "xlsx": OFFICE + "spreadsheetml.sheet", "pptx": OFFICE + "presentationml.presentation"}
@@ -113,11 +113,23 @@ async def history(agent_id: UUID, user: CurrentUserDep, pool: PoolDep):
             "extensions": list(TYPES), "exports": f"/opt/data/profiles/{agent['profile']}/exports"}
 
 
-@router.get("/exports")
+@router.get("/exports", dependencies=[Depends(file_slot)])
 async def exports(agent_id: UUID, user: CurrentUserDep, pool: PoolDep, runtime: RuntimeDep):
     agent = await _owned_agent(pool, user, agent_id)
+    if not limits(agent).enabled:
+        raise api_error(409, "disabled", "平台未开启附件功能")
     names = json.loads(await transfer(runtime, agent, "list", ""))
-    return [n for n in names if n.rpartition(".")[2].lower() in TYPES and not re.search(r"[\ud800-\udfff]", n)]
+    return [n for n in names if not re.search(r"[\ud800-\udfff]", n)]
+
+
+@router.get("/exports/download", dependencies=[Depends(file_slot)])
+async def download_export(agent_id: UUID, name: str, user: CurrentUserDep, pool: PoolDep, runtime: RuntimeDep):
+    agent = await _owned_agent(pool, user, agent_id)
+    if not limits(agent).enabled:
+        raise api_error(409, "disabled", "平台未开启附件功能")
+    if "\0" in name or any(part in ("", ".", "..") for part in name.split("/")):
+        raise api_error(422, "bad_filename", "生成文件路径无效")
+    return file_response(await transfer(runtime, agent, "export", name), name.rsplit("/", 1)[-1])
 
 
 def check_file(agent, name, size, generated):
@@ -127,7 +139,7 @@ def check_file(agent, name, size, generated):
     image = TYPES[extension(name)].startswith("image/")
     if image and not generated and not (agent["capabilities"] or {}).get("supports_vision"):
         raise api_error(422, "no_vision", "当前模型不支持图片，请先切换模型")
-    if not 0 < size <= (policy.images_mb if image else policy.files_mb) * MB:
+    if not 0 < size < (policy.images_mb if image else policy.files_mb) * MB:
         raise api_error(413, "invalid_size", "文件为空或超出单文件限制")
     return policy
 
@@ -197,8 +209,12 @@ async def download(agent_id: UUID, file_id: UUID, user: CurrentUserDep, pool: Po
             AND expires_at>now() AND status!='pending'""", (agent_id, file_id))).fetchone()
     if not row:
         raise api_error(404, "not_found", "附件不存在或已过期")
-    return Response(await read_file(runtime, agent, row), media_type="application/octet-stream",
-                    headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(row["original_name"]),
+    return file_response(await read_file(runtime, agent, row), row["original_name"])
+
+
+def file_response(data, name):
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(name),
                              "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
@@ -241,7 +257,7 @@ async def cleanup(pool, runtime):
 
 
 async def submit(pool, terminals, agent_id, user_id, viewer, ids):
-    if not isinstance(ids, list) or not 1 <= len(ids) <= 10 or not all(isinstance(i, str) for i in ids):
+    if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_ATTACHMENTS or not all(isinstance(i, str) for i in ids):
         raise InputRejected("附件列表无效")
     keys = [UUID(i) for i in ids]
     async with pool.connection() as conn:
@@ -286,7 +302,7 @@ async def expand(pool, state, agent_id, messages):
            and isinstance(part.get("text"), str) for k in MARKER.findall(part["text"])]
     if not ids:
         return
-    if len(ids) > 10 or len(set(ids)) != len(ids):
+    if len(ids) > MAX_ATTACHMENTS or len(set(ids)) != len(ids):
         raise api_error(422, "invalid_files", "附件引用无效")
     async with state.file_slots:
         await _expand_parts(pool, state.runtime, agent_id, ids, parts)
@@ -298,6 +314,8 @@ async def _expand_parts(pool, runtime, agent_id, ids, parts):
         agent = await load_agent(conn, agent_id)
         if not agent or not limits(agent).enabled:
             raise api_error(409, "disabled", "附件不可用")
+        if len(ids) > limits(agent).count:
+            raise api_error(422, "invalid_files", "附件数量超限")
         rows = await (await conn.execute("""SELECT * FROM agent_attachments WHERE agent_id=%s
             AND console_session=%s AND id=ANY(%s) AND status='attached' AND expires_at>now()""",
                                          (agent_id, agent["console_session"], ids))).fetchall()

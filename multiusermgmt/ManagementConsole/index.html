@@ -97,9 +97,9 @@
               <label class="check"><input type="checkbox" name="uploads">允许上传、发送附件和导入生成文件</label>
               <p>关闭后仍可下载或删除历史文件。图片需要模型支持图像理解，每次发送图片合计最多 30 MiB。</p>
               <div class="grid">
-                <label>单张图片（MiB）<input name="images_mb" type="number" min="1" max="20" required></label>
-                <label>单份文档（MiB）<input name="files_mb" type="number" min="1" max="40" required></label>
-                <label>每条消息附件数<input name="file_count" type="number" min="1" max="10" required></label>
+                <label>单张图片小于（MiB）<input name="images_mb" type="number" min="1" max="20" required></label>
+                <label>单份文档小于（MiB）<input name="files_mb" type="number" min="1" max="20" required></label>
+                <label>每条消息附件数<input name="file_count" type="number" min="1" max="5" required></label>
                 <label>每个智能体（MiB）<input name="agent_mb" type="number" min="1" max="1048576" required></label>
                 <label>每个用户（MiB）<input name="user_mb" type="number" min="1" max="1048576" required></label>
                 <label>未发送保留（小时）<input name="draft_hours" type="number" min="1" max="720" required></label>
@@ -127,7 +127,7 @@
               </fieldset>
             </article>
           </section>
-          <footer><button>保存全部配置</button><span id="updated"></span></footer>
+          <footer class="save-actions"><span id="updated"></span><button>保存全部配置</button></footer>
           <p>一并保存前三页的更改，立即同步运行中智能体的配置文件。暂停的智能体恢复时同步。已有容器的资源限制需单独部署。</p>
         </form>
         <section id="sync" hidden>
@@ -153,5 +153,18 @@
       </main>
     </div>
   </div>
+  <dialog id="message-dialog" aria-labelledby="message-title" aria-describedby="message-body">
+    <form method="dialog">
+      <div class="dialog-head">
+        <h2 id="message-title"></h2>
+        <button class="secondary" value="cancel" aria-label="关闭" title="关闭">×</button>
+      </div>
+      <p id="message-body"></p>
+      <div class="dialog-actions">
+        <button class="secondary" value="cancel" autofocus>取消</button>
+        <button value="confirm">确定</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

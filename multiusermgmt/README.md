@@ -527,12 +527,16 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 
 浏览器直接显示 Hermes 原生输入区、提示和状态栏。键盘输入由 xterm.js 通过 WebSocket 的 `input` 消息发送到 PTY。
 
-**附件与智能体文件。** 在独立工具栏选择文件，上传完成后点「发送附件」。先处理终端中未提交的文字。「附件与下载」可恢复本次对话未发送的附件、下载或删除历史附件。要收取智能体生成的文件，让它将文件写入面板所示的 `/opt/data/profiles/<profile>/exports/`，然后「扫描生成目录」→「导入」→「下载」。只扫描顶层前 200 个普通文件，导入是快照，删除附件不会删除工作区原件，也不会撤回已发给模型的内容。
+**历史记录与配额。** Hermes 在剩余空间不足 2 GiB 时会询问是否自动清理历史。2 GiB 配额下少量写入即可触发，显示值可能仍为 2.0 GB。新建 Profile 时通过 Hermes CLI 设置 `sessions.auto_prune=false`，保留历史、不再询问，后续同步不覆盖用户选择。已有 Profile 在提示处输入 `n` 即可。此设置不会增加可用空间，真正接近配额时仍需清理文件。
 
-- **支持格式：** PNG、JPEG、WebP（静态、最多 2000 万像素，仅支持图像理解的模型可发送）；UTF-8 的 TXT、MD、CSV、JSON、LOG；有文字层的 PDF、DOCX、XLSX、PPTX。使用常规文件名（字母、汉字、数字、空格、下划线、短横线、括号、点）。不做 OCR，不运行宏，不支持加密文件、旧式 Office 二进制文件。文档解析在独立进程运行，Linux 限制为 512 MiB 地址空间、8 秒 CPU、12 秒总时长。
+**上传与下载。** 在「上传」选取图片或文件，手机也可以拍照。先处理终端中未提交的文字，上传完成后点「发送附件」。历史附件支持下载、删除和重新加入本次对话未发送的附件，超过 5 行滚动。删除不会撤回已发给模型的内容。
+
+每次打开「下载」自动扫描当前智能体的 `/opt/data/profiles/<profile>/exports/` 及子目录，超过 3 行滚动。可直接下载普通文件（单文件最多 40 MiB，不跟随符号链接，不读取多重硬链接），不另存附件副本。原生 Console 从此目录启动，新 Profile 的 `terminal.cwd` 也设为此目录；工具或用户指定其他路径时，需让智能体将交付文件另存到此目录。点击状态旁的「属性」可查看模型、运行环境和配置方案。
+
+- **上传格式：** PNG、JPG、JPEG（静态、最多 2000 万像素，仅支持图像理解的模型可发送）；UTF-8 的 TXT、MD、CSV、JSON、LOG；有文字层的 PDF、DOCX、XLSX、PPTX。使用常规文件名（字母、汉字、数字、空格、下划线、短横线、括号、点）。不做 OCR，不运行宏，不支持加密文件、旧式 Office 二进制文件。文档解析在独立进程运行，Linux 限制为 512 MiB 地址空间、8 秒 CPU、12 秒总时长。
 - **存储：** 按新版 `Server/sql/01_schema.sql` 初始化，`init.sh` 安装 `Server/requirements.txt`。数据库 `agent_attachments` 只保存元数据，通过 `agents` 确定归属。原件在 Profile 的 `attachments/` 下使用 UUID 命名。通过相应主机的 Podman API 和无网络的临时容器传输，无需 Master 挂载 Slave 文件系统；使用预装模式的只读 Python 环境，独立镜像须有 `python3`。拒绝符号链接，读取时限制普通文件、单一硬链接，复核托管附件 SHA-256。同一用户的多个 Profile 仍共享容器身份。
-- **管理后台 → 附件与存储管理：** 默认开启，每条 5 个，图片 10 MiB/张、文档 20 MiB/份、智能体 500 MiB、用户 2048 MiB。单次图片合计最多 30 MiB，每用户最多 2000 个托管文件。未发送默认 24 小时、已发送及已导入 30 天。每 15 分钟回收过期文件及中断上传的预留；主机不可用时重试。仅统计托管文件，不是工作区磁盘配额。
-- **网页 / 桌面 API：** 在站点服务前缀下用 Bearer 访问 `/api/agents/{id}/attachments`：`GET` 返回 `items`、`limits`、`vision`、`extensions` 和生成目录；`POST` 用 multipart 字段 `file` 一次上传一个文件，返回含 `id` 的元数据；`GET /exports` 列出生成文件，`POST ?export=<编码后的文件名>` 导入；`GET /{file_id}` 下载、`DELETE /{file_id}` 删除。浏览器不会提交任意文件路径。
+- **管理后台 → 附件与存储管理：** 默认开启，每条最多 5 个，图片和文档单文件均小于 20 MiB，可调低。智能体 500 MiB、用户 2048 MiB。单次发送图片合计最多 30 MiB，每用户最多 2000 个托管文件。未发送默认 24 小时、已发送及已导入 30 天。每 15 分钟回收过期文件及中断上传的预留；主机不可用时重试。仅统计托管文件，不是工作区磁盘配额。
+- **网页 / 桌面 API：** 在站点服务前缀下用 Bearer 访问 `/api/agents/{id}/attachments`：`GET` 返回 `items`、`limits`、`vision`、`extensions` 和生成目录；`POST` 用 multipart 字段 `file` 一次上传一个文件，返回含 `id` 的元数据；`GET /exports` 列出生成文件，`GET /exports/download?name=<编码后的相对路径>` 直接下载，`POST ?export=<编码后的文件名>` 导入顶层附件；`GET /{file_id}` 下载、`DELETE /{file_id}` 删除。
 - **提交与推理：** WebSocket 发送 `{"type":"attachments","attachment_ids":["UUID1","UUID2"]}`，`submitted` 只表示已交给终端，不代表模型已回答。仅同智能体、当前话题、就绪且未过期的文件可提交一次。Hermes 看到文件名及 `[TG:…]` 引用；平台 Relay 在最新用户消息中校验并展开引用，多图按顺序发送为独立 `image_url`，每份文档最多提取 12000 字符，附原件路径供工具读取。历史消息不反复展开。展开内容占用真实上游上下文和流量，终端本地预估可能偏低。请勿上传敏感信息。
 
 每个智能体最多一个终端会话：服务端检查 rootless Podman，显式以非 root 用户执行 `podman exec -t`，固定启动脚本核对实际 UID 后按参数列表启动 `hermes -p <配置方案> chat --cli --continue=web-console[-n] --create-if-missing`。终端属于服务端，而不属于某个浏览器窗口。浏览器经 WebSocket 附着上去，可以随时离开、再附着：

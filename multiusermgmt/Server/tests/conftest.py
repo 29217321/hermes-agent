@@ -73,7 +73,7 @@ class FakeRuntime:
         elif action == "delete":
             self.files.pop(key, None)
         elif action == "list":
-            return json.dumps(["report.txt"]).encode()
+            return json.dumps(["report.txt", "图表/plot.svg"]).encode()
         elif action == "export":
             return b"report"
         else:
@@ -182,7 +182,7 @@ class FakeRuntime:
     def check_native_console(self, host, container_name, user_id, *, verify_only=False):
         return "100:42"
 
-    def open_terminal(self, host, container_name, argv, cols, rows):
+    def open_terminal(self, host, container_name, argv, cols, rows, *, profile):
         self._reach(host)
         assert self.containers[container_name].state == "running"
         ours, theirs = socket.socketpair()

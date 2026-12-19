@@ -46,7 +46,7 @@ def office(data, ext):
 
 
 def preview(data, ext):
-    formats = {"jpg": "JPEG", "jpeg": "JPEG", "png": "PNG", "webp": "WEBP"}
+    formats = {"jpg": "JPEG", "jpeg": "JPEG", "png": "PNG"}
     if ext in formats:
         with Image.open(io.BytesIO(data), formats=[formats[ext]]) as image:
             if image.width * image.height > 20_000_000 or getattr(image, "is_animated", False):

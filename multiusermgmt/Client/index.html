@@ -25,7 +25,10 @@
   </div>
   <dialog id="agent-config" class="confirm-dialog config-dialog" aria-labelledby="config-dialog-title">
     <div class="config-form">
-      <h2 id="config-dialog-title">配置智能体 · <span></span></h2>
+      <div class="dialog-head">
+        <h2 id="config-dialog-title">配置智能体 · <span></span></h2>
+        <button class="dialog-close" type="button" data-close aria-label="关闭" title="关闭">×</button>
+      </div>
       <div class="tabs" role="tablist" aria-label="配置项">
         <button class="tab" role="tab" id="config-tab-connectors" aria-controls="config-panel-connectors" aria-selected="true">连接器</button>
         <button class="tab" role="tab" id="config-tab-model" aria-controls="config-panel-model" aria-selected="false" tabindex="-1">模型选择</button>
@@ -229,7 +232,6 @@
           <p class="form-status" role="status" hidden></p>
         </section>
       </div>
-      <div class="dialog-actions"><button class="btn btn-ghost" type="button" data-close>关闭</button></div>
     </div>
   </dialog>
   <noscript><p class="noscript">本应用需要启用 JavaScript。</p></noscript>

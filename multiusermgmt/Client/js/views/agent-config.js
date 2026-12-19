@@ -13,6 +13,7 @@ function bindTabs(dialog, signal) {
       document.getElementById(button.getAttribute('aria-controls')).hidden = !active;
     }
     dialog.scrollTop = 0;
+    dialog.querySelector('.tab-panels').scrollTop = 0;
   }
   tabs.forEach((tab, index) => {
     tab.addEventListener('click', () => select(tab), { signal });

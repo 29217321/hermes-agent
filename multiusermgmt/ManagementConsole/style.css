@@ -43,6 +43,17 @@ main { width:min(100%,840px); padding:clamp(20px,4vw,54px); min-width:0 }
 article > :last-child { margin-bottom:0 }
 footer { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin:24px 0 14px }
 footer span { margin:0 }
+.save-actions { justify-content:flex-end }
+.save-actions span { margin-right:auto }
+dialog { width:min(440px,94vw); padding:0; border:0; border-radius:16px; color:inherit; box-shadow:0 20px 64px #12273438 }
+dialog::backdrop { background:#102a3590 }
+.dialog-head,.dialog-actions { display:flex; align-items:center; gap:12px; padding:14px 20px }
+.dialog-head { justify-content:space-between; border-bottom:1px solid #dde6eb }
+.dialog-head h2 { margin:0; font-size:18px }
+.dialog-head button { padding:0; width:44px; font-size:24px }
+dialog p { margin:20px; font-size:15px }
+dialog .secondary { color:#425a67; background:#f3f6f8 }
+.dialog-actions { justify-content:flex-end; border-top:1px solid #dde6eb }
 #status:not(:empty) { padding:14px; background:white; border-left:4px solid currentColor }
 .counts { display:grid; grid-template-columns:repeat(3,1fr); gap:8px }
 .counts div,#records article { padding:14px; background:white; border:1px solid #dde6eb; border-radius:12px }

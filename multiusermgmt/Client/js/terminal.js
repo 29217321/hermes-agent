@@ -58,7 +58,7 @@ export function createTerminal(agent, { paused = false } = {}) {
     screen, notice);
   const files = attachments(agent, element, latest, sendJson, showNotice);
   const term = new Terminal({
-    disableStdin: true, cursorBlink: false, altClickMovesCursor: false,
+    disableStdin: true, cursorBlink: true, altClickMovesCursor: false,
     scrollback: 10000, convertEol: false, allowProposedApi: false, minimumContrastRatio: 1,
     fontSize: mobile.matches ? 13 : 14,
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", "Microsoft YaHei Mono", monospace',
@@ -70,6 +70,23 @@ export function createTerminal(agent, { paused = false } = {}) {
     latest.hidden = buffer.viewportY >= buffer.baseY;
   }
   term.onScroll(updateLatest);
+
+  // Scroll xterm's buffer, not the page or the hidden input focused by a tap.
+  let touchY = null;
+  screen.addEventListener('touchstart', event => {
+    touchY = event.touches.length === 1 ? event.touches[0].clientY : null;
+  }, { passive: true });
+  screen.addEventListener('touchmove', event => {
+    if (touchY === null || event.touches.length !== 1) return;
+    const rowHeight = screen.querySelector('.xterm-screen')?.clientHeight / term.rows;
+    if (!rowHeight) return;
+    const lines = Math.trunc((touchY - event.touches[0].clientY) / rowHeight);
+    if (!lines) return;
+    event.preventDefault();
+    event.stopPropagation();
+    term.scrollLines(lines);
+    touchY -= lines * rowHeight;
+  }, { passive: false });
 
   function showNotice(text, tone = 'info') {
     notice.textContent = text;
@@ -160,7 +177,10 @@ export function createTerminal(agent, { paused = false } = {}) {
       term.reset();
       exited = false;
       if (writable) state.textContent = '就绪';
-      showNotice('已开始新话题。之前的对话仍保存在智能体的历史中，长期记忆不受影响。', 'success');
+      // Keep the PTY height stable while Hermes draws its first frame.
+      showNotice('');
+      term.scrollToBottom();
+      refit();
       focus();
     } else if (message.type === 'exited') {
       exited = true;

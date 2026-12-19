@@ -1,5 +1,18 @@
 "use strict";
 const $ = selector => document.querySelector(selector);
+
+function showMessage(body, action) {
+  const dialog = $("#message-dialog");
+  $("#message-title").textContent = action || "操作提示";
+  $("#message-body").textContent = body;
+  dialog.querySelector(".dialog-actions .secondary").hidden = !action;
+  dialog.querySelector('[value="confirm"]').textContent = action || "确定";
+  dialog.returnValue = "cancel";
+  dialog.showModal();
+  return new Promise(resolve => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), {once: true});
+  });
+}
 const form = $("#defaults");
 const fields = form.elements;
 const login = $("#login");
@@ -107,13 +120,13 @@ function addModel(model) {
   inputs.enabled.onchange = () => {
     if (!inputs.enabled.checked && defaultModel.value === model.id) {
       inputs.enabled.checked = true;
-      alert("请先更改平台默认模型。");
+      showMessage("请先更改平台默认模型。");
     }
     refreshModels();
   };
-  card.querySelector(".remove").onclick = () => {
-    if (defaultModel.value === model.id) return alert("请先更改平台默认模型。");
-    if (!confirm("确认删除此模型？如已被引用，保存会失败，请改为停用。")) return;
+  card.querySelector(".remove").onclick = async () => {
+    if (defaultModel.value === model.id) return showMessage("请先更改平台默认模型。");
+    if (!await showMessage("确认删除此模型？如已被引用，保存会失败，请改为停用。", "删除模型")) return;
     card.remove();
     refreshModels();
   };
@@ -290,9 +303,9 @@ form.onsubmit = async event => {
 };
 $("#deploy").onclick = async () => {
   if (runtimeFields.some(key => fields[key].valueAsNumber !== published[key])) {
-    return alert("运行环境配置尚未保存，请先保存全部配置。");
+    return showMessage("运行环境配置尚未保存，请先保存全部配置。");
   }
-  if (!confirm("将已保存的资源限制部署到已有容器，可能中断任务和对话。确定继续吗？")) return;
+  if (!await showMessage("将已保存的资源限制部署到已有容器，可能中断任务和对话。确定继续吗？", "确认部署")) return;
   await runChange("正在部署资源限制…", async () => {
     const result = await api("runtime/apply", "POST");
     statusLine.className = result.failed ? "error" : "";

@@ -83,12 +83,19 @@ export const agentsChanged = () => window.dispatchEvent(new Event(AGENTS_CHANGED
 
 let dialogCount = 0;
 
+export function dialogHeader(title, id) {
+  return h('div', { class: 'dialog-head' },
+    h('h2', { id }, title),
+    h('button', { type: 'button', class: 'dialog-close', 'aria-label': '关闭', title: '关闭',
+      onClick: event => event.currentTarget.closest('dialog').close('cancel') }, '×'));
+}
+
 // Modal confirmation; resolves true only for the confirm button (Esc and "取消" resolve false).
 export function confirmDialog({ title, body, confirmLabel }) {
   const titleId = `dialog-title-${++dialogCount}`;
   const dialog = h('dialog', { class: 'confirm-dialog', 'aria-labelledby': titleId },
     h('form', { method: 'dialog' },
-      h('h2', { id: titleId }, title),
+      dialogHeader(title, titleId),
       h('p', {}, body),
       h('div', { class: 'dialog-actions' },
         h('button', { class: 'btn btn-ghost', value: 'cancel', autofocus: true }, '取消'),
@@ -117,7 +124,7 @@ export function typedConfirmDialog({ title, body, expected, confirmLabel }) {
   const confirm = h('button', { class: 'btn btn-danger', value: 'confirm', disabled: true }, confirmLabel);
   const dialog = h('dialog', { class: 'confirm-dialog', 'aria-labelledby': titleId },
     h('form', { method: 'dialog' },
-      h('h2', { id: titleId }, title),
+      dialogHeader(title, titleId),
       h('p', {}, body),
       h('label', { class: 'field' }, h('span', { class: 'field-label' }, `请输入「${expected}」以确认`), input),
       h('div', { class: 'dialog-actions' },

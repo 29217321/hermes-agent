@@ -67,9 +67,15 @@ export function renderAgentConsole(pane, agentId) {
   const status = statusLine();
   const heading = h('h1', {}, '智能体');
   const badgeSlot = h('span', {});
-  const meta = h('code', { class: 'agent-container' });
+  const meta = h('div', { class: 'agent-meta console-properties', id: 'agent-properties', hidden: true });
+  const properties = h('button', { class: 'btn btn-ghost btn-small', type: 'button',
+    'aria-controls': meta.id, 'aria-expanded': 'false' }, '属性 +');
+  properties.addEventListener('click', () => {
+    meta.hidden = !meta.hidden;
+    properties.setAttribute('aria-expanded', String(!meta.hidden));
+    properties.textContent = meta.hidden ? '属性 +' : '属性 −';
+  });
   const body = h('div', { class: 'console-body' });
-  const modelLine = h('span', { class: 'agent-meta console-model' });
   const pauseButton = h('button', { class: 'btn btn-ghost btn-small', type: 'button',
     title: '关闭控制台，暂停该智能体及其定时任务。恢复后可继续使用。' }, '暂停智能体');
   const resumeButton = h('button', { class: 'btn btn-primary btn-small', type: 'button' }, '恢复');
@@ -81,7 +87,7 @@ export function renderAgentConsole(pane, agentId) {
   pane.replaceChildren(h('section', { class: 'panel panel-console' },
     h('a', { class: 'back-link', href: '#/app/agents' }, '← 我的智能体列表'),
     h('header', { class: 'panel-head' },
-      h('div', { class: 'console-heading' }, h('div', { class: 'console-title' }, heading, badgeSlot, modelLine), meta),
+      h('div', { class: 'console-heading' }, h('div', { class: 'console-title' }, heading, badgeSlot, properties), meta),
       h('div', { class: 'console-actions' }, modelButton, pauseButton, resumeButton, deleteButton)),
     status, body));
 
@@ -197,8 +203,7 @@ export function renderAgentConsole(pane, agentId) {
     current = agent;
     heading.textContent = agent.name;
     showActions(agent);
-    meta.textContent = agentIds(agent);
-    modelLine.textContent = modelSummaryText(agent);
+    meta.textContent = `${modelSummaryText(agent)} * 智能体运行环境：${agent.container_name} * 配置方案：${agent.profile}`;
     if (agent.status === 'creating') {
       setStatus(status, '智能体正在创建，完成后会自动打开交互窗口…', 'info');
       await sleep(2000);

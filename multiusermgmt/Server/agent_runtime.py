@@ -124,7 +124,12 @@ unset_key() {
 if [ ! -e "$home/config.yaml" ] && [ ! -e "$home/SOUL.md" ]; then
   hermes profile create "$P" --no-alias --no-credentials </dev/null >/dev/null || {
     echo "[multiusermgmt] could not create profile $P" >&2; exit 1; }
+  # A 2 GiB quota immediately trips Hermes' absolute low-space prompt. Keep history by default.
+  hp config set sessions.auto_prune false || warn sessions.auto_prune
+  hp config set terminal.cwd "$home/exports" || warn terminal.cwd
 fi
+mkdir -p "$home/exports" && [ ! -L "$home/exports" ] || {
+  echo "[multiusermgmt] invalid exports directory" >&2; exit 1; }
 # A paused agent's profile is parked (PARK_SCRIPT); the gateway serves it again on its next rescan.
 rm -f "$home/gateway.parked" || warn gateway.parked
 marker="$home/.multiusermgmt-model"
@@ -391,7 +396,7 @@ class AgentRuntime(Protocol):
     def resume(self, host: str, container_name: str) -> None: ...
     def exec_stream(self, host: str, container_name: str, argv: list[str], timeout: int = 900) -> Iterator[ExecEvent]: ...
     def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
-                      rows: int) -> tuple[str, socket.socket]: ...
+                      rows: int, *, profile: str) -> tuple[str, socket.socket]: ...
     def check_native_console(self, host: str, container_name: str, user_id: uuid.UUID, *,
                              verify_only: bool = False) -> str: ...
     def resize_terminal(self, host: str, exec_id: str, cols: int, rows: int) -> None: ...
@@ -985,7 +990,7 @@ class PodmanRuntime:
                                user=user, container=container, pid=pid)
 
     def open_terminal(self, host: str, container_name: str, argv: list[str], cols: int,
-                      rows: int) -> tuple[str, socket.socket]:
+                      rows: int, *, profile: str) -> tuple[str, socket.socket]:
         """Start ``argv`` in the container on a pseudo-terminal and return (exec id, the connection carrying it).
 
         Like ``podman exec -it``: the exec is created through the API, then started on a raw connection to the
@@ -1002,7 +1007,7 @@ class PodmanRuntime:
                        "console", user.split(":")[0], *self._container_argv(argv)]
             created = client.api.post(f"/containers/{container_name}/exec", data=json.dumps(
                 {"AttachStdin": True, "AttachStdout": True, "AttachStderr": True, "Tty": True,
-                 "User": user, "Privileged": False,
+                 "User": user, "Privileged": False, "WorkingDir": f"{AGENT_DATA_DIR}/profiles/{profile}/exports",
                  "Env": [f"{k}={v}" for k, v in TERMINAL_ENV.items()], "Cmd": command}))
             created.raise_for_status()
             exec_id = created.json()["Id"]

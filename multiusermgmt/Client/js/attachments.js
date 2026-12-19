@@ -1,5 +1,5 @@
 import { api } from './api.js';
-import { h, formatTime } from './dom.js';
+import { confirmDialog, dialogHeader, h, formatTime } from './dom.js';
 
 const button = (text, onClick) => h('button', { class: 'btn btn-small', type: 'button', onClick }, text);
 const size = bytes => `${Math.ceil(bytes / 1024)} KiB`;
@@ -8,12 +8,27 @@ const labels = { ready: '未发送', attached: '已发送', generated: '智能�
 export function attachments(agent, element, latest, send, notice) {
   const path = `api/agents/${agent.id}/attachments`;
   const tray = h('div', { class: 'file-tray', hidden: true });
-  const list = h('div');
+  const list = h('div', { role: 'tabpanel', id: 'file-list' });
   const error = h('p', { role: 'alert' });
   const picker = h('input', { type: 'file', multiple: true, hidden: true });
   const camera = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
-  const dialog = h('dialog', { class: 'file-panel' }, button('关闭', () => dialog.close()),
-    h('h3', {}, '智能体文件'), error, list, picker, camera);
+  const fileTitle = '上传与下载';
+  const tabs = ['上传', '下载'].map((text, index) => h('button', {
+    class: 'tab', type: 'button', role: 'tab', id: `file-tab-${index}`, 'aria-controls': list.id,
+    onClick: () => select(index),
+    onKeyDown: event => {
+      if (['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+        event.preventDefault();
+        tabs[1 - index].focus();
+        tabs[1 - index].click();
+      }
+    },
+  }, text));
+  const content = h('div', { class: 'file-content' }, error, list, picker, camera);
+  const dialog = h('dialog', { class: 'confirm-dialog file-panel', 'aria-label': fileTitle },
+    dialogHeader(fileTitle), h('div', { class: 'tabs', role: 'tablist', 'aria-label': fileTitle }, tabs), content);
+  let request = 0;
+  dialog.addEventListener('close', () => { request++; });
   const drafts = new Set();
   let writable = false;
   let pending = false;
@@ -60,11 +75,11 @@ export function attachments(agent, element, latest, send, notice) {
       if (drafts.size + files.length > limits.count) throw new Error(`每条消息最多 ${limits.count} 个附件`);
       for (const file of files) {
         const ext = file.name.split('.').pop().toLowerCase();
-        const image = ['jpg', 'jpeg', 'png', 'webp'].includes(ext);
+        const image = ['jpg', 'jpeg', 'png'].includes(ext);
         if (!extensions.includes(ext)) throw new Error(`不支持该格式：${file.name}`);
         if (image && !vision) throw new Error('当前模型不支持图片，请先切换模型');
         const max = image ? limits.images_mb : limits.files_mb;
-        if (!file.size || file.size > max * 1024 ** 2) throw new Error(`${file.name} 不能为空或超过 ${max} MiB`);
+        if (!file.size || file.size >= max * 1024 ** 2) throw new Error(`${file.name} 不能为空且须小于 ${max} MiB`);
       }
       const queue = files.map(file => [file, card(file.name, file.size)]);
       for (const [file, item] of queue) {
@@ -103,50 +118,73 @@ export function attachments(agent, element, latest, send, notice) {
   element.addEventListener('dragover', e => e.preventDefault());
   element.addEventListener('drop', e => { e.preventDefault(); add([...e.dataTransfer.files]); });
 
-  async function download(file) {
-    const url = URL.createObjectURL(await api(`${path}/${file.id}`, { download: true }));
-    h('a', { href: url, download: file.original_name }).click();
+  async function download(endpoint, name) {
+    const url = URL.createObjectURL(await api(`${path}/${endpoint}`, { download: true }));
+    h('a', { href: url, download: name }).click();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   }
-  async function open() {
-    if (!dialog.open) dialog.showModal();
+  async function select(index) {
+    const version = ++request;
+    tabs.forEach((tab, i) => {
+      tab.setAttribute('aria-selected', String(i === index));
+      tab.tabIndex = i === index ? 0 : -1;
+    });
+    list.setAttribute('aria-labelledby', tabs[index].id);
+    content.scrollTop = 0;
+    error.textContent = '';
     list.textContent = '加载中…';
-    const data = await api(path);
+    try {
+      const data = await api(index ? `${path}/exports` : path);
+      if (version !== request) return;
+      list.replaceChildren();
+      if (index) showDownloads(data);
+      else showUploads(data);
+    } catch (e) {
+      if (version !== request) return;
+      list.replaceChildren();
+      report(e);
+    }
+  }
+  function showDownloads(names) {
+    const rows = h('div', { class: 'file-rows file-exports' });
+    list.append(h('p', {}, `默认生成目录：/opt/data/profiles/${agent.profile}/exports/`), rows);
+    if (!names.length) rows.textContent = '暂无生成文件';
+    for (const name of names) {
+      rows.append(h('div', { class: 'file-history' }, h('strong', { title: name }, name),
+        action('下载', () => download(`exports/download?name=${encodeURIComponent(name)}`, name.split('/').pop()))));
+    }
+  }
+  function showUploads(data) {
     const canAdd = data.limits.enabled && writable && !pending;
     picker.accept = data.extensions.map(ext => `.${ext}`).join(',');
-    list.replaceChildren();
     if (canAdd) {
-      list.append(button('选择图片或文件', () => picker.click()));
-      if (data.vision) list.append(button('拍照', () => camera.click()));
-      list.append(h('p', {}, `每次 ${data.limits.count} 个，文档 ≤ ${data.limits.files_mb} MiB。` +
-        (data.vision ? `图片 ≤ ${data.limits.images_mb} MiB，合计 ≤ 30 MiB。` : '当前模型不支持图片。')),
-        h('small', {}, data.extensions.join(' · ')),
-        h('p', {}, '发送时将图片和文档预览交给当前模型。请勿上传敏感信息。'),
-        h('h4', {}, '智能体生成文件'), h('p', {}, `请让智能体把文件保存到 ${data.exports}/，再扫描导入。原件留在工作区。`));
-      const results = h('div');
-      list.append(action('扫描生成目录', async () => {
-        const names = await api(`${path}/exports`);
-        results.textContent = names.length ? '' : '未发现可导入文件';
-        for (const name of names) results.append(action(`导入 ${name}`, async () => {
-          await api(`${path}?export=${encodeURIComponent(name)}`, { method: 'POST' });
-          await open();
-        }));
-      }), results);
+      list.append(button('选取图片或文件', () => picker.click()));
+      if (navigator.userAgentData?.mobile ?? /Android.+Mobile|iPhone|iPod/i.test(navigator.userAgent)) {
+        list.append(button('拍照', () => camera.click()));
+      }
+      const { count, images_mb: images, files_mb: files } = data.limits;
+      const limit = images === files ? `单文件小于${files}M` : `图片小于${images}M，文档小于${files}M`;
+      list.append(h('small', {}, `提醒：每次最多上传${count}个文件，${limit}，仅限${data.extensions.join('/')}.`),
+        h('small', {}, data.vision ? '单次发送图片合计不超过30M。' : '当前模型不支持图片，请先切换模型。'));
+    } else {
+      list.append(h('small', {}, !data.limits.enabled ? '平台未开启附件功能' : pending ? '正在发送附件…' : '当前窗口只读'));
     }
-    list.append(h('h4', {}, `历史附件（${data.items.length}）`));
+    const rows = h('div', { class: 'file-rows' });
+    list.append(h('h4', {}, `历史附件（${data.items.length}）`), rows);
+    if (!data.items.length) rows.textContent = '暂无历史附件';
     for (const file of data.items) {
       const draft = [...drafts].find(d => d.id === file.id);
-      const row = h('div', { class: 'file-history' }, h('strong', {}, file.original_name),
-        h('small', {}, `${labels[file.status]} · ${size(file.size_bytes)} · ${formatTime(file.expires_at)} 到期`),
-        action('下载', () => download(file)));
+      const info = `${labels[file.status]} · ${size(file.size_bytes)} · ${formatTime(file.expires_at)} 到期`;
+      const row = h('div', { class: 'file-history' }, h('strong', { title: `${file.original_name} · ${info}` }, file.original_name),
+        action('下载', () => download(file.id, file.original_name)));
       if (writable && !pending) row.append(action('删除', async () => {
-        if (!confirm(`删除附件 ${file.original_name}？`)) return;
+        if (!await confirmDialog({ title: '删除附件', body: `确认删除「${file.original_name}」？`, confirmLabel: '删除' })) return;
         if (draft) await remove(draft);
         else await api(`${path}/${file.id}`, { method: 'DELETE' });
-        await open();
+        if (dialog.open && tabs[0].tabIndex === 0) await select(0);
       }));
       if (canAdd && !draft && file.current_session && file.status === 'ready') {
-        row.append(action('加入待发送附件', () => {
+        row.append(action('加入', () => {
           if (drafts.size >= data.limits.count) throw new Error('已达附件数量限制');
           const item = card(file.original_name, file.size_bytes);
           item.id = file.id;
@@ -154,10 +192,13 @@ export function attachments(agent, element, latest, send, notice) {
           dialog.close();
         }));
       }
-      list.append(row);
+      rows.append(row);
     }
   }
-  const files = action('附件与下载', open);
+  const files = button(fileTitle, () => {
+    select(0);
+    dialog.showModal();
+  });
   files.className = 'term-bar-btn';
   const submit = button('发送附件', () => {
     if (!writable || pending || !drafts.size) return;

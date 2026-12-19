@@ -278,7 +278,7 @@ class TerminalManager:
         session.container_name, session.user_id = row["container_name"], row["user_id"]
         exec_id, sock = await run_in_threadpool(
             self._runtime.open_terminal, row["host"], row["container_name"],
-            terminal_command(row["profile"], row["console_session"]), session.cols, session.rows)
+            terminal_command(row["profile"], row["console_session"]), session.cols, session.rows, profile=row["profile"])
         sock.setblocking(False)
         reader, writer = await asyncio.open_connection(sock=sock)
         session.generation = row["console_session"]
