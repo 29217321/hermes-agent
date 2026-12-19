@@ -2,7 +2,7 @@
 
 import { api, auth, session } from '../api.js';
 import { AGENTS_CHANGED, h, STATUS_LABELS } from '../dom.js';
-import { installButton } from '../pwa.js';
+import { installButton, installHint } from '../pwa.js';
 import { navigate } from '../router.js';
 import { renderAccount } from './account.js';
 import { renderAgentConsole, renderAgentList } from './agents.js';
@@ -61,7 +61,8 @@ export function renderShell(root, route) {
         'aria-current': view.menu === item.key && !view.agentId ? 'page' : null,
       }, h('span', { class: 'menu-icon', 'aria-hidden': 'true' }, item.icon),
         h('span', { class: 'menu-label' }, item.label), h('span', { class: 'menu-short' }, item.short)),
-      item.key === 'agents' ? submenu.element : null))));
+      item.key === 'agents' ? submenu.element : null))),
+    installHint(!view.agentId));
 
   const toggle = h('button', { class: 'menu-toggle', type: 'button', 'aria-controls': menu.id });
   function setCollapsed(value) {
@@ -77,7 +78,7 @@ export function renderShell(root, route) {
       h('a', { class: 'topbar-brand', href: '#/app/agents' },
         h('img', { src: 'icons/icon-192.png', alt: '', width: 32, height: 32 }),
         h('span', { class: 'brand-text' }, h('span', { class: 'brand-name' }, '唐狗（Tang Gou）'),
-          h('span', { class: 'brand-sub' }, '您的云端AI智能体，7x24小时在线运行，安全隔离'))),
+          h('span', { class: 'brand-sub' }, '您的云端AI智能体，7x24小时在线，安全隔离运行。'))),
       h('div', { class: 'topbar-actions' },
         installButton(),
         h('a', { class: 'user-chip', href: '#/app/account', title: '账户信息' },

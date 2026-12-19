@@ -108,7 +108,15 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .auth-form { display: grid; gap: .95rem; }
 .auth-form .lead { margin: 0; color: var(--muted); font-size: .93rem; }
 .form-links { display: flex; justify-content: space-between; flex-wrap: wrap; }
-.divider { display: flex; align-items: center; gap: .75rem; margin: 0; color: var(--muted); font-size: .85rem; }
+.divider, .install-hint { font-size: .85rem; }
+.divider { display: flex; align-items: center; gap: .75rem; margin: 0; color: var(--muted); }
+.install-hint { background: #edf8f3; color: var(--brand); border-radius: 10px; padding: 0 .75rem; }
+.install-hint summary { display: flex; align-items: center; gap: .45rem; min-height: 44px; cursor: pointer; font-weight: 600; }
+.install-hint summary::-webkit-details-marker { display: none; }
+.install-hint summary::after { content: ''; margin-left: auto; width: .45rem; height: .45rem; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.install-hint[open] summary::after { transform: rotate(225deg); }
+.install-hint p { margin: 0; padding-bottom: .65rem; line-height: 1.6; }
+.sidebar .install-hint { margin-top: .4rem; background: #fff4df; color: #493318; }
 .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .sso { display: grid; gap: .75rem; }
 .sso-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }

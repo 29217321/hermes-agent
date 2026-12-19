@@ -2,7 +2,7 @@
 
 import { ApiError, auth } from '../api.js';
 import { h, setStatus, statusLine, withBusy } from '../dom.js';
-import { installButton } from '../pwa.js';
+import { installButton, installHint } from '../pwa.js';
 import { navigate } from '../router.js';
 
 // The password typed at registration, kept in memory only, so the verify step need not ask again.
@@ -209,5 +209,6 @@ export function renderAuth(route) {
       status,
       body,
       page === 'verify' ? null : ssoSection(status),
+      page === 'login' ? installHint() : null,
       h('footer', { class: 'auth-footer' }, installButton())));
 }
