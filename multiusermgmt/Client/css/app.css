@@ -78,16 +78,26 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 
 /* ---------- Auth ---------- */
 .auth-page {
+  --ink: #402b20;
+  --muted: #70513e;
+  --brand: #7f5534;
+  --brand-2: #934513;
+  --line: #ddc6b2;
+  color: var(--ink);
   min-height: 100dvh; display: grid; place-items: center;
   padding: max(1.25rem, env(safe-area-inset-top)) 1.25rem max(1.25rem, env(safe-area-inset-bottom));
-  background: radial-gradient(circle at 15% 10%, #d7eee6 0, transparent 45%), radial-gradient(circle at 90% 90%, #dde9f2 0, transparent 40%), var(--paper);
+  background: radial-gradient(ellipse at center, #fbe4c9, transparent 70%), #fcf0e7;
 }
 .auth-card {
-  width: min(560px, 100%); display: grid; gap: 1.1rem; padding: 2rem;
-  background: var(--card); border-radius: 20px; box-shadow: var(--shadow);
+  width: min(560px, 100%); display: grid; gap: 1rem; padding: 1.6rem 2rem;
+  background: #fffaf5; border: 1px solid #eed8c2; border-radius: 20px; box-shadow: 0 14px 40px #7f553415;
 }
+.auth-page .btn-primary:hover:not(:disabled) { background: #603d25; }
+.auth-page input:focus { box-shadow: 0 0 0 3px #eaa15740; }
+.auth-page .install-hint, .auth-page .form-status.info { background: #fbe4c9; color: var(--ink); }
+.auth-footer:has(> .install-btn[hidden]) { display: none; }
 .auth-brand { display: flex; flex-direction: column; gap: .5rem; align-items: center; text-align: center; }
-.auth-logo { width: min(280px, 85%); height: auto; }
+.auth-logo { width: min(220px, 75%); height: auto; }
 .auth-brand span { display: inline-block; }
 .auth-brand h1 {
   margin: 0; font-weight: 600; line-height: 1.5; color: var(--brand);
@@ -98,7 +108,7 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
   font-size: clamp(.875rem, 3.8vw, 1rem);
 }
 .auth-title { margin: 0; font-size: 1.2rem; }
-.auth-tabs { display: grid; grid-template-columns: 1fr 1fr; background: #edf2f0; border-radius: 12px; padding: 4px; }
+.auth-tabs { display: grid; grid-template-columns: 1fr 1fr; background: #f5e6d7; border-radius: 12px; padding: 4px; }
 .auth-tab { text-align: center; padding: .55rem; border-radius: 9px; color: var(--muted); font-weight: 600; text-decoration: none; }
 .auth-tab.active { background: #fff; color: var(--ink); box-shadow: 0 1px 4px rgba(0, 0, 0, .08); }
 .auth-form { display: grid; gap: .95rem; }
