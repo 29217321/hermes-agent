@@ -115,16 +115,18 @@ def setup(check: bool) -> None:
         if current["config_version"] != 0:
             current.pop("updated_at", None)
             Policy.model_validate(current)
-            print("已验证现有策略，未做更改。请在 /ManagementConsole/ 编辑。")
+            print("已验证现有模型和运行策略，未做更改。")
             return
-        if check or not sys.stdin.isatty():
+        if check:
+            sys.exit(3)
+        if not sys.stdin.isatty():
             sys.exit("尚未发布平台策略，请在交互终端运行 ./init.sh。")
         conn.rollback()  # Do not hold a transaction open during the prompts.
         box = SecretBox(settings.model_config_key)
         policy = prompt_policy()
         save_policy(conn, box, policy)
         conn.commit()
-        print("平台策略已发布。后续请在 /ManagementConsole/ 编辑。")
+        print("模型和运行策略已发布。")
 
 
 def main() -> None:

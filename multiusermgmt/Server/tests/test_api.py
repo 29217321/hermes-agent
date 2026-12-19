@@ -846,7 +846,7 @@ def test_project_quota_loop_detects_size_without_changing_image(tmp_path, monkey
     assert quota_setup.image_size_gib(image) == 40
     assert image.read_bytes() == b"x" * 320
     image.write_bytes(b"x" * 321)
-    with pytest.raises(ValueError, match="whole GiB"):
+    with pytest.raises(ValueError, match="整数 GiB"):
         quota_setup.image_size_gib(image)
 
 
@@ -855,11 +855,11 @@ def test_project_quota_loop_refuses_existing_image_or_low_space(tmp_path, monkey
 
     image = tmp_path / "existing.ext4"
     image.write_bytes(b"existing data")
-    with pytest.raises(ValueError, match="refusing to resize"):
+    with pytest.raises(ValueError, match="拒绝调整大小"):
         prepare_image(image, 50 * GIB)
     assert image.read_bytes() == b"existing data"
     monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=60 * GIB - 1))
-    with pytest.raises(ValueError, match="Insufficient space"):
+    with pytest.raises(ValueError, match="空间不足"):
         prepare_image(tmp_path / "new.ext4", 50 * GIB)
     assert list(tmp_path.iterdir()) == [image]
 
@@ -1087,8 +1087,9 @@ def admin_client(env, monkeypatch):
         setup.setattr(management.sys, "stdin", SimpleNamespace(isatty=lambda: True))
         setup.setattr(management.getpass, "getpass", lambda prompt: "test-password")
         setup.setattr(management.sys, "argv", ["management", "--check"])
-        with pytest.raises(SystemExit, match="not initialized"):
+        with pytest.raises(SystemExit) as pending:
             management.bootstrap()
+        assert pending.value.code == 3
         setup.setattr(management.sys, "argv", ["management"])
         management.bootstrap()
         setup.setattr(management.getpass, "getpass", lambda prompt: pytest.fail("unexpected password reset"))
@@ -1201,6 +1202,9 @@ def test_policy_installation_publish_and_disabled_models(env, admin_client, monk
     monkeypatch.setattr(policy_setup.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(policy_setup, "load_settings", lambda: env.settings)
     monkeypatch.setattr(policy_setup, "prompt_policy", lambda: Policy.model_validate(DEFAULTS))
+    with pytest.raises(SystemExit) as pending:
+        policy_setup.setup(True)
+    assert pending.value.code == 3
     policy_setup.setup(False)
     policy_setup.setup(True)
     c, auth = admin_client, register_and_verify(env)
@@ -2391,7 +2395,7 @@ def test_probe_hosts_fails_on_an_unreachable_slave_or_a_different_hermes_version
     capsys.readouterr()
     assert hosts.probe_hosts(settings) == 1
     out = capsys.readouterr().out.splitlines()
-    assert out[:2] == ["ok local: Podman 4.9.3, image present, data root writable, Hermes Agent v0.23.5",
-                       "ok node-2: Podman 4.9.3, image present, data root writable, Hermes Agent v0.23.5"]
-    assert out[2] == "FAILED node-3: Hermes Agent v0.22.0 differs from host 'local' (Hermes Agent v0.23.5)"
+    assert out[:2] == ["ok local: Podman 4.9.3，镜像已存在，数据目录可写, Hermes Agent v0.23.5",
+                       "ok node-2: Podman 4.9.3，镜像已存在，数据目录可写, Hermes Agent v0.23.5"]
+    assert out[2] == "FAILED node-3: Hermes Agent v0.22.0 与主机 local 的版本（Hermes Agent v0.23.5）不一致"
     assert out[3] == "FAILED node-4: cannot reach node-4"

@@ -117,30 +117,29 @@ def add_host(settings: Settings, name: str, url: str, *, max_agents: int | None,
     local = None
     if document is None:
         local_host = HostConfig(LOCAL_HOST, settings.podman_url)
-        print(f"checking this machine (host '{LOCAL_HOST}', {settings.podman_url}) ...")
+        print(f"正在检查本机（{LOCAL_HOST}，{settings.podman_url}）…")
         facts = probe_host(settings, local_host)
         local_max = local_max_agents or suggest_max_agents(facts["mem_total"], memory_limit)
         local = {"name": LOCAL_HOST, "podman_url": settings.podman_url, "max_agents": local_max}
-        print(f"  ok: Podman {facts['podman']}, {facts['cpus']} CPUs, {facts['mem_total'] / 1024**3:.1f} GiB"
-              f" -> max_agents {local_max}")
+        print(f"  ✓ Podman {facts['podman']}，{facts['cpus']} 个 CPU，{facts['mem_total'] / 1024**3:.1f} GiB"
+              f"，智能体上限 {local_max}")
     identity = str(Path(identity).expanduser()) if identity else None
     new = HostConfig(name, url, max_agents=max_agents or 1, identity=identity, data_root=data_root)
     # Name, URL form, data root, key file and clashes are checked before touching the network.
     write_hosts_file(path, updated_hosts(document, local, host_entry(new)), dry_run=True)
-    print(f"checking host '{name}' through {url} ...")
+    print(f"正在通过 {url} 检查从机 {name}…")
     facts = probe_host(settings, new)
     new = dataclasses.replace(new, max_agents=max_agents or suggest_max_agents(facts["mem_total"], memory_limit))
-    print(f"  ok: Podman {facts['podman']} (rootless, cgroups: {facts['cgroup_manager']}), {facts['cpus']} CPUs, "
-          f"{facts['mem_total'] / 1024**3:.1f} GiB -> max_agents {new.max_agents}")
-    print(f"  image {facts['image']} present; data root {facts['data_root']} writable")
+    print(f"  ✓ Podman {facts['podman']}（非特权模式，cgroup 管理器：{facts['cgroup_manager']}），"
+          f"{facts['cpus']} 个 CPU，{facts['mem_total'] / 1024**3:.1f} GiB，智能体上限 {new.max_agents}")
+    print(f"  ✓ 镜像 {facts['image']} 已存在，数据目录 {facts['data_root']} 可写")
     if facts["hermes"]:
-        print(f"  Hermes on '{name}': {facts['hermes']}")
+        print(f"  {name} 的 Hermes 版本：{facts['hermes']}")
     write_hosts_file(path, updated_hosts(document, local, host_entry(new)))
-    print(f"wrote {path} ({len(json.loads(path.read_text())['hosts'])} hosts)")
+    print(f"已写入 {path}（共 {len(json.loads(path.read_text())['hosts'])} 台主机）")
     if not configured:
-        print(f"set AGENT_HOSTS_FILE={path.name} in Server/.env, then restart the service")
-    else:
-        print("restart the service to use it: systemctl --user restart hermes-mum")
+        print(f"所需配置：Server/.env 中的 AGENT_HOSTS_FILE={path.name}")
+    print("主机配置在用户端和管理端下次启动时生效。")
     return 0
 
 
@@ -159,11 +158,11 @@ def probe_hosts(settings: Settings) -> int:
         if isinstance(facts, str):
             problem = facts
         elif name != LOCAL_HOST and expected and facts.get("hermes") != expected:
-            problem = f"{facts.get('hermes') or 'no Hermes version'} differs from host '{LOCAL_HOST}' ({expected})"
+            problem = f"{facts.get('hermes') or '未检测到 Hermes 版本'} 与主机 {LOCAL_HOST} 的版本（{expected}）不一致"
         else:
             problem = ""
         failed += bool(problem)
-        detail = problem or f"Podman {facts['podman']}, image present, data root writable" + (
+        detail = problem or f"Podman {facts['podman']}，镜像已存在，数据目录可写" + (
             f", {facts['hermes']}" if facts.get("hermes") else "")
         print(f"{'FAILED' if problem else 'ok'} {name}: {detail}")
     return 1 if failed else 0
@@ -230,7 +229,7 @@ def main() -> None:
                                       data_root=options.data_root, identity=options.identity,
                                       local_max_agents=options.local_max_agents))
         except (ConfigError, RuntimeUnavailable, ValueError) as exc:
-            raise SystemExit(f"not added: {exc}") from None
+            raise SystemExit(f"未添加从机：{exc}") from None
     if options.list_agents:
         raise SystemExit(list_agents(settings, options.user))
     if options.probe_hosts:
@@ -248,21 +247,21 @@ def main() -> None:
                 GROUP BY c.host""", (list(ACTIVE_STATUSES),)).fetchall()
     active = {row["host"]: row["n"] for row in rows}
     runtime = PodmanRuntime(settings)
-    print(f"{'HOST':<16} {'USERS':>8} {'LIMIT':>6}  {'STATE':<9} PODMAN")
+    print("主机               用户数   上限    状态      Podman")
     try:
         for host in settings.hosts():
             try:
                 runtime.ping(host.name)
-                reach = "ok"
+                reach = "正常"
             except RuntimeUnavailable as exc:
-                reach = f"unreachable: {exc}"
+                reach = f"不可达：{exc}"
             limit = "-" if host.max_agents is None else str(host.max_agents)
-            state = "draining" if host.draining else "active"
+            state = "排空中" if host.draining else "运行中"
             print(f"{host.name:<16} {active.pop(host.name, 0):>8} {limit:>6}  {state:<9} {reach}")
     finally:
         runtime.close()
     for name, count in sorted(active.items()):
-        print(f"{name:<16} {count:>8} {'?':>6}  {'unknown':<9} not in AGENT_HOSTS_FILE: these agents cannot be reached")
+        print(f"{name:<16} {count:>8} {'?':>6}  未知      AGENT_HOSTS_FILE 中缺少此主机，无法访问其智能体")
 
 
 if __name__ == "__main__":

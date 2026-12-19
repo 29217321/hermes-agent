@@ -30,7 +30,7 @@ def loop_fstab(text: str) -> str:
         fields = line.partition("#")[0].split()
         if len(fields) >= 2 and (fields[0] == source or fields[1].rstrip("/") == target):
             if found or fields != entry.split():
-                raise ValueError("Conflicting loop image or mount point in fstab")
+                raise ValueError("fstab 中的回环镜像或挂载点冲突")
             found = True
     if found:
         return text
@@ -44,23 +44,23 @@ def image_size_gib(image: Path) -> int:
         return 50
     total, remainder = divmod(info.st_size, GIB)
     if not stat.S_ISREG(info.st_mode) or remainder or not 2 <= total <= 65536:
-        raise ValueError("Expected a regular loop image of 2–65536 whole GiB")
+        raise ValueError("回环镜像必须为普通文件，容量为 2–65536 的整数 GiB")
     return total
 
 
 def prepare_image(image: Path, size: int) -> None:
     if image.is_symlink():
-        raise ValueError("Refusing a symlink as the loop image")
+        raise ValueError("回环镜像不能是符号链接")
     if image.exists():
         info = image.stat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077
                 or info.st_size != size or info.st_nlink != 1):
-            raise ValueError("Unexpected image or size; refusing to resize or reformat it")
+            raise ValueError("镜像或容量不符，拒绝调整大小或重新格式化")
         if subprocess.check_output(["e2label", str(image)], text=True).strip() != "tanggou-agents":
-            raise ValueError("Not a Tang Gou image; refusing to reuse it")
+            raise ValueError("不是唐狗平台的镜像，拒绝复用")
         return
     if shutil.disk_usage(image.parent).free < size + RESERVE_GIB * GIB:
-        raise ValueError(f"Insufficient space: leave at least {RESERVE_GIB} GiB free after allocating the image")
+        raise ValueError(f"空间不足，分配镜像后至少应保留 {RESERVE_GIB} GiB")
     # Format only a new private file. Never pass an existing image or a device to mkfs.
     with tempfile.NamedTemporaryFile(dir=image.parent) as tmp:
         os.posix_fallocate(tmp.fileno(), 0, size)
@@ -72,19 +72,19 @@ def prepare_image(image: Path, size: int) -> None:
 
 def loop_storage(uid: int, total: int, gib: int) -> None:
     if not (uid > 0 and 1 <= gib < total <= 65536):
-        raise ValueError("Expected a non-root UID and 1 <= user GiB < image GiB <= 65536")
+        raise ValueError("请使用非 root 用户的 UID，容量须满足 1 ≤ 每用户配额 < 镜像容量 ≤ 65536 GiB")
     fstab = Path("/etc/fstab")
     original = fstab.read_text()
     updated = loop_fstab(original)
     for path, mode in ((IMAGE.parent, 0o700), (MOUNT, 0o755)):
         path.mkdir(mode=mode, exist_ok=True)
         if path.resolve() != path or path.stat().st_uid != 0 or path.stat().st_mode & 0o022:
-            raise ValueError(f"Unsafe storage path: {path}")
+            raise ValueError(f"存储路径不安全：{path}")
     mounted = MOUNT.is_mount()
     if not mounted and any(MOUNT.iterdir()):
-        raise ValueError(f"Refusing to cover existing data at {MOUNT}")
+        raise ValueError(f"拒绝覆盖 {MOUNT} 中的现有数据")
     if (mounted or original == updated) and not IMAGE.exists():
-        raise ValueError("Configured image missing; refusing to create an empty replacement")
+        raise ValueError("已配置的镜像丢失，拒绝创建空镜像替代")
     prepare_image(IMAGE, total * GIB)
     if not mounted:
         subprocess.run(["mount", "-t", "ext4", "-o", LOOP_OPTIONS, str(IMAGE), str(MOUNT)], check=True)
@@ -92,20 +92,20 @@ def loop_storage(uid: int, total: int, gib: int) -> None:
         ["findmnt", "-n", "-o", "SOURCE,FSTYPE,OPTIONS", "--mountpoint", str(MOUNT)], text=True).split()
     if not (re.fullmatch(r"/dev/loop\d+", device) and fs == "ext4"
             and {"rw", "prjquota", "noexec", "nodev", "nosuid"} <= set(options.split(","))):
-        raise ValueError("Expected ext4 loop mount with rw,prjquota,noexec,nodev,nosuid")
+        raise ValueError("需要启用 rw,prjquota,noexec,nodev,nosuid 的 ext4 回环挂载")
     backing = subprocess.check_output(["losetup", "-lnO", "BACK-FILE", device], text=True).strip()
     if backing != str(IMAGE):
-        raise ValueError("Loop device is backed by another file")
+        raise ValueError("回环设备对应的镜像文件不符")
     data = MOUNT / "data"
     if not data.exists():
         data.mkdir(mode=0o700)
         os.chown(data, uid, -1)
     if (data.is_symlink() or not data.is_dir() or data.stat().st_uid != uid
             or data.stat().st_dev != MOUNT.stat().st_dev or stat.S_IMODE(data.stat().st_mode) != 0o700):
-        raise ValueError("Unexpected loop data directory or permissions")
+        raise ValueError("回环数据目录或权限不符合要求")
     if updated != original:
         if fstab.read_text() != original:
-            raise ValueError("fstab changed during setup; retry")
+            raise ValueError("配置期间 fstab 已变更，请重试")
         install(fstab, updated, fstab.stat().st_mode & 0o777,
                 ["/usr/bin/findmnt", "--verify", "--tab-file"], backup=True)
 
@@ -118,14 +118,14 @@ def quota_fstab(text: str, mount: str) -> str:
         if len(fields) >= 2 and fields[1].group() == mount:
             matches.append((index, fields))
     if len(matches) != 1:
-        raise ValueError("Expected one matching fstab entry")
+        raise ValueError("fstab 必须有且仅有一条匹配记录")
     index, fields = matches[0]
     if len(fields) < 4 or fields[2].group() != "ext4":
-        raise ValueError("Expected an explicit ext4 mount")
+        raise ValueError("必须明确指定 ext4 挂载类型")
     options = fields[3].group().split(",")
     if any(opt in {"noquota", "ro", "bind", "rbind"} or "jquota" in opt and opt != "prjquota"
            for opt in options):
-        raise ValueError("Conflicting mount options; review fstab manually")
+        raise ValueError("挂载选项冲突，请手动检查 fstab")
     if "prjquota" not in options:
         end = fields[3].end()
         lines[index] = lines[index][:end] + ",prjquota" + lines[index][end:]
@@ -134,7 +134,7 @@ def quota_fstab(text: str, mount: str) -> str:
 
 def install(path: Path, text: str, mode: int, validate: list[str], *, backup=False):
     if path.is_symlink():
-        raise ValueError(f"Refusing symlink: {path}")
+        raise ValueError(f"拒绝使用符号链接：{path}")
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as stream:
         tmp = Path(stream.name)
         stream.write(text)
@@ -148,7 +148,7 @@ def install(path: Path, text: str, mode: int, validate: list[str], *, backup=Fal
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix="fstab.tanggou.", delete=False) as old:
                 shutil.copy2(path, old.name)
                 os.fsync(old.fileno())
-                print(f"Backup: {old.name}")
+                print(f"已备份：{old.name}")
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -156,7 +156,7 @@ def install(path: Path, text: str, mode: int, validate: list[str], *, backup=Fal
 
 def policy(root: Path, uid: int, gib: int):
     if not (0 < uid and root.stat().st_uid == uid and 1 <= gib <= 65536):
-        raise ValueError("Invalid quota policy")
+        raise ValueError("配额策略无效")
     config = dict(root=str(root), uid=uid, inode=root.stat().st_ino, gib=gib)
     install(Path("/etc/tanggou-quota.json"), json.dumps(config), 0o600, [])
     units = Path("/etc/systemd/system")
@@ -208,4 +208,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "policy":
         policy(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
     else:
-        raise SystemExit("Expected recommend, image-size, fstab, loop or policy")
+        raise SystemExit("请指定 recommend、image-size、fstab、loop 或 policy")

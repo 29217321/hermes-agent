@@ -6,44 +6,38 @@ set -Eeuo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./init.sh [COMMAND] [OPTIONS]     Ubuntu 24.04+ | one command per run
-Run as the service user, not root. System changes may prompt for sudo.
+用法：./init.sh [命令] [选项]     Ubuntu 24.04 及以上版本，每次执行一条命令
+请使用普通服务用户运行，不要用 root 或 sudo 启动脚本。系统操作可能提示输入 sudo 密码。
 
-Setup and maintenance
-  ./init.sh [--role master]     Configure the master: packages, Podman, database,
-                                TLS, firewall and app settings. Start or restart.
-  --check [--role master|slave] Check without applying fixes. Slave: [--data-root DIR].
-                                May use sudo, test SMTP and run a temporary container.
-  --restart-service NAME        Restart and verify one master service (starts if stopped):
-                                Multiusermgmt, ManagementConsole or BackendService (sudo).
-                                The corresponding systemd unit name is also accepted.
-  --set-hermes-dir DIR          Save the Hermes path on the master and restart
-                                the running service. Existing containers keep theirs.
-  --build-base-image            Rebuild and test this host's Podman image.
-                                Installs debootstrap if needed. No container upgrade.
-  -h, --help                    Show this summary without making changes.
+安装与维护
+  ./init.sh [--role master]     先准备公共依赖和数据库，再分别配置用户端、管理端和前置服务。
+                                保存 Server/.env，配置 systemd，最后统一启动并验证。
+  --check [--role master|slave] 只检查，不写入配置或重启服务。从机可指定 --data-root DIR。
+                                可能使用 sudo、测试 SMTP 登录并运行临时容器。
+  --restart-service NAME        只重启并验证一个服务（未运行则启动），可使用 systemd 单元名。
+                                可选：Multiusermgmt、ManagementConsole、BackendService（需 sudo）。
+  --set-hermes-dir DIR          设置 Hermes 安装目录并重启正在运行的用户端和管理端。
+                                已有容器仍使用原目录。
+  --build-base-image            重建并测试本机 Podman 镜像，按需安装 debootstrap，不替换已有容器。
+  -h, --help                    显示帮助，不修改配置。
 
-Storage on each host (setup requires quotas and installs the isolation service)
-  Default data root: /srv/tanggou-agents/data on the protected mount.
-  Stop a running hermes-mum.service first. Neither quota command starts it.
+存储与隔离（每台主机分别配置）
+  默认数据目录：/srv/tanggou-agents/data，必须使用受保护的独立挂载点。
+  操作前请停止正在运行的 hermes-mum.service 和 management-console.service。配额命令不会启动服务。
   --enable-loop-quota [TOTAL_GiB [USER_GiB]] [--role slave]
-      Reserve a protected ext4 image and switch the data path.
-      Reuse existing sizes when omitted (initially 50 GiB total, 5 per user).
-      Updates fstab and app settings. No repartitioning or data migration.
+      预留受保护的 ext4 镜像并切换数据目录，省略容量时沿用现有值（首次默认总计 50 GiB，每用户 5 GiB）。
+      更新 fstab 和应用配置，不重新分区，不迁移数据。
   --enable-quota [USER_GiB] [--role slave [--data-root DIR]]
-      Limit users on existing ext4 storage (initial default: 5 GiB each).
-      May update fstab and app settings. No automatic reboot.
+      在已有 ext4 存储上设置每用户配额（首次默认 5 GiB），可能更新 fstab 和应用配置，不自动重启主机。
 
-Multiple hosts
+多主机部署
   --role slave [--master-key KEY | --master-key-file FILE] [--data-root DIR]
-      Prepare Podman, storage and SSH access on a slave. Supply the master's
-      public key on first setup. No web service or database is installed.
+      在从机上配置 Podman、存储和 SSH。首次配置需提供主机公钥。不安装网站服务和数据库。
   --add-slave NAME SSH_URL [--data-root DIR] [--max-agents N]
-      Register a slave on the master. Update SSH trust and host settings,
-      then restart the running service. N must be a positive integer.
-  --data-root DIR               Absolute path to the slave's agent data directory.
+      在主机登记从机，更新 SSH 信任和主机配置，重启正在运行的用户端和管理端。N 必须为正整数。
+  --data-root DIR               从机智能体数据目录的绝对路径。
 
-Exit codes: 0 success / READY, 1 FAILED, 2 invalid arguments, 3 PENDING (--check).
+退出码：0 成功，1 失败，2 参数错误，3 待配置（仅 --check）。
 EOF
 }
 
@@ -108,14 +102,14 @@ QUOTA_GIB=""
 LOOP_GIB=""
 QUOTA_HELPER=/usr/local/libexec/tanggou-isolation.py
 
-usage_error() { echo "init.sh: $1 (see ./init.sh --help)" >&2; exit 2; }
+usage_error() { echo "init.sh：$1（详见 ./init.sh --help）" >&2; exit 2; }
 set_command() {
-  [ -z "$COMMAND" ] || usage_error "--$COMMAND and --$1 cannot be combined"
+  [ -z "$COMMAND" ] || usage_error "--$COMMAND 与 --$1 不能同时使用"
   COMMAND="$1"
 }
 
 require_value() {
-  [[ -n "${2:-}" && "$2" != -* ]] || usage_error "$1 needs a value"
+  [[ -n "${2:-}" && "$2" != -* ]] || usage_error "$1 缺少参数值"
 }
 
 valid_gib() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65536 )); }
@@ -134,13 +128,13 @@ while [ $# -gt 0 ]; do
         multiusermgmt|hermes-mum|"$UNIT_NAME") RESTART_UNIT="$UNIT_NAME" ;;
         managementconsole|management-console|"$ADMIN_UNIT") RESTART_UNIT="$ADMIN_UNIT" ;;
         backendservice|backend-service|"$FRONT_UNIT") RESTART_UNIT="$FRONT_UNIT" ;;
-        *) usage_error "expected Multiusermgmt, ManagementConsole or BackendService" ;;
+        *) usage_error "服务名必须是 Multiusermgmt、ManagementConsole 或 BackendService" ;;
       esac
       shift ;;
     --add-slave)
       set_command add-slave
       require_value "--add-slave NAME" "${3:-}"
-      [[ "$2" =~ ^[a-z0-9][a-z0-9-]{0,31}$ && "$2" != local ]] || usage_error "invalid slave name"
+      [[ "$2" =~ ^[a-z0-9][a-z0-9-]{0,31}$ && "$2" != local ]] || usage_error "从机名称无效"
       ADD_SLAVE_NAME="$2"; ADD_SLAVE_URL="$3"; shift 2 ;;
     --set-hermes-dir)
       set_command set-hermes-dir
@@ -154,35 +148,35 @@ while [ $# -gt 0 ]; do
       if [[ ${2:-} =~ ^[0-9]+$ ]]; then LOOP_GIB="$2"; shift; fi
       if [[ ${2:-} =~ ^[0-9]+$ ]]; then QUOTA_GIB="$2"; shift; fi ;;
     --role)
-      [ -z "$ROLE" ] || usage_error "duplicate --role"
+      [ -z "$ROLE" ] || usage_error "--role 不能重复指定"
       ROLE="$2"; shift ;;
     --master-key|--master-key-file)
-      [ -z "$MASTER_KEY$MASTER_KEY_FILE" ] || usage_error "supply only one master key"
+      [ -z "$MASTER_KEY$MASTER_KEY_FILE" ] || usage_error "只能提供一份主机公钥"
       if [ "$1" = --master-key ]; then MASTER_KEY="$2"; else MASTER_KEY_FILE="$2"; fi
       shift ;;
     --data-root)
-      [ -z "$DATA_ROOT_ARG" ] || usage_error "duplicate --data-root"
-      [[ "$2" = /* ]] || usage_error "--data-root needs an absolute path"
+      [ -z "$DATA_ROOT_ARG" ] || usage_error "--data-root 不能重复指定"
+      [[ "$2" = /* ]] || usage_error "--data-root 必须使用绝对路径"
       DATA_ROOT_ARG="$2"; shift ;;
     --max-agents)
-      [ -z "$MAX_AGENTS_ARG" ] || usage_error "duplicate --max-agents"
-      [[ "$2" =~ ^[1-9][0-9]*$ ]] || usage_error "--max-agents needs a positive integer"
+      [ -z "$MAX_AGENTS_ARG" ] || usage_error "--max-agents 不能重复指定"
+      [[ "$2" =~ ^[1-9][0-9]*$ ]] || usage_error "--max-agents 必须为正整数"
       MAX_AGENTS_ARG="$2"; shift ;;
     -h|--help) set_command help ;;
-    *) usage_error "unknown option: $1" ;;
+    *) usage_error "未知选项：$1" ;;
   esac
   shift
 done
 COMMAND="${COMMAND:-setup}"
 if [ -n "$ROLE" ] && [[ "$COMMAND" != setup && "$COMMAND" != check && "$COMMAND" != enable-*quota ]]; then
-  usage_error "--role goes only with setup, --check or quota configuration"
+  usage_error "--role 只能用于安装、--check 或配额配置"
 fi
 ROLE="${ROLE:-master}"
-case "$ROLE" in master|slave) ;; *) usage_error "--role must be master or slave" ;; esac
+case "$ROLE" in master|slave) ;; *) usage_error "--role 必须是 master 或 slave" ;; esac
 if [ -n "$DATA_ROOT_ARG" ] && { [ "$COMMAND" = enable-loop-quota ] || { [ "$ROLE" != slave ] && [ "$COMMAND" != add-slave ]; }; }; then
-  usage_error "--data-root goes only with --role slave or --add-slave"
+  usage_error "--data-root 只能与 --role slave 或 --add-slave 配合使用"
 fi
-if [ -n "$MAX_AGENTS_ARG" ] && [ "$COMMAND" != add-slave ]; then usage_error "--max-agents goes only with --add-slave"; fi
+if [ -n "$MAX_AGENTS_ARG" ] && [ "$COMMAND" != add-slave ]; then usage_error "--max-agents 只能与 --add-slave 配合使用"; fi
 if [ "$COMMAND" = add-slave ]; then
   read -r SL_HOST SL_PORT < <(python3 -I -c 'import sys
 from urllib.parse import urlsplit
@@ -196,21 +190,21 @@ if (u.scheme != "ssh" or not u.username or not u.hostname or not u.path.endswith
         or any(c.isspace() for c in sys.argv[1])):
     sys.exit(1)
 print(u.hostname, port or 22)' "$ADD_SLAVE_URL") ||
-    usage_error "expected ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock"
+    usage_error "地址格式：ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock"
 fi
 if [ -n "$MASTER_KEY$MASTER_KEY_FILE" ]; then
-  [ "$COMMAND:$ROLE" = setup:slave ] || usage_error "master keys are only for slave setup"
+  [ "$COMMAND:$ROLE" = setup:slave ] || usage_error "主机公钥只能用于从机安装"
   if [ -n "$MASTER_KEY_FILE" ]; then
     [ -f "$MASTER_KEY_FILE" ] && MASTER_KEY="$(cat -- "$MASTER_KEY_FILE")" ||
-      usage_error "cannot read --master-key-file"
+      usage_error "无法读取 --master-key-file 指定的文件"
   fi
   [[ "$MASTER_KEY" != *$'\n'* && "$MASTER_KEY" =~ ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa)[[:space:]] ]] &&
-    ssh-keygen -lf - <<<"$MASTER_KEY" >/dev/null 2>&1 || usage_error "expected one SSH public key line"
+    ssh-keygen -lf - <<<"$MASTER_KEY" >/dev/null 2>&1 || usage_error "请提供一行有效的 SSH 公钥"
 fi
-if [ -n "$QUOTA_GIB" ]; then valid_gib "$QUOTA_GIB" || usage_error "expected 1–65536 GiB per user"; fi
+if [ -n "$QUOTA_GIB" ]; then valid_gib "$QUOTA_GIB" || usage_error "每用户配额必须为 1–65536 GiB"; fi
 if [ -n "$LOOP_GIB" ]; then
   valid_gib "$LOOP_GIB" && (( LOOP_GIB > ${QUOTA_GIB:-1} )) ||
-    usage_error "expected USER_GiB < TOTAL_GiB <= 65536"
+    usage_error "容量必须满足 USER_GiB < TOTAL_GiB <= 65536"
 fi
 if [ "$COMMAND" = help ]; then usage; exit 0; fi
 
@@ -245,17 +239,17 @@ show_heading() {
 }
 section() {
   CHECK_HEADING="$1"
-  if [ "$CHECK_ONLY" = 0 ] || [ "$1" = Summary ]; then show_heading; fi
+  if [ "$CHECK_ONLY" = 0 ]; then show_heading; fi
 }
 ok()      { show_heading; printf '  %s✓%s %s\n' "$G" "$N" "$1"; }
 warn()    { show_heading; printf '  %s!%s %s\n' "$Y" "$N" "$1"; WARNINGS=$((WARNINGS + 1)); }
 bad()     { show_heading; printf '  %s✗%s %s\n' "$R" "$N" "$1"; PROBLEMS=$((PROBLEMS + 1)); PROBLEM_LINES+=("$1"); }
 info()    { show_heading; printf '    %s\n' "$1"; }
-die()     { printf '\n%s✗ FAILED: %s%s\n' "$R" "$1" "$N" >&2; exit 1; }
-trap 'die "init.sh stopped at line $LINENO: $BASH_COMMAND"' ERR
+die()     { printf '\n%s✗ 失败：%s%s\n' "$R" "$1" "$N" >&2; exit 1; }
+trap 'die "init.sh 在第 $LINENO 行停止：$BASH_COMMAND"' ERR
 
 # "→ to fix: ..." under a failed check: what to do and who does it.
-todo() { info "→ to fix: $1"; }
+todo() { info "→ 处理方法：$1"; }
 
 # Under --check, a missing step the setup command does by itself as this user: not a problem, only
 # listed in the summary as what that command will do.
@@ -265,9 +259,9 @@ pending() { PENDING+=("$1"); }
 fix_hint() {
   local cmd="${1:-$SETUP_CMD}"
   if [ "$SUDO_STATE" = no ]; then
-    todo "needs root and $ME has no sudo rights: an administrator must do it (running $cmd lists the exact commands)"
+    todo "$ME 没有 sudo 权限，请管理员执行此操作（运行 $cmd 可查看具体命令）"
   else
-    todo "run $cmd as $ME; this step uses sudo (you may be asked for your password)"
+    todo "请以 $ME 身份运行 $cmd；此步骤需要 sudo，可能提示输入密码"
   fi
 }
 
@@ -286,13 +280,13 @@ fix() {
   done
   local what="$1"; shift
   if [ "$CHECK_ONLY" = 1 ]; then
-    if [ "$root" = 0 ]; then pending "$what"; else bad "needs: $what"; fix_hint "$cmd"; fi
+    if [ "$root" = 0 ]; then pending "$what"; else bad "需要执行：$what"; fix_hint "$cmd"; fi
     return 1
   fi
   info "→ $what"
   CURRENT_STEP="$what"
   if "$@"; then return 0; fi
-  bad "failed: $what"
+  bad "执行失败：$what"
   return 1
 }
 
@@ -310,10 +304,10 @@ need_sudo() {
   [ "$SUDO_READY" = 1 ] && return 0
   if [ "$SUDO_STATE" = no ]; then
     ADMIN_STEPS+=("$CURRENT_STEP")
-    info "no sudo rights: an administrator must do this step (listed at the end)"
+    info "当前用户没有 sudo 权限，请管理员执行此步骤（见末尾汇总）"
     return 1
   fi
-  if [ "$SUDO_STATE" = ask ]; then info "sudo is needed for this system-wide step; you may be asked for your password."; fi
+  if [ "$SUDO_STATE" = ask ]; then info "此操作需要 sudo，可能提示输入密码。"; fi
   if ! sudo -v; then
     SUDO_STATE=no
     ADMIN_STEPS+=("$CURRENT_STEP")
@@ -325,8 +319,7 @@ need_sudo() {
 env_read() { [ -f "$2" ] && sed -n "s/^$1=//p" "$2" | tail -n1 | sed -e 's/\r$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true; }
 env_get() { env_read "$1" "$ENV_FILE"; }
 
-# The setup command collects the values Server/.env needs while it checks, and writes them only at the
-# end, once every check has passed (step_write_env).
+# Stage the shared settings until Multiusermgmt validates and saves them before model publication.
 declare -A ENV_STAGED=()
 ENV_ORDER=()
 env_stage() { [ -n "${ENV_STAGED[$1]+x}" ] || ENV_ORDER+=("$1"); ENV_STAGED[$1]="$2"; }
@@ -342,23 +335,23 @@ env_stage_default() { [ -n "$(env_value "$1")" ] || env_stage "$1" "$2"; }
 # Writes KEY=VALUE (replacing the line, or an example line commented out with "# KEY=").
 env_set() {
   local key="$1" value="$2" tmp
-  tmp="$(mktemp)"
+  tmp="$(mktemp "$ENV_FILE.XXXXXX")" || return 1
   # The value goes through ENVIRON, not awk -v, which would expand backslash escapes (e.g. in a password).
-  if grep -q "^$key=" "$ENV_FILE"; then
-    V="$value" awk -v k="$key" 'index($0, k "=") == 1 && !done {print k "=" ENVIRON["V"]; done=1; next} {print}' "$ENV_FILE" > "$tmp"
-  elif grep -q "^# *$key=" "$ENV_FILE"; then
-    V="$value" awk -v k="$key" '!done && $0 ~ "^# *" k "=" {print k "=" ENVIRON["V"]; done=1; next} {print}' "$ENV_FILE" > "$tmp"
-  else
-    cat "$ENV_FILE" > "$tmp"; printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  if ! V="$value" awk -v k="$key" '
+    $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {if (!done++) print k "=" ENVIRON["V"]; next}
+    {print}
+    END {if (!done) print k "=" ENVIRON["V"]}
+  ' "$ENV_FILE" > "$tmp" || ! mv -fT "$tmp" "$ENV_FILE"; then
+    rm -f "$tmp"
+    return 1
   fi
-  cat "$tmp" > "$ENV_FILE"; rm -f "$tmp"
-  info "set $key in Server/.env"
+  info "已更新 Server/.env 中的 $key"
 }
 
 ensure_env_file() {
   if [ ! -f "$ENV_FILE" ]; then
     (umask 077; sed 's/\r$//' "$SERVER_DIR/.env.example" > "$ENV_FILE")
-    info "created Server/.env from .env.example"
+    info "已根据 .env.example 创建 Server/.env"
   fi
   chmod 600 "$ENV_FILE"
 }
@@ -368,7 +361,7 @@ random_alnum() { python3 -c "import secrets, string; print(''.join(secrets.choic
 # ask "Question" default → the answer (default when empty or not interactive)
 ask() {
   local answer=""
-  if [ "$INTERACTIVE" = 1 ]; then read -r -p "    $1 [$2]: " answer </dev/tty || true; fi
+  if [ "$INTERACTIVE" = 1 ]; then read -r -p "    $1 [$2]：" answer </dev/tty || true; fi
   printf '%s' "${answer:-$2}"
 }
 
@@ -376,38 +369,39 @@ restart_service_if_running() {
   local unit
   for unit in "$UNIT_NAME" "$ADMIN_UNIT"; do
     if ! systemctl --user is-active --quiet "$unit" 2>/dev/null; then
-      info "$unit is not running; the change applies when it starts"
+      info "$unit 未运行，更改将在下次启动时生效"
     elif systemctl --user restart "$unit"; then
-      ok "restarted $unit: $1"
+      ok "已重启 $unit：$1"
     else
-      bad "could not restart $unit: journalctl --user -u $unit -n 50"
+      bad "无法重启 $unit，请查看日志：journalctl --user -u $unit -n 50"
     fi
   done
 }
 
 finish() {
-  section "Summary"
+  section "汇总"
+  show_heading
   if [ "${#ADMIN_STEPS[@]}" -gt 0 ]; then
-    printf '  %sAn administrator must run these for %s, then run this command again:%s\n' "$Y" "$ME" "$N"
+    printf '  %s请管理员为 %s 完成以下操作，然后重新运行本命令：%s\n' "$Y" "$ME" "$N"
     for step in "${ADMIN_STEPS[@]}"; do info "- $step"; done
   fi
   if [ "$PROBLEMS" -eq 0 ] && [ "${#PENDING[@]}" -gt 0 ]; then
-    printf '  %s↻ PENDING%s (%d warning(s))\n' "$Y" "$N" "$WARNINGS"
-    info "Run $SETUP_CMD as $ME to complete ${#PENDING[@]} setup item(s)."
+    printf '  %s↻ 待配置%s（%d 条提醒）\n' "$Y" "$N" "$WARNINGS"
+    info "请以 $ME 身份运行 $SETUP_CMD，完成剩余 ${#PENDING[@]} 项配置。"
     exit 3
   fi
   if [ "$PROBLEMS" -eq 0 ]; then
     if [ "$CHECK_ONLY" = 1 ]; then
-      printf '  %s✓ READY%s: %s checks passed (%d warning(s)).\n' "$G" "$N" "$ROLE" "$WARNINGS"
+      printf '  %s✓ 检查通过%s（%d 条提醒）\n' "$G" "$N" "$WARNINGS"
       exit 0
     fi
-    printf '  %s✓ %s%s (%d warning(s)).\n' "$G" "$1" "$N" "$WARNINGS"
+    printf '  %s✓ %s%s（%d 条提醒）\n' "$G" "$1" "$N" "$WARNINGS"
     shift
     for line in "$@"; do info "$line"; done
     exit 0
   fi
-  printf '  %s✗ FAILED: %d problem(s)%s, %d warning(s).' "$R" "$PROBLEMS" "$N" "$WARNINGS"
-  [ "$CHECK_ONLY" = 1 ] && printf ' Run %s as %s to fix what it can (see each "→ to fix" line).' "$SETUP_CMD" "$ME"
+  printf '  %s✗ 检查失败：%d 个问题%s，%d 条提醒。' "$R" "$PROBLEMS" "$N" "$WARNINGS"
+  [ "$CHECK_ONLY" = 1 ] && printf '请以 %s 身份运行 %s，并根据上方处理方法修复问题。' "$ME" "$SETUP_CMD"
   printf '\n'
   for line in "${PROBLEM_LINES[@]}"; do info "✗ $line"; done
   exit 1
@@ -417,41 +411,41 @@ finish() {
 # Steps shared by the commands
 # ---------------------------------------------------------------------------------------------------
 step_user() {
-  [ "$(id -u)" -ne 0 ] || die "run init.sh as the rootless service user (e.g. zhengc), not as root or with sudo"
+  [ "$(id -u)" -ne 0 ] || die "请使用普通服务用户运行 init.sh，不要使用 root 或 sudo 启动脚本"
   ME="$(id -un)"
   MY_UID="$(id -u)"
   # systemctl --user needs these; a `sudo -iu`/`su` shell does not set them.
   export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}"
   export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
   if [ "$COMMAND" = restart-service ]; then return 0; fi
-  section "User and privileges"
-  ok "running as $ME (uid $MY_UID); containers and the service run as this user"
-  [ -f "$SERVER_DIR/server.py" ] || die "Server/server.py not found next to init.sh ($APP_DIR)"
+  section "运行用户与权限"
+  ok "当前用户：$ME（UID $MY_UID），容器和服务将以此身份运行"
+  [ -f "$SERVER_DIR/server.py" ] || die "在 $APP_DIR 下找不到 Server/server.py"
   case "$SUDO_STATE" in
-    yes) ok "sudo available (no password needed right now)";;
-    ask) ok "sudo available (member of a sudo group; you will be asked for your password once)";;
-    no)  warn "no sudo rights: system-wide steps are checked, and the commands an administrator must run are listed at the end";;
+    yes) ok "sudo 可用，当前无需密码";;
+    ask) ok "当前用户有 sudo 权限，执行系统操作时可能需要输入密码";;
+    no)  warn "没有 sudo 权限。仍会检查系统配置，并在末尾列出需要管理员执行的操作";;
   esac
 }
 
 step_os() {
-  section "Operating system and systemd"
+  section "操作系统与 systemd"
   # shellcheck disable=SC1091
   . /etc/os-release
   if [ "${ID:-}" != ubuntu ]; then
-    warn "this script targets Ubuntu 24.04; found ${PRETTY_NAME:-unknown}"
+    warn "此脚本适用于 Ubuntu 24.04 及以上版本，当前系统为 ${PRETTY_NAME:-未知}"
   elif version_ge "${VERSION_ID:-0}" 24.04; then
     ok "$PRETTY_NAME"
   else
-    die "Ubuntu ${VERSION_ID:-?} is too old: its Python and Podman are not supported. Use Ubuntu 24.04 or newer."
+    die "Ubuntu ${VERSION_ID:-?} 的 Python 和 Podman 版本过低，请使用 Ubuntu 24.04 或更新版本"
   fi
-  [ "$(ps -p 1 -o comm=)" = systemd ] || die "systemd is not PID 1 (a container or WSL without systemd?); the service needs a systemd host"
+  [ "$(ps -p 1 -o comm=)" = systemd ] || die "PID 1 不是 systemd，请在启用 systemd 的主机上运行"
   SYSTEMD_VERSION="$(systemctl --version | awk 'NR==1{print $2}')"
   if [ "${SYSTEMD_VERSION:-0}" -ge "$MIN_SYSTEMD" ]; then ok "systemd $SYSTEMD_VERSION"; else
-    bad "systemd $SYSTEMD_VERSION is older than $MIN_SYSTEMD"; todo "an administrator upgrades this host to Ubuntu 24.04 or newer (init.sh cannot)"; fi
-  if [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]; then ok "cgroup v2 (unified hierarchy)"; else
-    bad "cgroup v1 in use; rootless resource limits need cgroup v2 (Ubuntu 24.04's default)"
-    todo "an administrator removes systemd.unified_cgroup_hierarchy=0 from the kernel command line (GRUB) and reboots (init.sh cannot)"
+    bad "systemd $SYSTEMD_VERSION 低于最低版本 $MIN_SYSTEMD"; todo "请管理员将系统升级至 Ubuntu 24.04 或更新版本"; fi
+  if [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]; then ok "cgroup v2（统一层级）"; else
+    bad "当前使用 cgroup v1，非特权容器资源限制需要 cgroup v2"
+    todo "请管理员从 GRUB 内核参数中移除 systemd.unified_cgroup_hierarchy=0 后重启"
   fi
 }
 
@@ -462,58 +456,58 @@ podman_probe() {
 podman_probe_failed() {
   case "$2" in
     124|137)
-      bad "podman $1 timed out after 10s; stopping before further Podman operations"
-      todo "as $ME run: timeout -k 2s 10s podman --log-level=debug info; check for stuck container cleanup processes"
-      finish "Podman unavailable" ;;
-    *) bad "podman $1 failed (exit $2)${3:+: $3}" ;;
+      bad "podman $1 超过 10 秒未响应，已停止后续 Podman 操作"
+      todo "请以 $ME 身份运行 timeout -k 2s 10s podman --log-level=debug info，并检查容器清理进程是否阻塞"
+      finish "Podman 不可用" ;;
+    *) bad "podman $1 失败（退出码 $2）${3:+：$3}" ;;
   esac
 }
 
 check_podman_version() {
   PODMAN_VERSION="$(podman_probe version --format '{{.Client.Version}}' 2>/dev/null)" || {
     podman_probe_failed version "$?"
-    todo "check that Podman is installed and accessible to $ME"
+    todo "确认已安装 Podman，且 $ME 有权使用"
     return 0
   }
   if version_ge "$PODMAN_VERSION" "$MIN_PODMAN"; then ok "Podman $PODMAN_VERSION"; else
-    bad "Podman $PODMAN_VERSION; need $MIN_PODMAN or newer"
-    todo "missing: the apt step of $SETUP_CMD installs it (uses sudo); too old: an administrator upgrades to Ubuntu 24.04 or newer"
+    bad "Podman $PODMAN_VERSION 低于最低版本 $MIN_PODMAN"
+    todo "未安装时运行 $SETUP_CMD 通过 apt 安装（需要 sudo）；版本过低时请管理员升级系统"
   fi
 }
 
 step_packages() {
-  section "System packages"
+  section "系统软件包（APT）"
   missing=()
   for pkg in "${APT_PACKAGES[@]}"; do
     [ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)" = "install ok installed" ] || missing+=("$pkg")
   done
   if [ "${#missing[@]}" -eq 0 ]; then
-    ok "all packages installed (${#APT_PACKAGES[@]})"
+    ok "已安装全部 ${#APT_PACKAGES[@]} 个必需软件包"
   else
     install_packages() {
       need_sudo || return 1
       sudo apt-get update -qq
       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
     }
-    fix --root "apt install ${missing[*]}" install_packages && ok "installed ${missing[*]}" || true
+    fix --root "使用 apt 安装 ${missing[*]}" install_packages && ok "已安装 ${missing[*]}" || true
   fi
   PY_VERSION="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo 0)"
   if version_ge "$PY_VERSION" "$MIN_PYTHON"; then ok "Python $PY_VERSION"; else
-    bad "Python $PY_VERSION; need $MIN_PYTHON or newer"
-    todo "missing: the apt step of $SETUP_CMD installs it (uses sudo); too old: an administrator upgrades to Ubuntu 24.04 or newer"
+    bad "Python $PY_VERSION 低于最低版本 $MIN_PYTHON"
+    todo "未安装时运行 $SETUP_CMD 通过 apt 安装（需要 sudo）；版本过低时请管理员升级系统"
   fi
   check_podman_version
   if [ "$ROLE" = master ]; then
-    if python3 -c 'import ensurepip, venv' 2>/dev/null; then ok "python3-venv / ensurepip available"; else
-      bad "python3-venv missing (venv cannot create pip)"; todo "the apt step of $SETUP_CMD installs python3-venv (uses sudo)"; fi
+    if python3 -c 'import ensurepip, venv' 2>/dev/null; then ok "python3-venv 和 ensurepip 可用"; else
+      bad "缺少 python3-venv，无法在虚拟环境中创建 pip"; todo "运行 $SETUP_CMD 通过 apt 安装 python3-venv（需要 sudo）"; fi
     PG_VERSION="$(psql --version 2>/dev/null | awk '{print $3}' | cut -d. -f1 || echo 0)"
-    if [ "${PG_VERSION:-0}" -ge "$MIN_POSTGRES" ] 2>/dev/null; then ok "PostgreSQL client $PG_VERSION"; else
-      bad "PostgreSQL ${PG_VERSION:-missing}; need $MIN_POSTGRES or newer"; todo "the apt step of $SETUP_CMD installs postgresql (uses sudo)"; fi
+    if [ "${PG_VERSION:-0}" -ge "$MIN_POSTGRES" ] 2>/dev/null; then ok "PostgreSQL 客户端版本：$PG_VERSION"; else
+      bad "PostgreSQL 客户端版本：${PG_VERSION:-未安装}，最低要求 $MIN_POSTGRES"; todo "运行 $SETUP_CMD 通过 apt 安装 PostgreSQL（需要 sudo）"; fi
   fi
 }
 
 step_rootless() {
-  section "Rootless user setup"
+  section "非特权容器用户配置"
   subid_ok() { awk -F: -v u="$ME" -v id="$MY_UID" -v n="$SUBID_COUNT" '($1==u || $1==id) && $3>=n {f=1} END{exit !f}' "$1"; }
   if subid_ok /etc/subuid && subid_ok /etc/subgid; then
     ok "subuid/subgid: $(grep -h "^$ME:" /etc/subuid | head -n1) / $(grep -h "^$ME:" /etc/subgid | head -n1)"
@@ -526,30 +520,30 @@ step_rootless() {
       sudo usermod --add-subuids "$start-$((start + SUBID_COUNT - 1))" --add-subgids "$start-$((start + SUBID_COUNT - 1))" "$ME"
       podman system migrate >/dev/null 2>&1 || true
     }
-    fix --root "add $SUBID_COUNT subordinate uids/gids for $ME" add_subids && ok "subordinate ids added" || true
+    fix --root "为 $ME 分配 $SUBID_COUNT 个从属 UID/GID" add_subids && ok "已分配从属 UID/GID" || true
   fi
 
   if [ "$(loginctl show-user "$ME" -p Linger --value 2>/dev/null)" = yes ]; then
-    ok "linger enabled: your systemd user manager, the service and the containers survive logout and start at boot"
+    ok "已启用 linger，用户服务和容器可开机启动并在退出登录后继续运行"
   else
     enable_linger() { need_sudo || return 1; sudo loginctl enable-linger "$ME"; }
-    fix --root "loginctl enable-linger $ME" enable_linger && ok "linger enabled" || true
+    fix --root "loginctl enable-linger $ME" enable_linger && ok "已启用 linger" || true
   fi
 
   for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.5; done
   if systemctl --user show-environment >/dev/null 2>&1; then
-    ok "systemd user manager reachable ($XDG_RUNTIME_DIR)"
+    ok "用户级 systemd 管理器可用（$XDG_RUNTIME_DIR）"
     USER_MANAGER=1
   else
-    bad "cannot reach your systemd user manager at $XDG_RUNTIME_DIR/bus"
-    todo "log in over SSH as $ME directly (not via su or sudo -iu); right after enabling linger, log out and in again"
+    bad "无法连接用户级 systemd 管理器：$XDG_RUNTIME_DIR/bus"
+    todo "请直接以 $ME 身份通过 SSH 登录，不要用 su 或 sudo -iu；刚启用 linger 时请重新登录"
     USER_MANAGER=0
   fi
 
   CTRL_FILE="/sys/fs/cgroup/user.slice/user-$MY_UID.slice/user@$MY_UID.service/cgroup.controllers"
   controllers="$(cat "$CTRL_FILE" 2>/dev/null || true)"
   if [[ " $controllers " == *" cpu "* && " $controllers " == *" memory "* && " $controllers " == *" pids "* ]]; then
-    ok "cgroup controllers delegated to your user: $controllers"
+    ok "已向当前用户委派 cgroup 控制器：$controllers"
   else
     delegate() {
       need_sudo || return 1
@@ -557,73 +551,73 @@ step_rootless() {
       printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf >/dev/null
       sudo systemctl daemon-reload
     }
-    if fix --root "delegate cpu/memory/pids cgroup controllers to user managers" delegate; then
-      warn "delegation applies when your user manager restarts: log out of every session (or reboot), then re-run ./init.sh. Until then agent CPU/memory limits cannot be applied."
+    if fix --root "将 cpu、memory、pids 控制器委派给用户级 systemd" delegate; then
+      warn "委派将在用户管理器重启后生效。请退出所有会话或重启主机，再运行 ./init.sh；此前无法应用 CPU 和内存限制。"
     fi
   fi
 }
 
 step_podman() {
-  section "Rootless Podman and its API socket"
+  section "非特权 Podman 与 API 套接字"
   local details rootless manager
-  info "Checking podman info (10s timeout)…"
+  info "正在执行 podman info（超时 10 秒）…"
   if details="$(podman_probe info --format '{{.Host.Security.Rootless}} {{.Host.CgroupManager}}')"; then
     read -r rootless manager <<<"$details"
-    if [ "$rootless" = true ]; then ok "podman runs rootless"; else
-      bad "podman is not running rootless"
-      todo "run this command as $ME without sudo"
+    if [ "$rootless" = true ]; then ok "Podman 以非特权模式运行"; else
+      bad "Podman 未以非特权模式运行"
+      todo "请以 $ME 身份直接运行此命令，不要使用 sudo"
     fi
     if [ "$manager" = systemd ]; then
-      ok "cgroup manager: systemd (each container gets its own scope under your user manager)"
+      ok "cgroup 管理器为 systemd，每个容器使用独立的用户级作用域"
     else
-      bad "cgroup manager is '${manager:-unknown}', not systemd: with cgroupfs, containers are not tracked by your user manager"
-      todo "$SETUP_CMD installs dbus-user-session (uses sudo); then $ME logs out and in again over SSH"
+      bad "cgroup 管理器为 ${manager:-未知}，不是 systemd，用户级管理器无法跟踪容器"
+      todo "运行 $SETUP_CMD 安装 dbus-user-session（需要 sudo），再以 $ME 身份重新登录 SSH"
     fi
   else
     podman_probe_failed info "$?"
-    todo "check the Podman error above; missing packages or subuid/subgid are set up by $SETUP_CMD"
+    todo "请检查上方 Podman 错误；运行 $SETUP_CMD 可补齐软件包和 subuid/subgid 配置"
   fi
 
   SOCKET="$XDG_RUNTIME_DIR/podman/podman.sock"
   SOCKET_PENDING=0
   if [ "$USER_MANAGER" = 1 ]; then
     if systemctl --user is-enabled podman.socket >/dev/null 2>&1 && systemctl --user is-active podman.socket >/dev/null 2>&1; then
-      ok "podman.socket enabled and listening"
+      ok "podman.socket 已启用并正在监听"
     elif fix "systemctl --user enable --now podman.socket" systemctl --user enable --now podman.socket; then
-      ok "podman.socket enabled"
+      ok "已启用 podman.socket"
     elif [ "$CHECK_ONLY" = 1 ]; then
       SOCKET_PENDING=1
     fi
     if systemctl --user is-enabled podman-restart.service >/dev/null 2>&1; then
-      ok "podman-restart.service enabled (starts restart=always containers at boot)"
+      ok "已启用 podman-restart.service，开机自动启动 restart=always 的容器"
     else
-      fix "systemctl --user enable podman-restart.service" systemctl --user enable podman-restart.service && ok "podman-restart.service enabled" || true
+      fix "systemctl --user enable podman-restart.service" systemctl --user enable podman-restart.service && ok "已启用 podman-restart.service" || true
     fi
   fi
   if [ -S "$SOCKET" ] && [ "$(curl -s --max-time 10 --unix-socket "$SOCKET" http://d/_ping 2>/dev/null)" = OK ]; then
-    ok "Podman API answers on unix://$SOCKET"
+    ok "Podman API 响应正常：unix://$SOCKET"
   elif [ "$SOCKET_PENDING" = 1 ]; then
-    info "the Podman API answers on unix://$SOCKET once podman.socket is enabled"
+    info "↻ 待启用 podman.socket 后检查 Podman API：unix://$SOCKET"
   else
-    bad "Podman API does not answer on unix://$SOCKET"
-    todo "$SETUP_CMD enables podman.socket (as $ME, no sudo); if it still fails, $ME runs: systemctl --user status podman.socket"
+    bad "Podman API 无响应：unix://$SOCKET"
+    todo "请以 $ME 身份运行 $SETUP_CMD 启用 podman.socket；如仍失败，请运行 systemctl --user status podman.socket"
   fi
 }
 
 # Reports on the Hermes checkout in $1 and its dependency environment; returns 1 when incomplete.
 check_hermes_install() {
   local dir="$1" key facts
-  if [ ! -f "$dir/hermes_bootstrap.py" ]; then bad "no Hermes install at $dir (hermes_bootstrap.py missing)"; return 1; fi
-  ok "Hermes install: $dir (mounted read-only into every agent container)"
+  if [ ! -f "$dir/hermes_bootstrap.py" ]; then bad "$dir 不是有效的 Hermes 安装目录（缺少 hermes_bootstrap.py）"; return 1; fi
+  ok "Hermes 安装目录：$dir（只读挂载到每个智能体容器）"
   # pm.environments.install_key: the first 16 hex digits of sha256(resolved checkout path).
   key="$(python3 -c 'import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:16])' "$dir")"
   facts="$(dirname "$dir")/installs/$key/facts.json"
   if [ ! -f "$facts" ]; then
-    bad "missing $facts (the install's dependency environment)"
-    todo "$ME runs 'hermes --version' once (or 'hermes pm repair') on this host"
+    bad "缺少 Hermes 依赖环境记录：$facts"
+    todo "请以 $ME 身份在本机运行 hermes --version 或 hermes pm repair"
     return 1
   fi
-  ok "dependency environment recorded in $facts"
+  ok "依赖环境记录：$facts"
 }
 
 # The agents' base image, built from this machine's apt sources: a minimal Ubuntu of the same release
@@ -638,7 +632,7 @@ build_base_image() {
   if [ -z "$mirror" ]; then
     case "$(dpkg --print-architecture)" in amd64|i386) mirror=http://archive.ubuntu.com/ubuntu ;; *) mirror=http://ports.ubuntu.com/ubuntu-ports ;; esac
   fi
-  info "debootstrap $suite ($(dpkg --print-architecture)) from $mirror; this takes a few minutes"
+  info "从 $mirror 引导安装 $suite（$(dpkg --print-architecture)），可能需要几分钟"
   rootfs="$(mktemp -d /var/tmp/hermes-agent-base.XXXXXX)"
   # shellcheck disable=SC2024  # the log is meant to be written as this user
   if sudo debootstrap --variant=minbase --components=main,universe --include="$BASE_IMAGE_PACKAGES" \
@@ -653,7 +647,7 @@ build_base_image() {
       | podman import --change 'CMD ["/bin/bash"]' --change 'ENV LANG=C.UTF-8' \
           --message "multiusermgmt agent base: $suite from $mirror" - "$BASE_IMAGE" >/dev/null || rc=1
   else
-    info "debootstrap failed; last lines of $rootfs.log:"; tail -n 5 "$rootfs.log" | while read -r line; do info "  $line"; done
+    info "debootstrap 失败，以下是 $rootfs.log 的末尾内容："; tail -n 5 "$rootfs.log" | while read -r line; do info "  $line"; done
     rc=1
   fi
   # debootstrap mounts /proc and /sys inside while it works: unmount anything left before deleting.
@@ -669,49 +663,49 @@ test_base_image() {
     podman_probe_failed run "$?" "$got"
     return 0
   }
-  if [ "$got" = "$MY_UID" ]; then ok "test container ran as uid $MY_UID with keep-id and resource limits"; else
-    bad "test container failed: $got"
-    todo "fix the Podman problems above first; after cgroup delegation, $ME logs out of every session (or reboots) and runs this again"
+  if [ "$got" = "$MY_UID" ]; then ok "测试容器以 UID $MY_UID 运行，已应用 keep-id 和资源限制"; else
+    bad "测试容器运行失败：$got"
+    todo "请先解决上方 Podman 问题；委派 cgroup 后请退出所有会话或重启主机，再重新运行"
   fi
 }
 
 # Builds the base image only when it is missing (the setup commands).
 step_base_image() {
-  section "Agent base image"
+  section "智能体基础镜像"
   local rc
   if podman_probe image exists "$BASE_IMAGE"; then
-    ok "image present: $BASE_IMAGE (rebuild with ./init.sh --build-base-image)"
+    ok "镜像已存在：$BASE_IMAGE（可运行 ./init.sh --build-base-image 重建）"
   else
     rc=$?
     if [ "$rc" != 1 ]; then
       podman_probe_failed "image exists" "$rc"
       return 0
     fi
-    fix --root --cmd "$SETUP_CMD (or only this step: ./init.sh --build-base-image)" \
-      "build $BASE_IMAGE on this machine (debootstrap + podman import)" build_base_image || return 0
-    ok "built $BASE_IMAGE"
+    fix --root --cmd "$SETUP_CMD（仅重建镜像：./init.sh --build-base-image）" \
+      "在本机构建 $BASE_IMAGE（debootstrap + podman import）" build_base_image || return 0
+    ok "已构建 $BASE_IMAGE"
   fi
   test_base_image
 }
 
 # Creates (or checks) the agent data root $DATA_ROOT, private to this user.
 step_data_root() {
-  section "Agent data directory"
-  case "$DATA_ROOT" in /*) ;; *) die "the agent data root must be an absolute path: $DATA_ROOT" ;; esac
+  section "智能体数据目录"
+  case "$DATA_ROOT" in /*) ;; *) die "智能体数据根目录必须使用绝对路径：$DATA_ROOT" ;; esac
   if [ "$DATA_ROOT" = "$LOOP_ROOT" ] && ! mountpoint -q "${LOOP_ROOT%/data}"; then
-    info "$LOOP_ROOT requires the dedicated mount at ${LOOP_ROOT%/data}; no directory will be created on the host filesystem."
+    info "$LOOP_ROOT 需要独立挂载 ${LOOP_ROOT%/data}，不会在系统盘上创建替代目录。"
     return 0
   fi
   if [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ]; then
-    ok "$DATA_ROOT (owned by $ME)"
+    ok "$DATA_ROOT（所有者：$ME）"
   else
-    fix "mkdir -m 700 $DATA_ROOT" mkdir -p -m 700 "$DATA_ROOT" && ok "created $DATA_ROOT" || true
+    fix "mkdir -m 700 $DATA_ROOT" mkdir -p -m 700 "$DATA_ROOT" && ok "已创建 $DATA_ROOT" || true
   fi
   if [ -d "$DATA_ROOT" ]; then
-    if [ "$(stat -c %a "$DATA_ROOT")" = 700 ]; then ok "only $ME can open it (700)"; else
-      fix "chmod 700 $DATA_ROOT" chmod 700 "$DATA_ROOT" && ok "permissions set to 700" || true; fi
-    info "Layout: $DATA_ROOT/users/<user id>/containers/<container id>/{container.json, hermes-home/profiles/agent-*}"
-    info "        hermes-home is the agent's HERMES_HOME (mounted at /opt/data in its container)."
+    if [ "$(stat -c %a "$DATA_ROOT")" = 700 ]; then ok "仅 $ME 可访问（700）"; else
+      fix "chmod 700 $DATA_ROOT" chmod 700 "$DATA_ROOT" && ok "已设置权限为 700" || true; fi
+    info "目录结构：$DATA_ROOT/users/<用户ID>/containers/<容器ID>/{container.json, hermes-home/profiles/agent-*}"
+    info "hermes-home 是智能体的 HERMES_HOME，挂载至容器内的 /opt/data。"
   fi
 }
 
@@ -719,40 +713,40 @@ step_data_root() {
 # Master-only steps
 # ---------------------------------------------------------------------------------------------------
 step_hermes() {
-  section "Hermes for the agent containers"
+  section "智能体容器使用的 Hermes 安装"
   EXISTING_INSTALL="$(env_get HERMES_INSTALL_DIR)"
   HERMES_DIR="${EXISTING_INSTALL:-$HERMES_DIR_DEFAULT}"
   if [ -z "$EXISTING_INSTALL" ] && [ -n "$(env_get JWT_SECRET)" ]; then
     # Agents created by the server's image mode own their volumes as the image's user (uid 10000).
-    warn "Server/.env has no HERMES_INSTALL_DIR: agents created before now ran the Hermes Agent image; delete them and create them again"
+    warn "Server/.env 缺少 HERMES_INSTALL_DIR，安装时将补齐该配置"
   fi
-  check_hermes_install "$HERMES_DIR" || todo "$ME installs Hermes at $HERMES_DIR, or points to the install: ./init.sh --set-hermes-dir DIR"
+  check_hermes_install "$HERMES_DIR" || todo "请以 $ME 身份将 Hermes 安装到 $HERMES_DIR，或运行 ./init.sh --set-hermes-dir DIR 指定目录"
 }
 
 step_postgres_server() {
-  section "PostgreSQL server"
-  CURRENT_STEP="sudo -u postgres psql (PostgreSQL superuser access)"
+  section "PostgreSQL 服务端"
+  CURRENT_STEP="sudo -u postgres psql（检查 PostgreSQL 管理权限）"
   PG_ADMIN=0
   if need_sudo; then PG_ADMIN=1; fi
   if systemctl is-active --quiet postgresql; then
-    ok "postgresql service active"
+    ok "PostgreSQL 服务正在运行"
   else
     start_pg() { need_sudo || return 1; sudo systemctl enable --now postgresql; }
-    fix --root "sudo systemctl enable --now postgresql" start_pg && ok "postgresql started" || true
+    fix --root "sudo systemctl enable --now postgresql" start_pg && ok "已启动 PostgreSQL" || true
   fi
   if [ "$PG_ADMIN" = 1 ]; then
     SERVER_PG="$(psql_su -c 'SHOW server_version_num' 2>/dev/null || true)"
     if [ -n "$SERVER_PG" ] && [ "$SERVER_PG" -ge $((MIN_POSTGRES * 10000)) ]; then
-      ok "PostgreSQL server $((SERVER_PG / 10000))"
+      ok "PostgreSQL 服务端版本：$((SERVER_PG / 10000))"
     else
-      bad "cannot query the PostgreSQL server as the postgres superuser (or it is older than $MIN_POSTGRES)"
-      todo "an administrator checks: sudo systemctl status postgresql; sudo -u postgres psql -c 'SHOW server_version'"
+      bad "无法以 postgres 身份查询数据库，或服务端版本低于 $MIN_POSTGRES"
+      todo "请管理员检查：sudo systemctl status postgresql；sudo -u postgres psql -c 'SHOW server_version'"
     fi
     LISTEN="$(psql_su -c 'SHOW listen_addresses' 2>/dev/null || true)"
     if [ "$LISTEN" = localhost ] || [ "$LISTEN" = 127.0.0.1 ]; then
-      ok "PostgreSQL listens on localhost only (agent containers cannot reach it)"
+      ok "PostgreSQL 仅监听本机回环地址，智能体容器无法直接访问"
     else
-      warn "PostgreSQL listen_addresses='$LISTEN': agents can reach your network; keep it on localhost unless needed"
+      warn "PostgreSQL 的 listen_addresses='$LISTEN'，如无必要请限制为 localhost，避免智能体访问数据库"
     fi
   fi
 }
@@ -764,10 +758,10 @@ remove_agent_containers() {
   local old root
   if command -v podman >/dev/null; then
     mapfile -t old < <(podman ps -aq --filter label=io.hermes.multiusermgmt.managed=true 2>/dev/null)
-    if [ "${#old[@]}" -gt 0 ]; then podman rm -f -t 5 "${old[@]}" >/dev/null && info "removed ${#old[@]} agent container(s) on this host"; fi
+    if [ "${#old[@]}" -gt 0 ]; then podman rm -f -t 5 "${old[@]}" >/dev/null && info "已移除本机的 ${#old[@]} 个智能体容器"; fi
   fi
   root="$(env_value AGENT_DATA_ROOT)"; root="${root:-$LOOP_ROOT}"
-  info "their data under $root/users/ is no longer used; delete it with: podman unshare rm -rf ${root/#\~/$HOME}/users"
+  info "$root/users/ 下的原数据不再使用。确认已备份后可手动清理：podman unshare rm -rf ${root/#\~/$HOME}/users"
 }
 
 SERVICE_MODULES="fastapi, uvicorn, psycopg, psycopg_pool, podman, jwt, cryptography, acme, python_multipart, PIL, pypdf, defusedxml"
@@ -780,42 +774,42 @@ venv_usable() {
 }
 
 step_venv() {
-  section "Python environment (Server/.venv)"
+  section "用户端与管理端共用的 Python 环境（Server/.venv）"
   VENV_READY=0
   if venv_usable; then
-    ok "virtualenv $VENV"
+    ok "虚拟环境可用：$VENV"
   elif [ -e "$VENV" ]; then
-    fix "python3 -m venv --clear Server/.venv (it has no working Python ${MIN_PYTHON}+ with pip)" python3 -m venv --clear "$VENV" \
-      && ok "virtualenv created again" || true
+    fix "重建 Server/.venv（缺少可用的 Python ${MIN_PYTHON}+ 或 pip）" python3 -m venv --clear "$VENV" \
+      && ok "已重建虚拟环境" || true
   else
-    fix "python3 -m venv Server/.venv" python3 -m venv "$VENV" && ok "virtualenv created" || true
+    fix "创建 Server/.venv" python3 -m venv "$VENV" && ok "已创建虚拟环境" || true
   fi
   if ! venv_usable; then return 0; fi
   # Install when anything is missing: --dry-run finds outdated pins; the import finds what pip could not tell.
   if modules_import && ! grep -q '^Would install' <<<"$("$VENV/bin/python" -m pip install --dry-run -r "$SERVER_DIR/requirements.txt" 2>/dev/null || true)"; then
-    ok "Python dependencies satisfied; service modules import"
+    ok "Python 依赖齐全，服务模块可正常导入"
     VENV_READY=1
     return 0
   fi
   install_reqs() { "$VENV/bin/python" -m pip install -q --upgrade pip && "$VENV/bin/python" -m pip install -q -r "$SERVER_DIR/requirements.txt"; }
-  if fix "pip install -r Server/requirements.txt" install_reqs; then
+  if fix "根据 Server/requirements.txt 安装依赖" install_reqs; then
     if modules_import; then
-      ok "Python dependencies installed; service modules import"
+      ok "Python 依赖已安装，服务模块可正常导入"
       VENV_READY=1
     else
-      bad "installed Server/requirements.txt, but the service modules do not import: $(import_error)"
-      todo "$ME compares Server/requirements.txt with the imports of Server/*.py, then runs ./init.sh again"
+      bad "安装依赖后仍无法导入服务模块：$(import_error)"
+      todo "请以 $ME 身份对照 Server/requirements.txt 检查模块导入，再运行 ./init.sh"
     fi
   elif [ "$CHECK_ONLY" = 0 ]; then
-    todo "pip's messages above say why (often no network, or a proxy: export HTTPS_PROXY=... or set PIP_INDEX_URL), then run ./init.sh again"
+    todo "请检查上方 pip 报错及网络连接，必要时设置 HTTPS_PROXY 或 PIP_INDEX_URL 后重试"
   fi
 }
 
 # The values Server/.env needs besides the database (step_database collects DATABASE_URL). The setup
-# command only collects them here; step_write_env writes them once every check has passed.
+# command only collects them here; step_write_env saves them before model setup.
 step_env() {
   ENV_PENDING=0
-  section "Configuration (Server/.env)"
+  section "用户端环境配置（Server/.env）"
   if [ "$CHECK_ONLY" = 0 ]; then
     env_stage_default JWT_SECRET "$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
     env_stage_default MODEL_CONFIG_KEY "$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
@@ -826,18 +820,18 @@ step_env() {
     env_stage_default HERMES_INSTALL_DIR "$HERMES_DIR"
     [ "$(env_value AGENT_BASE_IMAGE)" = "$BASE_IMAGE" ] || env_stage AGENT_BASE_IMAGE "$BASE_IMAGE"
     env_stage_default AGENT_DATA_ROOT "$LOOP_ROOT"
-    if [ ! -f "$ENV_FILE" ]; then ok "Server/.env is created from .env.example at the end, once every check passes"
-    elif [ "${#ENV_ORDER[@]}" -gt 0 ]; then ok "Server/.env gets ${ENV_ORDER[*]} at the end, once every check passes"
-    else ok "Server/.env has the keys, data root, Hermes install and base image"; fi
+    if [ ! -f "$ENV_FILE" ]; then ok "基础配置验证通过后，将根据 .env.example 创建 Server/.env"
+    elif [ "${#ENV_ORDER[@]}" -gt 0 ]; then ok "基础配置验证通过后，将更新 Server/.env：${ENV_ORDER[*]}"
+    else ok "Server/.env 已配置密钥、数据目录、Hermes 安装目录和基础镜像"; fi
   elif [ ! -f "$ENV_FILE" ]; then
-    pending "create Server/.env"; ENV_PENDING=1
+    pending "创建 Server/.env"; ENV_PENDING=1
   else
     local missing=() key
     for key in JWT_SECRET MODEL_CONFIG_KEY HERMES_INSTALL_DIR AGENT_DATA_ROOT; do [ -n "$(env_get "$key")" ] || missing+=("$key"); done
     [ "$(env_get AGENT_BASE_IMAGE)" = "$BASE_IMAGE" ] || missing+=("AGENT_BASE_IMAGE=$BASE_IMAGE")
-    if [ "${#missing[@]}" -eq 0 ]; then ok "Server/.env has the keys, data root, Hermes install and base image"
-    else pending "add to Server/.env: ${missing[*]}"; ENV_PENDING=1; fi
-    if [ "$(stat -c %a "$ENV_FILE")" = 600 ]; then ok "Server/.env is private (600)"; else pending "chmod 600 Server/.env"; fi
+    if [ "${#missing[@]}" -eq 0 ]; then ok "Server/.env 已配置密钥、数据目录、Hermes 安装目录和基础镜像"
+    else pending "补齐 Server/.env：${missing[*]}"; ENV_PENDING=1; fi
+    if [ "$(stat -c %a "$ENV_FILE")" = 600 ]; then ok "Server/.env 仅当前用户可读写（600）"; else pending "chmod 600 Server/.env"; fi
   fi
 }
 
@@ -849,7 +843,7 @@ SMTP_PORT_DEFAULT=465                              # implicit TLS (SMTP over SSL
 SMTP_USER_DEFAULT="root@cloudtools.ltd"
 
 step_smtp() {
-  section "Email for registration (SMTP)"
+  section "注册验证邮件（SMTP）"
   local host port user password from starttls saved_password key out
   host="$(env_value SMTP_HOST)"; port="$(env_value SMTP_PORT)"; user="$(env_value SMTP_USER)"
   saved_password="$(env_value SMTP_PASSWORD)"; from="$(env_value SMTP_FROM)"
@@ -860,29 +854,29 @@ step_smtp() {
       env_stage_default "${key%%:*}" "${key#*:}"
     done
     if [ "$INTERACTIVE" = 0 ] && { [ -z "$host" ] || [ -z "$saved_password" ]; }; then
-      warn "SMTP is not configured and stdin is not a terminal: verification codes go to the server log only"
-      todo "$ME runs ./init.sh in a terminal and enters the SMTP account"
+      warn "未配置 SMTP 且当前不是交互终端，验证码仅写入服务日志"
+      todo "请以 $ME 身份在交互终端运行 ./init.sh 并填写 SMTP 账号"
       return 0
     fi
-    host="$(ask "SMTP server ('off' = no email: codes go to the server log)" "${host:-$SMTP_HOST_DEFAULT}")"
+    host="$(ask "SMTP 服务器（输入 off 关闭邮件，验证码仅写入服务日志）" "${host:-$SMTP_HOST_DEFAULT}")"
     if [ "$host" = off ]; then
       [ -z "$(env_value SMTP_HOST)" ] || env_stage SMTP_HOST ""
-      warn "SMTP off: verification codes go to the server log only (development)"; return 0
+      warn "已关闭 SMTP，验证码仅写入服务日志，仅适用于开发环境"; return 0
     fi
     while :; do
-      port="$(ask "SMTP port (465 = SSL; 587 = STARTTLS, not offered by Aliyun DirectMail)" "${port:-$SMTP_PORT_DEFAULT}")"
+      port="$(ask "SMTP 端口（465 为 SSL；587 为 STARTTLS，阿里云邮件推送不支持 587）" "${port:-$SMTP_PORT_DEFAULT}")"
       [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] && break
-      info "a port number, please"; port=""
+      info "请输入有效端口号"; port=""
     done
-    user="$(ask "SMTP user" "${user:-$SMTP_USER_DEFAULT}")"
+    user="$(ask "SMTP 用户名" "${user:-$SMTP_USER_DEFAULT}")"
     password=""
     if [ "$INTERACTIVE" = 1 ]; then
-      read -r -s -p "    SMTP password for $user${saved_password:+ (Enter keeps the saved one)}: " password </dev/tty || true; echo
+      read -r -s -p "    SMTP 用户 $user 的密码${saved_password:+（回车保留已保存的密码）}：" password </dev/tty || true; echo
     fi
     password="${password:-$saved_password}"
-    from="$(ask "Sender address (From)" "${from:-$user}")"
+    from="$(ask "发件人地址（From）" "${from:-$user}")"
     if [ -z "$password" ]; then
-      bad "no SMTP password"; todo "$ME runs ./init.sh again and enters the password of $user"; return 0
+      bad "未填写 SMTP 密码"; todo "请以 $ME 身份重新运行 ./init.sh，输入 $user 的密码"; return 0
     fi
     for key in SMTP_HOST:"$host" SMTP_PORT:"$port" SMTP_USER:"$user" SMTP_FROM:"$from"; do
       [ "$(env_value "${key%%:*}")" = "${key#*:}" ] || env_stage "${key%%:*}" "${key#*:}"
@@ -890,8 +884,8 @@ step_smtp() {
     [ "$password" = "$saved_password" ] || env_stage SMTP_PASSWORD "$password"
   else
     if [ -z "$host" ]; then
-      warn "SMTP is not configured: verification codes go to the server log only"
-      todo "$ME runs ./init.sh and enters the SMTP account"
+      warn "未配置 SMTP，验证码仅写入服务日志"
+      todo "请以 $ME 身份运行 ./init.sh 并填写 SMTP 账号"
       return 0
     fi
     password="$saved_password"
@@ -918,10 +912,10 @@ except (OSError, smtplib.SMTPException) as exc:
     raise SystemExit(f"{type(exc).__name__}: {exc}")
 PY
   )"; then
-    ok "SMTP: signed in to $host:$port as $user; codes are sent from ${from:-$user}"
+    ok "已使用 $user 登录 $host:$port，验证码发件人：${from:-$user}"
   else
-    bad "SMTP sign-in to $host:$port as $user failed: ${out##*$'\n'}"
-    todo "$ME runs ./init.sh again with the right server, port, user and password (a cloud firewall may block outbound port $port)"
+    bad "$user 登录 SMTP 服务器 $host:$port 失败：${out##*$'\n'}"
+    todo "请以 $ME 身份重新运行 ./init.sh，核对服务器、端口、用户名和密码，并检查云防火墙是否允许出站端口 $port"
   fi
 }
 
@@ -992,57 +986,57 @@ tls_key_default() {
 # user read it, keeps that working across certbot renewals and makes sure renewals are scheduled. Collects
 # TLS_MODE=files, TLS_CERT_FILE, TLS_KEY_FILE, HTTP_PORT=0 and PUBLIC_BASE_URL for Server/.env.
 step_tls() {
-  section "HTTPS certificate (shared with BackendService)"
+  section "HTTPS 证书（与 BackendService 共用）"
   local mode cert key answer certbot_dir=0 front=0 names="" end hook lineage conf auth holder certbot_bin candidate port url domain san
   local -a addresses
   mode="$(env_value TLS_MODE)"; cert="$(env_value TLS_CERT_FILE)"; key="$(env_value TLS_KEY_FILE)"
-  if [ "$mode" = acme ]; then ok "TLS_MODE=acme: the service obtains and renews its own certificate (tls.py)"; return 0; fi
+  if [ "$mode" = acme ]; then ok "TLS_MODE=acme：用户端自行申请和续期证书"; return 0; fi
   if [ "$CHECK_ONLY" = 1 ] && [ "$mode" = files ] && { [ -z "$cert" ] || [ -z "$key" ]; }; then
-    bad "TLS_MODE=files requires TLS_CERT_FILE and TLS_KEY_FILE in Server/.env"; return 0
+    bad "TLS_MODE=files 需要在 Server/.env 中设置 TLS_CERT_FILE 和 TLS_KEY_FILE"; return 0
   fi
-  if [ -f "$FRONT_DIR/server.py" ] || systemctl cat "$FRONT_UNIT" >/dev/null 2>&1; then front=1; fi
+  front="$FRONT_ENABLED"
   if [ -z "$cert" ] && [ "$front" = 1 ] && cert="$(front_tls_path TLS_CERT_FILE)"; then
     if [ -z "$key" ]; then key="$(front_tls_path TLS_KEY_FILE || tls_key_default "$cert")"; fi
   fi
   cert="${cert:-$TLS_CERT_DEFAULT}"
   if [ "$CHECK_ONLY" = 1 ] && [ "$mode" != files ]; then
-    info "HTTPS is off (TLS_MODE=${mode:-off}); setup defaults to $cert and ${key:-$(tls_key_default "$cert")}"
+    info "当前未启用 HTTPS（TLS_MODE=${mode:-off}），安装时默认使用 $cert 和 ${key:-$(tls_key_default "$cert")}"
     return 0
   fi
   if [ "$CHECK_ONLY" = 0 ]; then
-    answer="$(ask "HTTPS certificate or full chain (PEM content, .crt or .pem; 'off' = plain HTTP)" "$cert")"
+    answer="$(ask "HTTPS 证书或完整证书链（PEM 编码，.crt 或 .pem；输入 off 使用明文 HTTP）" "$cert")"
     if [ "$answer" = off ]; then
       [ "$mode" = off ] || env_stage TLS_MODE off
-      ok "HTTPS off: the service speaks plain HTTP"; return 0
+      ok "已关闭 HTTPS，用户端将使用明文 HTTP"; return 0
     fi
     [ "$answer" = "$cert" ] || key=""
     cert="$answer"
-    key="$(ask "Its private key" "${key:-$(tls_key_default "$cert")}")"
+    key="$(ask "证书对应的私钥" "${key:-$(tls_key_default "$cert")}")"
   fi
   [ -n "$key" ] || key="$(tls_key_default "$cert")"
   if [[ ! "$cert" =~ ^/[a-zA-Z0-9_./+-]+$ || ! "$key" =~ ^/[a-zA-Z0-9_./+-]+$ ]]; then
-    bad "use absolute certificate and key paths without spaces or shell metacharacters"; return 0
+    bad "请使用不含空格或 Shell 特殊字符的绝对路径"; return 0
   fi
   case "$cert" in /etc/letsencrypt/live/*) certbot_dir=1 ;; esac
 
   # /etc/letsencrypt/live and archive are root-only until this user has been granted access.
   TLS_SUDO=()
   if [ ! -r "$cert" ] || [ ! -r "$key" ]; then
-    CURRENT_STEP="read $cert and $key as root, to check them"
+    CURRENT_STEP="以 root 身份读取并检查 $cert 和 $key"
     if need_sudo; then TLS_SUDO=(sudo); fi
   fi
   tls_root() { "${TLS_SUDO[@]}" "$@"; }
   if ! tls_root test -f "$cert" || ! tls_root test -f "$key"; then
     if [ "$CHECK_ONLY" = 0 ] && [ "$INTERACTIVE" = 0 ] && [ "$mode" != files ]; then
-      warn "no certificate at $cert: HTTPS stays off (run ./init.sh in a terminal to enter its path)"; return 0
+      warn "未找到证书 $cert，保持关闭 HTTPS；请在交互终端运行 ./init.sh 指定证书路径"; return 0
     fi
-    bad "certificate not found (or not readable to check it): $cert / $key"
-    todo "$ME runs ./init.sh again and enters the right paths (certbot keeps them in /etc/letsencrypt/live/<domain>/), or 'off'"
+    bad "证书或私钥不存在或不可读：$cert / $key"
+    todo "请以 $ME 身份重新运行 ./init.sh，填写正确路径（Certbot 默认在 /etc/letsencrypt/live/<域名>/），或输入 off"
     return 0
   fi
   end="$(tls_root openssl x509 -inform PEM -in "$cert" -noout -enddate 2>/dev/null | cut -d= -f2 || true)"
   if [ -z "$end" ]; then
-    bad "$cert is not a PEM certificate"; todo "provide a PEM-encoded certificate or full chain (.crt or .pem)"; return 0
+    bad "$cert 不是有效的 PEM 证书"; todo "请提供 PEM 编码的证书或完整证书链（.crt 或 .pem）"; return 0
   fi
   san="$(tls_root openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null || true)"
   names="$(tr ',' '\n' <<<"$san" | sed -nE 's/^[[:space:]]*(DNS:|IP Address:)//p' | paste -sd ' ' -)"
@@ -1054,28 +1048,28 @@ step_tls() {
     break
   done
   if [ -z "$domain" ]; then
-    warn "no public DNS name or IP in the certificate; specify the public URL explicitly"
+    warn "证书中未找到可用的域名或 IP，请手动指定外部访问地址"
     domain=localhost
   fi
   if ! tls_root openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
-    bad "the certificate for ${names:-?} expired on $end"
-    todo "renew the certificate with its issuer, then run ./init.sh again"
+    bad "${names:-?} 的证书已于 $end 过期"
+    todo "请向签发机构续期后重新运行 ./init.sh"
   elif ! tls_root openssl x509 -in "$cert" -noout -checkend $((14 * 86400)) >/dev/null 2>&1; then
-    warn "the certificate for ${names:-?} expires soon: $end"
-    todo "check renewal with the issuer before $end"
+    warn "${names:-?} 的证书即将到期：$end"
+    todo "请在 $end 前确认续期安排"
   else
-    ok "certificate for ${names:-?}, valid until $end"
+    ok "证书适用于 ${names:-?}，有效期至 $end"
   fi
   if [ "$(tls_root openssl x509 -in "$cert" -noout -pubkey 2>/dev/null || true)" = \
        "$(tls_root openssl pkey -in "$key" -pubout 2>/dev/null || echo none)" ]; then
-    ok "the private key matches the certificate"
+    ok "私钥与证书匹配"
   else
-    bad "$key is not the private key of $cert"; todo "$ME runs ./init.sh again and enters the matching key"
+    bad "私钥 $key 与证书 $cert 不匹配"; todo "请以 $ME 身份重新运行 ./init.sh，选择匹配的私钥"
   fi
 
   hook="$(tls_hook_script "$cert" "$key")"
   if [ -r "$cert" ] && [ -r "$key" ] && { [ "$certbot_dir" = 0 ] || [ "$(cat "$TLS_HOOK" 2>/dev/null || true)" = "$hook" ]; }; then
-    ok "$ME may read the certificate and key$([ "$certbot_dir" = 0 ] || echo ", also after each renewal ($TLS_HOOK)")"
+    ok "$ME 可读取证书和私钥$([ "$certbot_dir" = 0 ] || echo "，续期后由 $TLS_HOOK 保持权限")"
   else
     grant_tls() {
       need_sudo || return 1
@@ -1089,47 +1083,47 @@ step_tls() {
       fi
       [ -r "$cert" ] && [ -r "$key" ]
     }
-    fix --root "let $ME read the certificate and key (setfacl)$([ "$certbot_dir" = 0 ] || echo "; certbot deploy hook $TLS_HOOK keeps that after each renewal and restarts $FRONT_UNIT")" grant_tls \
-      && ok "$ME may read the certificate and key" || true
+    fix --root "通过 setfacl 授予 $ME 证书和私钥的读取权限$([ "$certbot_dir" = 0 ] || echo "；续期后由 $TLS_HOOK 恢复权限并重启 $FRONT_UNIT")" grant_tls \
+      && ok "$ME 可读取证书和私钥" || true
   fi
   if [ "$certbot_dir" = 0 ]; then
-    info "Manual renewal: keep the replacement certificate and key readable by $ME."
+    info "手动续期时，请确保 $ME 仍可读取替换后的证书和私钥。"
   else
     lineage="$(basename "$(dirname "$cert")")"
     conf="$(tls_root cat "/etc/letsencrypt/renewal/$lineage.conf" 2>/dev/null || true)"
     if [ -z "$conf" ]; then
-      warn "no /etc/letsencrypt/renewal/$lineage.conf: certbot does not renew this certificate"
-      todo "an administrator issues it with certbot (e.g. sudo certbot certonly --standalone -d $domain)"
+      warn "缺少 /etc/letsencrypt/renewal/$lineage.conf，Certbot 不会自动续期此证书"
+      todo "请管理员使用 Certbot 签发证书，例如 sudo certbot certonly --standalone -d $domain"
     else
       auth="$(sed -n 's/^authenticator *= *//p' <<<"$conf" | head -n1)"
       if renewal_scheduled; then
-        ok "certbot renewal is scheduled (systemd timer or cron)"
+        ok "已配置 Certbot 自动续期（systemd 定时器或 cron）"
       else
         certbot_bin="$(command -v certbot || true)"
         for candidate in /usr/local/bin/certbot /opt/certbot/bin/certbot /snap/bin/certbot; do
           if [ -z "$certbot_bin" ] && [ -x "$candidate" ]; then certbot_bin="$candidate"; fi
         done
         if [ -z "$certbot_bin" ]; then
-          bad "certbot not found, and nothing renews $lineage"; todo "an administrator installs certbot, then runs ./init.sh again"
+          bad "未找到 Certbot，$lineage 没有自动续期任务"; todo "请管理员安装 Certbot 后重新运行 ./init.sh"
         else
           schedule_renewal() {
             need_sudo || return 1
-            if renewal_scheduled; then info "already scheduled in root's crontab"; return 0; fi
+            if renewal_scheduled; then info "root 的 crontab 中已有续期任务"; return 0; fi
             printf '%s\n' "# Installed by hermes-agent multiusermgmt/init.sh. certbot renews only certificates due within" \
               "# 30 days, then runs the hooks in /etc/letsencrypt/renewal-hooks/deploy/ (see $TLS_HOOK)." \
               "SHELL=/bin/sh" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
               "17 3,15 * * * root $certbot_bin renew -q" | sudo tee "$CERTBOT_CRON" >/dev/null
           }
-          fix --root "schedule '$certbot_bin renew' twice a day ($CERTBOT_CRON)" schedule_renewal \
-            && ok "certbot renewal scheduled ($CERTBOT_CRON)" || true
+          fix --root "每天执行两次 $certbot_bin renew（$CERTBOT_CRON）" schedule_renewal \
+            && ok "已配置 Certbot 自动续期（$CERTBOT_CRON）" || true
         fi
       fi
       if [ "$auth" = standalone ]; then
         holder="$(ss -ltnpH 'sport = :80' 2>/dev/null | head -n1 || true)"
-        if [ -z "$holder" ]; then ok "port 80 is free for certbot's standalone renewal"
+        if [ -z "$holder" ]; then ok "本机没有进程监听 TCP 80，可供 Certbot 独立续期使用"
         else
-          warn "certbot renews $lineage with --standalone, which needs port 80, but it is in use: ${holder##* }"
-          todo "an administrator frees port 80 (this service keeps HTTP_PORT=0) or renews with --webroot / a DNS plugin"
+          warn "Certbot 以 --standalone 模式续期 $lineage 时需要 TCP 80，当前端口已被占用：${holder##* }"
+          todo "请管理员释放端口 80（本服务保持 HTTP_PORT=0），或改用 --webroot 或 DNS 插件续期"
         fi
       fi
     fi
@@ -1147,23 +1141,23 @@ step_tls() {
       if [ "$front" = 1 ]; then url="https://$domain$FRONT_PREFIX"; else url="https://$domain:$port"; fi
     fi
     while :; do
-      url="$(ask "Public URL users open (via BackendService: https://<domain-or-IP>$FRONT_PREFIX)" "$url")"; url="${url%/}"
+      url="$(ask "用户访问地址（经 BackendService 转发时为 https://<域名或IP>$FRONT_PREFIX）" "$url")"; url="${url%/}"
       [[ "$url" == https://?* ]] && break
-      info "it must start with https://"; [ "$INTERACTIVE" = 1 ] || die "invalid PUBLIC_BASE_URL $url"
+      info "地址必须以 https:// 开头"; [ "$INTERACTIVE" = 1 ] || die "PUBLIC_BASE_URL 无效：$url"
     done
     [ "$(env_value PUBLIC_BASE_URL)" = "$url" ] || env_stage PUBLIC_BASE_URL "$url"
     # Behind BackendService only it talks to this service: nothing outside this host reaches the port.
     if [ "$front" = 1 ] && [[ "$url" == *"$FRONT_PREFIX" ]] && [ "$(env_value HOST)" != 127.0.0.1 ]; then
       env_stage HOST 127.0.0.1
     fi
-    ok "HTTPS on port $port with $cert; users open $url/ (written to Server/.env at the end)"
+    ok "HTTPS 端口 $port，证书 $cert，访问地址 $url/（稍后写入 Server/.env）"
   else
-    ok "HTTPS on port ${port:-443} with $cert; users open $(env_value PUBLIC_BASE_URL)/"
+    ok "HTTPS 端口 ${port:-443}，证书 $cert，访问地址 $(env_value PUBLIC_BASE_URL)/"
   fi
 }
 
 step_ports() {
-  section "Local TCP ports"
+  section "本机 TCP 端口占用"
   TLS_MODE="$(env_value TLS_MODE)"; TLS_MODE="${TLS_MODE:-off}"
   if [ "$TLS_MODE" = off ]; then
     PORT="$(env_value PORT)"; PORT="${PORT:-8080}"; SCHEME=http
@@ -1173,69 +1167,84 @@ step_ports() {
     HTTP_PORT="$(env_value HTTP_PORT)"; HTTP_PORT="${HTTP_PORT:-80}"
     PORTS=("$PORT"); [ "$HTTP_PORT" = 0 ] || PORTS+=("$HTTP_PORT")
   fi
-  info "Configured ports: user service ${PORTS[*]} (TLS_MODE=$TLS_MODE); ManagementConsole 8443 (localhost only)"
+  info "用户端配置端口：${PORTS[*]}（TLS_MODE=$TLS_MODE）"
 
   LOWEST="$(printf '%s\n' "${PORTS[@]}" | sort -n | head -n1)"
   UNPRIV="$(sysctl -n net.ipv4.ip_unprivileged_port_start)"
   if [ "$LOWEST" -ge "$UNPRIV" ]; then
-    ok "no root privileges needed to bind TCP ports $UNPRIV and above"
+    ok "绑定 $UNPRIV 及以上的 TCP 端口无需 root 权限"
   else
     allow_ports() {
       need_sudo || return 1
       echo "net.ipv4.ip_unprivileged_port_start=$LOWEST" | sudo tee /etc/sysctl.d/50-hermes-mum-ports.conf >/dev/null
       sudo sysctl -q --system
     }
-    fix --root "allow non-root services to bind port $LOWEST (sysctl net.ipv4.ip_unprivileged_port_start=$LOWEST)" allow_ports \
-      && ok "ports from $LOWEST up may be bound by $ME" || true
+    fix --root "允许普通用户绑定端口 $LOWEST（sysctl net.ipv4.ip_unprivileged_port_start=$LOWEST）" allow_ports \
+      && ok "$ME 可绑定 $LOWEST 及以上端口" || true
   fi
 
-  if [[ " ${PORTS[*]} " == *" 8443 "* ]]; then bad "port 8443 is reserved for ManagementConsole"; fi
-  local listener_unit listener_pid
-  for port in "${PORTS[@]}" 8443; do
-    listener_unit="$UNIT_NAME"
-    if [ "$port" = 8443 ]; then listener_unit="$ADMIN_UNIT"; fi
-    if ! holder="$(ss -ltnpH "sport = :$port")"; then
-      bad "could not check local TCP listeners on port $port"
-      todo "check that ss is installed and run: ss -ltnp 'sport = :$port'"
-    elif [ -z "$holder" ]; then ok "TCP $port: no local process is listening"
-    elif listener_pid="$(systemctl --user show -p MainPID --value "$listener_unit" 2>/dev/null)" &&
-         [[ "$listener_pid" =~ ^[1-9][0-9]*$ && "$holder" == *"pid=$listener_pid,"* ]]; then
-      ok "TCP $port: $listener_unit is listening"
-    else
-      bad "TCP $port: already in use by a local listener: ${holder%%$'\n'*}"
-      todo "stop that program (its owner or an administrator), or $ME sets another PORT / HTTP_PORT in Server/.env"
-    fi
+  if [[ " ${PORTS[*]} " == *" 8443 "* ]]; then bad "端口 8443 已保留给 ManagementConsole"; fi
+  local port
+  for port in "${PORTS[@]}"; do
+    check_listener "$UNIT_NAME" "$port"
   done
+  step_firewall
+}
 
-  section "Inbound firewall (UFW)"
+check_listener() {
+  local listener_unit="$1" port="$2" holder listener_pid scope=(--user)
+  if [ "$listener_unit" = "$FRONT_UNIT" ]; then scope=(); fi
+  if ! holder="$(ss -ltnpH "sport = :$port")"; then
+    bad "无法检查本机 TCP 端口 $port 的监听状态"
+    todo "请确认已安装 ss，并运行 ss -ltnp 'sport = :$port'"
+  elif [ -z "$holder" ]; then
+    ok "TCP $port：本机没有进程监听此端口"
+  elif listener_pid="$(systemctl "${scope[@]}" show -p MainPID --value "$listener_unit" 2>/dev/null)" &&
+       [[ "$listener_pid" =~ ^[1-9][0-9]*$ && "$holder" == *"pid=$listener_pid,"* ]]; then
+    ok "TCP $port：$listener_unit 正在监听"
+  elif [[ "$holder" != *pid=* ]] && systemctl "${scope[@]}" is-active --quiet "$listener_unit"; then
+    info "TCP $port 已有监听，当前权限无法确认进程归属；将在健康检查中验证服务响应"
+  else
+    bad "TCP $port：已被其他进程占用：${holder%%$'\n'*}"
+    todo "请核实并停止占用端口 $port 的程序，再重新运行 ./init.sh"
+  fi
+}
+
+step_firewall() {
+  local host port
+  section "入站防火墙（UFW）"
   host="$(env_value HOST)"
+  if [ "$CHECK_ONLY" = 1 ] && [ "$ENV_PENDING" = 1 ] && [ "$FRONT_ENABLED" = 1 ] && [ "$TLS_MODE" = off ]; then
+    info "↻ 待确认前置代理和监听地址后检查防火墙，不根据示例配置要求放行用户端口"
+    return 0
+  fi
   if [ "$host" = 127.0.0.1 ] || [ "$host" = ::1 ] || [ "$host" = localhost ]; then
-    info "Configured for $host only: external access uses BackendService ($FRONT_PREFIX on 443)"
+    info "用户端配置为仅监听 $host，外部通过 BackendService 的 443 端口访问 $FRONT_PREFIX"
     firewall_front_only
     return 0
   elif ! command -v ufw >/dev/null; then
-    warn "ufw not installed: make sure no other firewall blocks ${PORTS[*]}/tcp"
+    warn "未安装 UFW，请确认其他防火墙未拦截 ${PORTS[*]}/tcp"
   else
     CURRENT_STEP="sudo ufw status"
     UFW_STATUS=""
     if need_sudo; then UFW_STATUS="$(sudo ufw status 2>/dev/null || true)"; fi
     if [ -z "$UFW_STATUS" ]; then
-      warn "could not read the ufw status (needs sudo)"
-      todo "an administrator checks that 'sudo ufw status' allows ${PORTS[*]}/tcp"
+      warn "无法读取 UFW 状态（需要 sudo）"
+      todo "请管理员运行 sudo ufw status，检查是否放行 ${PORTS[*]}/tcp"
     elif grep -q 'Status: inactive' <<<"$UFW_STATUS"; then
-      ok "UFW is inactive: UFW does not filter incoming traffic"
+      ok "UFW 未启用，不通过 UFW 过滤入站流量"
     else
       for port in "${PORTS[@]}"; do
         if grep -qE "^$port(/tcp)?[[:space:]]+ALLOW" <<<"$UFW_STATUS"; then
-          ok "UFW: found an inbound ALLOW rule for $port/tcp"
+          ok "UFW 已配置 $port/tcp 入站放行规则"
         else
           open_port() { need_sudo || return 1; sudo ufw allow "$1/tcp" comment 'hermes-mum' >/dev/null; }
-          fix --root "inbound UFW rule for $port/tcp (no explicit ALLOW rule found): sudo ufw allow $port/tcp" open_port "$port" && ok "UFW now allows $port/tcp" || true
+          fix --root "未找到 $port/tcp 的明确放行规则，请执行 sudo ufw allow $port/tcp" open_port "$port" && ok "UFW 已放行 $port/tcp" || true
         fi
       done
     fi
   fi
-  info "External connectivity not tested. For direct access, also check cloud security groups and corporate firewalls."
+  info "未测试外部连通性。直接对外提供服务时，还需检查云安全组和企业防火墙。"
 }
 
 # Behind BackendService: the host firewall admits SSH, 80 and 443 only (8080 stays on 127.0.0.1 anyway).
@@ -1243,11 +1252,11 @@ step_ports() {
 firewall_front_only() {
   local ssh_ports=() want=() status verbose missing=() port stale=0
   if ! command -v ufw >/dev/null; then
-    warn "ufw not installed: make sure the host firewall only admits SSH, 80/tcp and 443/tcp"
+    warn "未安装 UFW，请确认主机防火墙只放行 SSH、80/tcp 和 443/tcp"
     return 0
   fi
   CURRENT_STEP="sudo ufw status"
-  need_sudo || { warn "could not read the ufw status (needs sudo)"; todo "an administrator allows only SSH, 80 and 443 in ufw"; return 0; }
+  need_sudo || { warn "无法读取 UFW 状态（需要 sudo）"; todo "请管理员在 UFW 中仅放行 SSH、80 和 443"; return 0; }
   mapfile -t ssh_ports < <({ sudo sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'; [ -z "${SSH_CONNECTION:-}" ] || echo "${SSH_CONNECTION##* }"; } | sort -un)
   [ "${#ssh_ports[@]}" -gt 0 ] || ssh_ports=(22)
   want=("${ssh_ports[@]}" 80 443)
@@ -1259,11 +1268,11 @@ firewall_front_only() {
   if grep -qE "^$PORT(/tcp)?[[:space:]]+ALLOW" <<<"$status"; then stale=1; fi
   if grep -q 'Status: active' <<<"$verbose" && grep -q 'deny (incoming)' <<<"$verbose" \
      && [ "${#missing[@]}" -eq 0 ] && [ "$stale" = 0 ]; then
-    ok "ufw admits only SSH (${ssh_ports[*]}), 80 and 443; port $PORT is closed to other machines"
+    ok "UFW 仅放行 SSH（${ssh_ports[*]}）、80 和 443；端口 $PORT 不对外开放"
     return 0
   fi
-  if [ "$CHECK_ONLY" = 0 ] && ! [[ "$(ask "Set ufw to admit only SSH (${ssh_ports[*]}), 80 and 443 and deny all other incoming traffic? (y/n)" y)" =~ ^[Yy] ]]; then
-    warn "ufw left as it is: make sure only SSH, 80 and 443 are open"
+  if [ "$CHECK_ONLY" = 0 ] && ! [[ "$(ask "是否将 UFW 设置为仅放行 SSH（${ssh_ports[*]}）、80 和 443，并拒绝其他入站流量？(y/n)" y)" =~ ^[Yy] ]]; then
+    warn "未修改 UFW，请确认仅放行 SSH、80 和 443"
     return 0
   fi
   front_firewall() {
@@ -1273,87 +1282,88 @@ firewall_front_only() {
     while sudo ufw status | grep -qE "^$PORT(/tcp)?[[:space:]]+ALLOW"; do sudo ufw --force delete allow "$PORT/tcp" >/dev/null || break; done
     sudo ufw default deny incoming >/dev/null && sudo ufw default allow outgoing >/dev/null && sudo ufw --force enable >/dev/null
   }
-  fix --root "ufw: allow SSH (${ssh_ports[*]}), 80 and 443, deny other incoming, remove the rule for $PORT/tcp, enable" front_firewall \
-    && ok "ufw admits only SSH (${ssh_ports[*]}), 80 and 443" || true
-  info "Cloud firewalls (security groups) are outside this host: open only SSH, 80 and 443 there too."
+  fix --root "配置 UFW：放行 SSH（${ssh_ports[*]}）、80 和 443，拒绝其他入站连接，删除 $PORT/tcp 放行规则并启用防火墙" front_firewall \
+    && ok "UFW 已放行 SSH（${ssh_ports[*]}）、80 和 443" || true
+  info "云安全组需另行配置，请仅放行 SSH、80 和 443。"
 }
 
 # Database: name, user, password → role, database, tables.
 step_database() {
-  section "Database"
+  section "PostgreSQL 数据库与表结构"
   mapfile -t TABLES < <(sed -n 's/^CREATE TABLE IF NOT EXISTS \([a-z_]*\).*/\1/p' "$SERVER_DIR/sql/01_schema.sql")
   DB_URL="$(env_get DATABASE_URL)"
-  url_part() { "$VENV/bin/python" -c 'import sys; from urllib.parse import urlsplit, unquote; u = urlsplit(sys.argv[1]); print({"user": unquote(u.username or ""), "password": unquote(u.password or ""), "db": u.path.lstrip("/")}[sys.argv[2]])' "$DB_URL" "$1" 2>/dev/null || true; }
+  url_part() { python3 -c 'import sys; from urllib.parse import urlsplit, unquote; u = urlsplit(sys.argv[1]); print({"user": unquote(u.username or ""), "password": unquote(u.password or ""), "db": u.path.lstrip("/")}[sys.argv[2]])' "$DB_URL" "$1" 2>/dev/null || true; }
   db_works() { [ -n "$1" ] && [[ "$1" != *CHANGE_ME* ]] && psql "$1" -qtAc 'SELECT 1' >/dev/null 2>&1; }
 
   KEEP_DB=0
   DB_PENDING=0
+  DB_READY=0
   local prompted_db="" reset_db=""
   confirm_reset() {
-    if [[ "$(ask "Delete ALL data in '$1' (users, agents, billing) and remove local agent containers? n: only reconfigure (y/n)" n)" =~ ^[Yy]$ ]]; then
+    if [[ "$(ask "确认清空数据库 '$1' 的全部数据（含用户、智能体和账单）并移除本机托管的智能体容器？选 n 仅重新配置 (y/n)" n)" =~ ^[Yy]$ ]]; then
       reset_db="$1"
     fi
   }
   if db_works "$DB_URL"; then
     prompted_db="$(url_part db)"
-    ok "Server/.env connects: database '$prompted_db' as user '$(url_part user)'"
-    if [ "$CHECK_ONLY" = 1 ] || ! [[ "$(ask "Keep this database and its data? (y/n)" y)" =~ ^[Nn]$ ]]; then
+    ok "Server/.env 连接正常：数据库 '$prompted_db'，用户 '$(url_part user)'"
+    if [ "$CHECK_ONLY" = 1 ] || ! [[ "$(ask "是否保留当前数据库及其数据？(y/n)" y)" =~ ^[Nn]$ ]]; then
       KEEP_DB=1
     else
       confirm_reset "$prompted_db"
-      if [ -n "$reset_db" ]; then info "'$reset_db' is recreated empty only if you keep its name below"; fi
+      if [ -n "$reset_db" ]; then info "仅在下方继续使用原库名时才会清空并重建 '$reset_db'"; fi
     fi
   elif [ "$CHECK_ONLY" = 1 ] && [ "$SUDO_STATE" != no ]; then
-    pending "create the database: it asks for its name, user and password (uses sudo for 'sudo -u postgres psql')"
+    pending "创建数据库并配置角色和密码（需要 sudo -u postgres psql）"
     DB_PENDING=1
   elif [ "$CHECK_ONLY" = 1 ]; then
-    bad "needs: database settings (DATABASE_URL in Server/.env does not connect)"
-    todo "needs root and $ME has no sudo rights: an administrator creates the role and database (running ./init.sh lists the exact step)"
+    bad "Server/.env 中的 DATABASE_URL 无法连接数据库"
+    todo "$ME 没有 sudo 权限，请管理员创建数据库和角色；运行 ./init.sh 可查看具体步骤"
   fi
 
   valid_ident() { [[ "$1" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]; }
   if [ "$KEEP_DB" = 0 ] && [ "$CHECK_ONLY" = 0 ]; then
-    info "The database will hold these tables: ${TABLES[*]}"
-    while :; do DB_NAME="$(ask "Database name" "$DB_NAME_DEFAULT")"; valid_ident "$DB_NAME" && break
-      info "use lowercase letters, digits and _ (start with a letter)"; [ "$INTERACTIVE" = 1 ] || die "invalid database name"; done
-    while :; do DB_ROLE="$(ask "Database user (PostgreSQL role) for the service" "$DB_ROLE_DEFAULT")"; valid_ident "$DB_ROLE" && break
-      info "use lowercase letters, digits and _ (start with a letter)"; [ "$INTERACTIVE" = 1 ] || die "invalid role name"; done
-    [ "$DB_ROLE" != postgres ] || die "use a dedicated role, not the postgres superuser"
+    info "应用需要以下数据表：${TABLES[*]}"
+    while :; do DB_NAME="$(ask "数据库名称" "$DB_NAME_DEFAULT")"; valid_ident "$DB_NAME" && break
+      info "仅允许小写字母、数字和下划线，不能以数字开头，最多 63 个字符"; [ "$INTERACTIVE" = 1 ] || die "数据库名称无效"; done
+    while :; do DB_ROLE="$(ask "数据库用户（PostgreSQL 角色）" "$DB_ROLE_DEFAULT")"; valid_ident "$DB_ROLE" && break
+      info "仅允许小写字母、数字和下划线，不能以数字开头，最多 63 个字符"; [ "$INTERACTIVE" = 1 ] || die "数据库角色名称无效"; done
+    [ "$DB_ROLE" != postgres ] || die "请使用专用角色，不要使用 postgres 超级用户"
     DB_PASSWORD=""
     if [ "$INTERACTIVE" = 1 ]; then
       while :; do
-        read -r -s -p "    Password for '$DB_ROLE' (empty: generate a random one): " DB_PASSWORD </dev/tty || true; echo
+        read -r -s -p "    角色 '$DB_ROLE' 的密码（留空则随机生成）：" DB_PASSWORD </dev/tty || true; echo
         [ -z "$DB_PASSWORD" ] && break
-        if [ "${#DB_PASSWORD}" -lt 12 ]; then info "at least 12 characters, please"; continue; fi
-        read -r -s -p "    Repeat the password: " again </dev/tty || true; echo
+        if [ "${#DB_PASSWORD}" -lt 12 ]; then info "密码至少需要 12 个字符"; continue; fi
+        read -r -s -p "    再次输入密码：" again </dev/tty || true; echo
         [ "$DB_PASSWORD" = "$again" ] && break
-        info "the passwords differ, try again"
+        info "两次密码不一致，请重试"
       done
     fi
-    if [ -z "$DB_PASSWORD" ]; then DB_PASSWORD="$(random_alnum 32)"; info "generated a random password; it is stored only in Server/.env"; fi
+    if [ -z "$DB_PASSWORD" ]; then DB_PASSWORD="$(random_alnum 32)"; info "已生成随机密码，将保存到 Server/.env"; fi
 
-    CURRENT_STEP="create PostgreSQL role $DB_ROLE and database $DB_NAME (sudo -u postgres psql)"
+    CURRENT_STEP="配置 PostgreSQL 角色 $DB_ROLE 和数据库 $DB_NAME（sudo -u postgres psql）"
     setup_db() {
       need_sudo || return 1
       local owner
       owner="$(psql_su -v db="$DB_NAME" <<<"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :'db'")" || return 1
       if [ -n "$owner" ] && [ "$owner" != "$DB_ROLE" ]; then
-        bad "database $DB_NAME already exists and belongs to '$owner', not '$DB_ROLE': choose another name"; return 1
+        bad "数据库 $DB_NAME 的所有者为 '$owner'，不是 '$DB_ROLE'，请选择其他库名"; return 1
       fi
       if [ -n "$owner" ] && [ "$DB_NAME" != "$prompted_db" ] &&
-         [[ "$(ask "Database '$DB_NAME' exists. Keep this database and its data? (y/n)" y)" =~ ^[Nn]$ ]]; then
+         [[ "$(ask "数据库 '$DB_NAME' 已存在，是否保留该库及其数据？(y/n)" y)" =~ ^[Nn]$ ]]; then
         confirm_reset "$DB_NAME"
       fi
       if [ -n "$owner" ] && [ "$DB_NAME" = "$reset_db" ]; then
         # WITH (FORCE): the running service's connections are closed first (PostgreSQL 13+).
         psql_su -v db="$DB_NAME" <<<"SELECT format('DROP DATABASE %I WITH (FORCE)', :'db') \gexec" || return 1
         remove_agent_containers
-        info "deleted database $DB_NAME and all its data"
+        info "已删除数据库 $DB_NAME 及全部数据"
       elif [ -n "$owner" ]; then
-        info "database $DB_NAME exists: its tables and data are kept"
+        info "数据库 $DB_NAME 已存在，保留原有表和数据"
       fi
       if [ -n "$(psql_su -v role="$DB_ROLE" <<<"SELECT 1 FROM pg_roles WHERE rolname = :'role'" || true)" ]; then
-        info "role $DB_ROLE exists: its password is set to the one given now"
+        info "角色 $DB_ROLE 已存在，将使用本次设置的密码"
       fi
       # Names and password travel as psql variables on stdin: no command line shows them, and %I / %L quote them.
       psql_su -v role="$DB_ROLE" -v db="$DB_NAME" -v pw="$DB_PASSWORD" <<'SQL'
@@ -1370,15 +1380,15 @@ SQL
       DB_URL="postgresql://$DB_ROLE:$ENCODED@127.0.0.1:5432/$DB_NAME"
       if db_works "$DB_URL"; then
         env_stage DATABASE_URL "$DB_URL"
-        ok "role '$DB_ROLE' and database '$DB_NAME' ready; DATABASE_URL goes into Server/.env at the end, once every check passes"
+        ok "角色 '$DB_ROLE' 和数据库 '$DB_NAME' 已就绪，DATABASE_URL 将写入 Server/.env"
       else
-        bad "created, but '$DB_ROLE' cannot log in over 127.0.0.1: check pg_hba.conf allows scram-sha-256 for host connections"
+        bad "无法以 '$DB_ROLE' 通过 127.0.0.1 登录，请检查 pg_hba.conf 是否允许主机连接使用 scram-sha-256"
       fi
     fi
   fi
 
   if db_works "$DB_URL"; then
-    apply_schema() { psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$SERVER_DIR/sql/01_schema.sql" >/dev/null 2>&1 || { info "failed: sql/01_schema.sql"; return 1; }; }
+    apply_schema() { psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$SERVER_DIR/sql/01_schema.sql" >/dev/null 2>&1 || { info "执行 sql/01_schema.sql 失败"; return 1; }; }
     schema_current() {
       [ "$(psql "$DB_URL" -qtAc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND
             ((table_name = 'agents' AND column_name IN ('profile', 'paused_at', 'console_session'))
@@ -1395,105 +1405,109 @@ SQL
              OR (table_name = 'agent_attachments' AND column_name = 'expires_at')
              OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 22 ]
     }
-    if schema_current; then ok "schema up to date"
-    elif fix "create the tables (sql/01_schema.sql, safe to re-run)" apply_schema; then
-      if schema_current; then ok "schema applied"; else
+    if schema_current; then ok "表结构符合要求"
+    elif fix "创建数据表（sql/01_schema.sql，可重复执行）" apply_schema; then
+      if schema_current; then ok "已创建并验证表结构"; else
         # CREATE TABLE IF NOT EXISTS leaves existing tables as they are (no migrations: pre-release).
-        bad "the existing tables differ from sql/01_schema.sql"
-        todo "run $SETUP_CMD again, answer n to keeping the database and y to deleting all its data"
+        bad "现有表结构与 sql/01_schema.sql 不一致"
+        todo "请先备份，再次运行 $SETUP_CMD；如需重建空库，对保留数据库选择 n，对清空全部数据选择 y"
         return 0
       fi
-    elif [ "$CHECK_ONLY" = 1 ]; then DB_PENDING=1; fi
+    else
+      if [ "$CHECK_ONLY" = 1 ]; then DB_PENDING=1; fi
+      return 0
+    fi
     if [ "$DB_PENDING" = 0 ]; then
       present="$(psql "$DB_URL" -qtAc "SELECT string_agg(table_name, ' ') FROM information_schema.tables WHERE table_schema = 'public'")"
       missing_tables=()
       for t in "${TABLES[@]}"; do [[ " $present " == *" $t "* ]] || missing_tables+=("$t"); done
-      if [ "${#missing_tables[@]}" -eq 0 ]; then ok "all ${#TABLES[@]} tables present: ${TABLES[*]}"; else
-        bad "missing tables: ${missing_tables[*]}"; todo "$ME reads why: psql \"\$DATABASE_URL\" -f Server/sql/01_schema.sql"; fi
+      if [ "${#missing_tables[@]}" -eq 0 ]; then
+        DB_READY=1
+        ok "已确认全部 ${#TABLES[@]} 张数据表：${TABLES[*]}"
+      else
+        bad "缺少数据表：${missing_tables[*]}"; todo "请以 $ME 身份检查：psql \"\$DATABASE_URL\" -f Server/sql/01_schema.sql"; fi
     fi
+  elif [ "$DB_PENDING" = 0 ] && [ "$PROBLEMS" = 0 ]; then
+    bad "数据库连接已断开，无法验证表结构"
+    todo "请检查 PostgreSQL 服务及 DATABASE_URL 后重试"
   fi
 }
 
-step_admin() {
-  section "ManagementConsole (Admin)"
-  local db args=() waiting=()
-  db="$(env_value DATABASE_URL)"
-  if [ "$VENV_READY" != 1 ]; then waiting+=("Python environment"); fi
-  if [ "$DB_PENDING" != 0 ]; then
-    waiting+=("database setup")
-  elif ! db_works "$db"; then
-    bad "Admin account not checked: database connection failed"
-    todo "check DATABASE_URL and the PostgreSQL service, then run $SETUP_CMD again"
+step_bootstrap() {
+  local module="$1" label="$2" args=() rc
+  section "$label"
+  if [ "$VENV_READY" != 1 ] || [ "$DB_READY" != 1 ]; then
+    info "↻ 未检查${label}：请先完成 Python 环境和数据库配置"
     return 0
   fi
-  if [ "${#waiting[@]}" -gt 0 ]; then
-    local reason="${waiting[0]}${waiting[1]:+ and ${waiting[1]}}"
-    if [ "$CHECK_ONLY" = 1 ]; then
-      # The prerequisite steps already count these items in the summary.
-      show_heading
-      printf '  %s↻ PENDING%s: Admin account not checked; waiting for %s.\n' "$Y" "$N" "$reason"
-    else
-      bad "Admin setup blocked: $reason not ready"
-    fi
+  if [ "$module" = policy_setup ] && [ "$ENV_READY" != 1 ]; then
+    info "↻ 未检查${label}：请先完成 Server/.env 配置"
     return 0
   fi
   if [ "$CHECK_ONLY" = 1 ]; then args+=(--check); fi
-  if (cd "$SERVER_DIR" && DATABASE_URL="$db" "$VENV/bin/python" -m management "${args[@]}"); then
-    ok "Admin account configured"
-  elif [ "$CHECK_ONLY" = 1 ]; then
-    pending "initialize Admin with ./init.sh in an interactive terminal"
-  else
-    bad "could not initialize Admin; run ./init.sh in an interactive terminal"
+  show_heading
+  if (cd "$SERVER_DIR" && DATABASE_URL="$DB_URL" "$VENV/bin/python" -m "$module" "${args[@]}"); then
+    ok "${label}已就绪"
     return 0
-  fi
-
-  section "Hermes platform policy"
-  if (cd "$SERVER_DIR" && DATABASE_URL="$db" "$VENV/bin/python" -m policy_setup "${args[@]}"); then
-    ok "Hermes policy validated; edit at /ManagementConsole/"
   else
-    bad "Hermes policy missing or invalid"
-    todo "run ./init.sh interactively for first setup; edit published settings at /ManagementConsole/"
+    rc=$?
+  fi
+  if [ "$CHECK_ONLY" = 1 ] && [ "$rc" = 3 ]; then
+    pending "初始化${label}"
+    info "↻ 待配置：请在交互终端运行 ./init.sh 初始化${label}"
+  else
+    bad "${label}配置或验证失败"
+    todo "请根据上方错误修复配置，再在交互终端运行 ./init.sh"
   fi
 }
 
-# Persist MODEL_CONFIG_KEY before publishing encrypted tokens. Load settings with the values collected
-# above (real environment variables override Server/.env), then write them into Server/.env, but only
-# when every check passed. Under --check: only the settings check, once nothing is left for ./init.sh.
+# Validate the exact file the services will read, then replace it atomically before encrypting tokens.
+validate_env() (
+  local target="$ENV_FILE" source="$ENV_FILE" key
+  if [ "$CHECK_ONLY" = 0 ]; then
+    [ -f "$source" ] || source="$SERVER_DIR/.env.example"
+    ENV_FILE="$(mktemp "$target.XXXXXX")" || return 1
+    trap 'rm -f "$ENV_FILE"' EXIT
+    sed 's/\r$//' "$source" > "$ENV_FILE" || return 1
+    for key in "${ENV_ORDER[@]}"; do
+      env_set "$key" "${ENV_STAGED[$key]}" >/dev/null || return 1
+    done
+  fi
+  cd "$SERVER_DIR" || return 1
+  "$VENV/bin/python" -c 'import sys
+from pathlib import Path
+from config import load_settings, parse_env_file
+s = load_settings(parse_env_file(Path(sys.argv[1])))
+print(s.public_base_url, "|", s.container_image(), "|", s.agent_data_root)' "$ENV_FILE" || return 1
+  if [ "$CHECK_ONLY" = 0 ]; then mv -fT "$ENV_FILE" "$target" || return 1; fi
+)
+
 step_write_env() {
-  if [ "$CHECK_ONLY" = 1 ] && [ "$ENV_PENDING$DB_PENDING" != 00 ]; then
+  local out
+  ENV_READY=0
+  section "Multiusermgmt 环境文件（Server/.env）"
+  if [ "$VENV_READY" != 1 ] || [ "$DB_READY" != 1 ] || [ "$ENV_PENDING" = 1 ]; then
+    info "↻ 待 Python 环境、数据库和必填配置就绪后验证 Server/.env"
     return 0
   fi
-  section "Server settings"
-  if [ "$VENV_READY" != 1 ] || ! db_works "$(env_value DATABASE_URL)"; then
-    info "the settings are checked once Server/.venv and the database work (see above)"
-  elif out="$(
-      if [ ! -f "$ENV_FILE" ]; then
-        while read -r key; do
-          export "$key=$(env_read "$key" "$SERVER_DIR/.env.example")"
-        done < <(sed -n 's/^\([A-Z_][A-Z0-9_]*\)=.*/\1/p' "$SERVER_DIR/.env.example")
-      fi
-      for key in "${ENV_ORDER[@]}"; do export "$key=${ENV_STAGED[$key]}"; done
-      cd "$SERVER_DIR" && "$VENV/bin/python" -c 'from config import load_settings; s = load_settings(); print(s.public_base_url, "|", s.container_image(), "|", s.agent_data_root)' 2>&1
-    )"; then
-    ok "settings load: $out"
-  else
-    bad "settings do not load: ${out##*$'\n'}"
-    todo "$ME corrects that setting in Server/.env (see Server/.env.example), then runs ./init.sh again"
-  fi
-  [ "$CHECK_ONLY" = 0 ] || return 0
-  if [ "$PROBLEMS" -gt 0 ]; then
-    warn "Server/.env is not written: $PROBLEMS problem(s) above come first"
+  if [ "$CHECK_ONLY" = 0 ] && [ "$PROBLEMS" -gt 0 ]; then
+    warn "上方有 $PROBLEMS 个问题，暂不写入 Server/.env"
     if [ "${#ENV_ORDER[@]}" -gt 0 ]; then
-      info "not saved yet: ${ENV_ORDER[*]} (made again on the next run; a database password is asked again or generated)"
+      info "尚未保存的配置项：${ENV_ORDER[*]}。下次运行会重新收集配置和数据库密码"
     fi
-    todo "fix each ✗ above (see its '→ to fix' line), then run ./init.sh again: it writes Server/.env and starts the service"
+    todo "请先解决上方标记 ✗ 的问题，再次运行 ./init.sh"
     return 0
   fi
-  ensure_env_file
-  local key
-  for key in "${ENV_ORDER[@]}"; do env_set "$key" "${ENV_STAGED[$key]}"; done
-  ok "Server/.env is complete and private (600)"
-  info "Back up MODEL_CONFIG_KEY from Server/.env: without it, saved model tokens cannot be decrypted."
+  if ! out="$(validate_env 2>&1)"; then
+    bad "验证或写入 Server/.env 失败：${out##*$'\n'}"
+    todo "请对照 Server/.env.example 检查配置和目录写入权限后重试"
+    return 0
+  fi
+  ENV_READY=1
+  ok "配置验证通过：$out"
+  [ "$CHECK_ONLY" = 0 ] || return 0
+  ok "已保存 Server/.env，文件权限为 600"
+  info "请妥善备份 Server/.env 中的 MODEL_CONFIG_KEY，丢失后将无法解密已保存的模型密钥。"
 }
 
 service_url() {
@@ -1534,11 +1548,11 @@ cmd_restart_service() {
   local url logs="journalctl --user" manager=(systemctl --user)
   if [ "$RESTART_UNIT" = "$FRONT_UNIT" ]; then manager=(sudo systemctl); logs=journalctl; fi
   url="$(service_url "$RESTART_UNIT")"
-  section "Restart $RESTART_UNIT"
+  section "重启 $RESTART_UNIT"
   if ! "${manager[@]}" restart "$RESTART_UNIT" || ! service_healthy "$RESTART_UNIT" "$url" 30; then
-    die "$RESTART_UNIT restart or health check failed ($url). Run: $logs -u $RESTART_UNIT -n 50 --no-pager"
+    die "$RESTART_UNIT 重启失败或健康检查未通过（$url）。请查看日志：$logs -u $RESTART_UNIT -n 50 --no-pager"
   fi
-  ok "$RESTART_UNIT restarted; health check passed: $url"
+  ok "已重启 $RESTART_UNIT，健康检查通过：$url"
 }
 
 user_unit() {
@@ -1611,51 +1625,77 @@ write_unit() {
 ensure_unit() {
   local path="$1" text="$2"
   if [ -f "$path" ] && [ "$(cat "$path")" = "$text" ]; then
-    ok "unit configuration: $path"
+    ok "systemd 配置与预期一致：$path"
   elif [ "$CHECK_ONLY" = 1 ]; then
     if [[ "$path" == /etc/systemd/system/* && "$SUDO_STATE" = no ]]; then
-      bad "needs administrator access to write $path"
-      todo "ask an administrator to install the BackendService unit configuration"
+      bad "需要管理员权限才能写入 $path"
+      todo "请管理员安装 BackendService 的 systemd 配置"
     else
-      pending "write $path"
-      info "↻ PENDING: setup will write $path"
+      pending "写入 $path"
+      info "↻ 待配置：安装时将写入 $path"
     fi
+  elif ! [[ "$(ask "是否写入 systemd 配置 $path？(y/n)" y)" =~ ^[Yy]$ ]]; then
+    bad "未写入必需的 systemd 配置：$path"
+    todo "请核对配置后重新运行 ./init.sh"
   else
-    fix "write $path" write_unit "$path" "$text" && ok "wrote $path" || true
+    fix "写入 $path" write_unit "$path" "$text" && ok "已写入 $path" || true
+  fi
+}
+
+front_venv_ready() {
+  "$FRONT_DIR/.venv/bin/python" -c 'import uvicorn, fastapi, pydantic, aiofiles, multipart, openai, httpx, websockets, longport, numpy, pandas, pyarrow' >/dev/null 2>&1
+}
+
+step_front_dependencies() {
+  section "BackendService 运行依赖"
+  FRONT_ENABLED=1
+  FRONT_MANAGED=1
+  if systemctl cat "$FRONT_UNIT" >/dev/null 2>&1 || [ -e "/etc/systemd/system/$FRONT_UNIT" ]; then
+    if ! grep -qxF '# Managed by multiusermgmt/init.sh' "/etc/systemd/system/$FRONT_UNIT" 2>/dev/null; then
+      FRONT_MANAGED=0
+    fi
+  elif [ ! -f "$FRONT_DIR/server.py" ] && [[ "$(env_value PUBLIC_BASE_URL)" != *"$FRONT_PREFIX" ]]; then
+    FRONT_ENABLED=0
+    info "直连部署：未发现 BackendService，跳过前置服务"
+    return 0
+  fi
+  if [ "$FRONT_MANAGED" = 0 ] && [ "$(systemctl show -p WorkingDirectory --value "$FRONT_UNIT")" != "$FRONT_DIR" ]; then
+    info "前置服务使用自定义工作目录，保留其运行环境，稍后验证服务状态和 HTTPS"
+  elif [ ! -f "$FRONT_DIR/server.py" ] || [ ! -f "$FRONT_DIR/requirements.txt" ]; then
+    bad "未找到 BackendService 源码或依赖清单：$FRONT_DIR"
+    todo "请将 server.py 和 requirements.txt 等项目文件部署到 $FRONT_DIR"
+  elif front_venv_ready; then
+    ok "BackendService 虚拟环境和依赖可用：$FRONT_DIR/.venv"
+  elif fix "创建 BackendService 虚拟环境并安装依赖" install_front_venv; then
+    ok "BackendService 依赖安装完成"
+  elif [ "$CHECK_ONLY" = 1 ]; then
+    info "↻ 待配置：安装 BackendService 的 Python 依赖"
   fi
 }
 
 setup_front() {
   local path="/etc/systemd/system/$FRONT_UNIT" text
-  if { [ ! -e "$path" ] && ! systemctl cat "$FRONT_UNIT" >/dev/null 2>&1; } ||
-     grep -qxF '# Managed by multiusermgmt/init.sh' "$path" 2>/dev/null; then
-    if [ ! -f "$FRONT_DIR/server.py" ]; then
-      bad "BackendService source missing: $FRONT_DIR/server.py"
-      return 0
-    fi
-    if ! "$FRONT_DIR/.venv/bin/python" -c 'import uvicorn, fastapi, openai, longport, pyarrow' >/dev/null 2>&1; then
-      fix "create BackendService virtualenv and install requirements" install_front_venv || true
-    fi
+  if [ "$FRONT_MANAGED" = 1 ]; then
     if [ ! -f /etc/backend-service/backend.env ] && ! sudo -n test -f /etc/backend-service/backend.env 2>/dev/null; then
       if [ "$CHECK_ONLY" = 1 ] && [ "$SUDO_STATE" != no ]; then
-        pending "verify or create private BackendService environment file"
-        info "↻ PENDING: setup will verify /etc/backend-service/backend.env with sudo"
+        pending "检查或创建 BackendService 私有环境文件"
+        info "↻ 待配置：安装时将使用 sudo 检查 /etc/backend-service/backend.env"
       else
-        fix --root "ensure private /etc/backend-service/backend.env exists" ensure_front_env || true
+        fix --root "检查并按需创建 /etc/backend-service/backend.env" ensure_front_env || true
       fi
     fi
     if text="$(front_unit)"; then
       ensure_unit "$path" "$text"
     elif [ "$CHECK_ONLY" = 1 ] && [ "$TLS_MODE" = off ]; then
-      pending "configure BackendService TLS and system unit"
+      pending "配置 BackendService 证书和系统级服务"
     else
-      bad "BackendService needs TLS certificate and key paths; check TLS_CERT_FILE and TLS_KEY_FILE"
+      bad "BackendService 需要证书和私钥，请检查 TLS_CERT_FILE 和 TLS_KEY_FILE"
     fi
   else
-    ok "existing $FRONT_UNIT preserved (including credentials and environment)"
+    ok "保留现有 $FRONT_UNIT 及其凭据和环境配置"
   fi
   if [[ "$(env_value PUBLIC_BASE_URL)" == *"$FRONT_PREFIX" ]]; then
-    [[ "$PORT" =~ ^[0-9]{1,5}$ ]] || { bad "invalid upstream port"; return 0; }
+    [[ "$PORT" =~ ^[0-9]{1,5}$ ]] || { bad "上游端口无效"; return 0; }
     ensure_unit "$path.d/50-multiusermgmt.conf" "[Service]
 Environment=AGENT_SERVICE_UPSTREAM=$SCHEME://127.0.0.1:$PORT"
   fi
@@ -1675,58 +1715,62 @@ ensure_front_env() {
 
 install_front_venv() {
   python3 -m venv "$FRONT_DIR/.venv" &&
-    "$FRONT_DIR/.venv/bin/python" -m pip install -r "$FRONT_DIR/requirements.txt"
+    "$FRONT_DIR/.venv/bin/python" -m pip install -r "$FRONT_DIR/requirements.txt" &&
+    front_venv_ready
+}
+
+configure_unit() {
+  local unit="$1"
+  section "systemd 单元配置（$unit）"
+  if [ "$unit" = "$FRONT_UNIT" ]; then
+    info "系统级服务，HTTPS 端口 443，配置和重启需要 sudo"
+    setup_front
+  else
+    info "用户级服务，运行用户 $ME，健康检查：$(service_url "$unit")"
+    ensure_unit "$HOME/.config/systemd/user/$unit" "$(user_unit "$unit")"
+  fi
+  if [ "$CHECK_ONLY" = 1 ]; then step_service "$unit"; fi
 }
 
 step_service() {
   local unit="$1" url logs="journalctl --user" timeout=30
   local -a scope=(--user) manager=(systemctl --user)
-  section "Service ($unit)"
+  section "服务状态与健康检查（$unit）"
   if [ "$unit" = "$FRONT_UNIT" ]; then
-    if [ ! -f "$FRONT_DIR/server.py" ] && ! systemctl cat "$unit" >/dev/null 2>&1 &&
-       [[ "$(env_value PUBLIC_BASE_URL)" != *"$FRONT_PREFIX" ]]; then
-      info "Standalone deployment: no BackendService installed"
-      return 0
-    fi
     scope=(); manager=(sudo systemctl); logs=journalctl
-    if [ "$CHECK_ONLY" = 0 ] && [ "$PROBLEMS" -gt 0 ]; then
-      warn "not configuring or restarting $unit: $PROBLEMS problem(s) above come first"
-      return 0
-    fi
-    setup_front
-  else
-    [ "$USER_MANAGER" = 1 ] || return 0
-    ensure_unit "$HOME/.config/systemd/user/$unit" "$(user_unit "$unit")"
+  elif [ "$USER_MANAGER" != 1 ]; then
+    info "↻ 用户级 systemd 不可用，无法检查 $unit"
+    return 0
   fi
   url="$(service_url "$unit")"
   if [ "$CHECK_ONLY" = 1 ]; then
     timeout=0
     if ! systemctl "${scope[@]}" is-enabled --quiet "$unit" 2>/dev/null; then
-      pending "enable $unit"
-      info "↻ PENDING: $unit not enabled at boot"
+      pending "启用 $unit 开机启动"
+      info "↻ 待配置：$unit 未启用开机启动"
     fi
     if ! systemctl "${scope[@]}" is-active --quiet "$unit"; then
       if systemctl "${scope[@]}" is-failed --quiet "$unit"; then
-        bad "$unit failed"
+        bad "$unit 启动失败"
         todo "$logs -u $unit -n 50 --no-pager"
       else
-        pending "start $unit"
-        info "↻ PENDING: $unit not running; cannot check $url"
+        pending "启动 $unit"
+        info "↻ 待启动：$unit 未运行，暂时无法检查 $url"
       fi
       return 0
     fi
   elif [ "$PROBLEMS" -gt 0 ]; then
-    warn "not restarting $unit: $PROBLEMS problem(s) above come first"
+    warn "上方有 $PROBLEMS 个问题，暂不重启 $unit"
     return 0
   elif ! "${manager[@]}" enable "$unit" || ! "${manager[@]}" restart "$unit"; then
-    bad "could not enable or restart $unit"
+    bad "无法启用或重启 $unit"
     todo "$logs -u $unit -n 50 --no-pager"
     return 0
   fi
   if service_healthy "$unit" "$url" "$timeout"; then
-    ok "$unit active; health check passed: $url"
+    ok "$unit 正在运行，健康检查通过：$url"
   else
-    bad "$unit unhealthy: $url"
+    bad "$unit 健康检查失败：$url"
     todo "$logs -u $unit -n 50 --no-pager"
     return 0
   fi
@@ -1737,10 +1781,10 @@ step_service() {
       prefix="$FRONT_PREFIX"
       if [ "$target" = "$ADMIN_UNIT" ]; then prefix=/ManagementConsole; fi
       if health_response "https://127.0.0.1:443$prefix/api/health"; then
-        ok "BackendService forwards $prefix/ to $target"
+        ok "BackendService 已将 $prefix/ 转发至 $target"
       else
-        bad "BackendService proxy failed: $prefix/api/health"
-        todo "check $FRONT_UNIT upstream settings and $target"
+        bad "BackendService 代理检查失败：$prefix/api/health"
+        todo "请检查 $FRONT_UNIT 的上游配置和 $target 的运行状态"
       fi
     done
   fi
@@ -1749,7 +1793,7 @@ step_service() {
 # Where the web service listens, for the summary of a successful setup: LISTEN_LINES.
 listen_lines() {
   local port addr host ip
-  LISTEN_LINES=("Listening (this host):" "  127.0.0.1:8443 (HTTP, ManagementConsole)")
+  LISTEN_LINES=("本机监听地址：" "  127.0.0.1:8443（HTTP，ManagementConsole）")
   for port in "${PORTS[@]}"; do
     while read -r addr; do
       if [ -n "$addr" ]; then LISTEN_LINES+=("  $addr  ($SCHEME, $UNIT_NAME)"); fi
@@ -1758,36 +1802,36 @@ listen_lines() {
   host="$(env_value HOST)"; host="${host:-0.0.0.0}"
   if [ "$host" = 0.0.0.0 ] || [ "$host" = "::" ]; then
     for ip in $(hostname -I 2>/dev/null || true); do
-      if [[ "$ip" != *:* ]]; then LISTEN_LINES+=("  direct: $SCHEME://$ip:$PORT/"); fi
+      if [[ "$ip" != *:* ]]; then LISTEN_LINES+=("  直连地址：$SCHEME://$ip:$PORT/"); fi
     done
   else
-    LISTEN_LINES+=("  direct: $SCHEME://$host:$PORT/")
+    LISTEN_LINES+=("  直连地址：$SCHEME://$host:$PORT/")
   fi
-  LISTEN_LINES+=("Users open: $(env_value PUBLIC_BASE_URL)/")
+  LISTEN_LINES+=("用户端：$(env_value PUBLIC_BASE_URL)/")
   if [[ "$(env_value PUBLIC_BASE_URL)" == *"$FRONT_PREFIX" ]]; then
     local public; public="$(env_value PUBLIC_BASE_URL)"
-    LISTEN_LINES+=("Admin: ${public%"$FRONT_PREFIX"}/ManagementConsole/")
-    LISTEN_LINES+=("  (BackendService, $FRONT_UNIT, serves 443 and forwards $FRONT_PREFIX/ to port $PORT)")
+    LISTEN_LINES+=("管理端：${public%"$FRONT_PREFIX"}/ManagementConsole/")
+    LISTEN_LINES+=("  BackendService（$FRONT_UNIT）监听 443，将 $FRONT_PREFIX/ 转发至端口 $PORT")
   fi
 }
 
 step_slave_key() {
-  section "Slave hosts"
+  section "从机连接与调度"
   if [ -f "$SLAVE_KEY_DEFAULT" ]; then
-    ok "SSH key for slave hosts: $SLAVE_KEY_DEFAULT"
+    ok "连接从机的 SSH 密钥：$SLAVE_KEY_DEFAULT"
   elif [ "$CHECK_ONLY" = 0 ]; then
     make_key() { mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; ssh-keygen -q -t ed25519 -N '' -C "hermes-mum@$(hostname -s)" -f "$SLAVE_KEY_DEFAULT"; }
-    fix "ssh-keygen -t ed25519 -f $SLAVE_KEY_DEFAULT" make_key && ok "created $SLAVE_KEY_DEFAULT" || true
+    fix "ssh-keygen -t ed25519 -f $SLAVE_KEY_DEFAULT" make_key && ok "已创建 $SLAVE_KEY_DEFAULT" || true
   else
-    info "no SSH key for slave hosts yet (./init.sh creates it when you want to add slaves; nothing is wrong)"
+    info "尚未生成从机 SSH 密钥，安装时会自动创建"
   fi
   HOSTS_FILE="$(env_get AGENT_HOSTS_FILE)"
   if [ -z "$HOSTS_FILE" ]; then
-    info "single host: agents run on this machine only"
-  elif [ "$VENV_READY" != 1 ]; then
-    info "the hosts in Server/$HOSTS_FILE are checked once Server/.venv is ready (see above)"
+    info "单机模式：智能体仅在本机运行"
+  elif [ "$ENV_READY" != 1 ]; then
+    info "↻ 待服务配置验证通过后检查 Server/$HOSTS_FILE 内的主机"
   else
-    info "checking every host through its Podman API (and SSH tunnel), as --add-slave did:"
+    info "正在通过 SSH 隧道和 Podman API 检查各主机："
     if probe_out="$(cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py --probe-hosts 2>&1)"; then
       while read -r line; do ok "${line#ok }"; done <<<"$probe_out"
     else
@@ -1798,13 +1842,13 @@ step_slave_key() {
           *) bad "$line" ;;
         esac
       done <<<"$probe_out"
-      todo "on the failing host, as $ME: ./init.sh --check --role slave shows what is missing there; Hermes must be the master's version at $(env_get HERMES_INSTALL_DIR). Then run ./init.sh --check here"
+      todo "请以 $ME 身份在异常从机运行 ./init.sh --check --role slave，确认 $(env_get HERMES_INSTALL_DIR) 下的 Hermes 版本与主机一致，再在本机运行 ./init.sh --check"
     fi
   fi
   if [ -f "$SLAVE_KEY_DEFAULT.pub" ]; then
-    info "To add a slave host (another Ubuntu 24.04 machine with the same user and the same Hermes install path):"
-    info "  1. on the slave, in multiusermgmt/:  ./init.sh --role slave --master-key '$(cat "$SLAVE_KEY_DEFAULT.pub")'"
-    info "  2. here: run the ./init.sh --add-slave ... command the slave prints"
+    info "添加从机（Ubuntu 24.04，用户名和 Hermes 安装路径与本机一致）："
+    info "  1. 在从机的 multiusermgmt/ 目录运行：./init.sh --role slave --master-key '$(cat "$SLAVE_KEY_DEFAULT.pub")'"
+    info "  2. 在主机运行从机输出的 ./init.sh --add-slave ... 命令"
   fi
 }
 
@@ -1812,18 +1856,18 @@ step_slave_key() {
 # Slave-only steps
 # ---------------------------------------------------------------------------------------------------
 step_sshd() {
-  section "SSH server (the master's way in)"
+  section "SSH 服务（供主机连接）"
   if systemctl is-active --quiet ssh.socket 2>/dev/null || systemctl is-active --quiet ssh 2>/dev/null; then
-    ok "sshd is running"
+    ok "sshd 正在运行"
   else
     start_ssh() { need_sudo || return 1; sudo systemctl enable --now ssh; }
-    fix --root "sudo systemctl enable --now ssh" start_ssh && ok "sshd started" || true
+    fix --root "sudo systemctl enable --now ssh" start_ssh && ok "已启动 sshd" || true
   fi
   SSH_PORT=22
-  CURRENT_STEP="sudo sshd -T (read the effective sshd settings)"
+  CURRENT_STEP="sudo sshd -T（读取生效的 SSH 配置）"
   if ! need_sudo; then
-    warn "could not read the sshd and ufw settings (needs sudo)"
-    todo "an administrator checks that sshd allows AllowStreamLocalForwarding for $ME and that the SSH port is open"
+    warn "无法读取 sshd 和 UFW 配置（需要 sudo）"
+    todo "请管理员检查 sshd 是否为 $ME 启用 AllowStreamLocalForwarding，并确认 SSH 端口已放行"
     return 0
   fi
   sshd_settings="$(sudo sshd -T -C "user=$ME,host=master,addr=127.0.0.1" 2>/dev/null || true)"
@@ -1831,7 +1875,7 @@ step_sshd() {
   streamlocal="$(awk '$1 == "allowstreamlocalforwarding" {print $2}' <<<"$sshd_settings")"
   disabled="$(awk '$1 == "disableforwarding" {print $2}' <<<"$sshd_settings")"
   if [[ "$streamlocal" =~ ^(yes|all|local)$ ]] && [ "$disabled" != yes ]; then
-    ok "sshd allows forwarding Unix sockets for $ME (AllowStreamLocalForwarding $streamlocal)"
+    ok "sshd 允许 $ME 转发 Unix 套接字（AllowStreamLocalForwarding $streamlocal）"
   else
     allow_streamlocal() {
       need_sudo || return 1
@@ -1839,34 +1883,34 @@ step_sshd() {
         | sudo tee /etc/ssh/sshd_config.d/50-hermes-mum.conf >/dev/null
       sudo sshd -t && sudo systemctl reload ssh
     }
-    fix --root "allow Unix socket forwarding for $ME (/etc/ssh/sshd_config.d/50-hermes-mum.conf)" allow_streamlocal \
-      && ok "sshd now allows it" || true
+    fix --root "为 $ME 启用 Unix 套接字转发（/etc/ssh/sshd_config.d/50-hermes-mum.conf）" allow_streamlocal \
+      && ok "sshd 已允许套接字转发" || true
   fi
   if command -v ufw >/dev/null && grep -q 'Status: active' <<<"$(sudo ufw status 2>/dev/null || true)"; then
-    if grep -qE "^($SSH_PORT(/tcp)?|OpenSSH)[[:space:]]+ALLOW" <<<"$(sudo ufw status)"; then ok "ufw allows SSH ($SSH_PORT/tcp)"
+    if grep -qE "^($SSH_PORT(/tcp)?|OpenSSH)[[:space:]]+ALLOW" <<<"$(sudo ufw status)"; then ok "UFW 已放行 SSH（$SSH_PORT/tcp）"
     else
       open_ssh() { need_sudo || return 1; sudo ufw allow "$SSH_PORT/tcp" comment 'hermes-mum master' >/dev/null; }
-      fix --root "sudo ufw allow $SSH_PORT/tcp" open_ssh && ok "ufw now allows $SSH_PORT/tcp" || true
+      fix --root "sudo ufw allow $SSH_PORT/tcp" open_ssh && ok "UFW 已放行 $SSH_PORT/tcp" || true
     fi
   else
-    ok "no active ufw firewall in the way"
+    ok "UFW 未启用"
   fi
 }
 
 step_master_key() {
-  section "The master's key"
+  section "主机 SSH 公钥"
   AUTH_KEYS="$HOME/.ssh/authorized_keys"
   if [ -z "$MASTER_KEY" ]; then
-    if grep -q 'hermes-mum' "$AUTH_KEYS" 2>/dev/null; then ok "a hermes-mum master key is in $AUTH_KEYS"
+    if grep -q 'hermes-mum' "$AUTH_KEYS" 2>/dev/null; then ok "$AUTH_KEYS 已包含 hermes-mum 主机公钥"
     else
-      bad "no master key in $AUTH_KEYS"
-      todo "$ME runs on this slave: ./init.sh --role slave --master-key '<the line ./init.sh printed on the master>'"
+      bad "$AUTH_KEYS 中没有主机公钥"
+      todo "请以 $ME 身份在从机运行：./init.sh --role slave --master-key '<主机运行 ./init.sh 输出的公钥>'"
     fi
     return 0
   fi
   read -r _ key_blob _ <<<"$MASTER_KEY"
   if grep -qF "$key_blob" "$AUTH_KEYS" 2>/dev/null; then
-    ok "master key already in $AUTH_KEYS"
+    ok "$AUTH_KEYS 中已存在该主机公钥"
   else
     # The key may only forward: no shell, no commands, no agent or X11 forwarding.
     add_key() {
@@ -1874,7 +1918,7 @@ step_master_key() {
       printf 'restrict,port-forwarding,command="/bin/false" %s\n' "$MASTER_KEY" >> "$AUTH_KEYS"
       chmod 600 "$AUTH_KEYS"
     }
-    fix "add the master key to $AUTH_KEYS (forwarding only)" add_key && ok "master key added (forwarding only)" || true
+    fix "将主机公钥写入 $AUTH_KEYS（仅允许转发）" add_key && ok "已添加主机公钥（仅允许转发）" || true
   fi
 }
 
@@ -1884,18 +1928,18 @@ step_master_key() {
 storage_advice() {
   local gib="$1" free size reserve
   read -r free size reserve < <(python3 -I "$SERVER_DIR/quota_setup.py" recommend "$gib") ||
-    { bad "cannot determine free space for isolated storage"; return 0; }
-  warn "Use a dedicated agent data filesystem with prjquota,noexec,nosuid,nodev (user quota and upload isolation)."
-  info "Image storage: $free GiB available; keep at least $reserve GiB free for the host."
+    { bad "无法获取隔离存储的可用空间"; return 0; }
+  warn "智能体数据需独立文件系统并启用 prjquota,noexec,nosuid,nodev，实现用户配额和上传隔离。"
+  info "镜像所在分区可用 $free GiB，至少为主机保留 $reserve GiB。"
   if [ "$size" = 0 ]; then
-    info "No suitable image size for $gib GiB per user with this reserve; provide more space or a separate data filesystem."
+    info "保留主机空间后，剩余空间不足以为每用户分配 $gib GiB。请扩容或使用独立文件系统。"
   elif [ -d "$DATA_ROOT/users" ] && [ -n "$(find "$DATA_ROOT/users" -mindepth 1 -print -quit)" ]; then
-    info "Existing user data detected; do not switch storage in place. Set up isolated storage on a fresh deployment."
+    info "已检测到用户数据，不支持直接切换存储，请在全新部署时配置隔离存储。"
   else
-    info "Use the same user limit on every host: $SETUP_CMD --enable-loop-quota $size $gib"
-    info "This reserves $size GiB for all agents and limits each user to $gib GiB. No changes without confirmation."
+    info "各主机应使用相同的每用户配额：$SETUP_CMD --enable-loop-quota $size $gib"
+    info "将为所有智能体预留 $size GiB，每用户上限 $gib GiB。确认前不会修改磁盘。"
     if [ "$CHECK_ONLY" = 1 ] && [ "$SUDO_STATE" != no ] && [ -z "$DATA_ROOT_ARG" ]; then
-      pending "confirm isolated storage"
+      pending "确认隔离存储配置"
       return 0
     fi
     if [ "$CHECK_ONLY" = 0 ] && [ "$INTERACTIVE" = 1 ] && [ "$PROBLEMS" = 0 ] && [ -z "$DATA_ROOT_ARG" ]; then
@@ -1905,7 +1949,7 @@ storage_advice() {
       return 0
     fi
   fi
-  bad "isolated storage is required; configure loop storage or use a protected ext4 data mount"
+  bad "必须启用隔离存储，请配置回环镜像或使用受保护的 ext4 数据挂载点"
 }
 
 isolation_ready() {
@@ -1918,18 +1962,18 @@ isolation_ready() {
 }
 
 step_quota() {
-  section "Host isolation: storage, container limits and network"
+  section "主机隔离：存储、容器资源和网络"
   QUOTA_GIB="$(env_value AGENT_PROJECT_QUOTA_GIB)"
   if [ "${QUOTA_GIB:-0}" = 0 ]; then QUOTA_GIB=5; fi
   if ! valid_gib "$QUOTA_GIB"; then
-    bad "invalid AGENT_PROJECT_QUOTA_GIB: expected 1–65536 GiB"
+    bad "AGENT_PROJECT_QUOTA_GIB 无效，需为 1–65536 GiB"
     return 0
   fi
   if [ "$DATA_ROOT" = "$LOOP_ROOT" ] && ! mountpoint -q "${LOOP_ROOT%/data}"; then
     if findmnt --fstab -n -M "${LOOP_ROOT%/data}" >/dev/null; then
-      bad "configured loop storage is not mounted at ${LOOP_ROOT%/data}; check the image and restore the mount"
+      bad "回环存储未挂载到 ${LOOP_ROOT%/data}，请检查镜像并恢复挂载"
     elif [ -n "$DATA_ROOT_ARG" ]; then
-      bad "$LOOP_ROOT is not mounted; run ./init.sh --enable-loop-quota TOTAL_GiB $QUOTA_GIB --role slave"
+      bad "未挂载 $LOOP_ROOT，请运行 ./init.sh --enable-loop-quota TOTAL_GiB $QUOTA_GIB --role slave"
     else
       storage_advice "$QUOTA_GIB"
     fi
@@ -1937,7 +1981,7 @@ step_quota() {
   fi
   if ! findmnt -n -t ext4 -O prjquota,noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null; then
     if [ "$DATA_ROOT" = "$LOOP_ROOT" ] || [ -n "$DATA_ROOT_ARG" ]; then
-      bad "$DATA_ROOT requires a mounted ext4 filesystem with prjquota,noexec,nosuid,nodev"
+      bad "$DATA_ROOT 必须位于启用 prjquota,noexec,nosuid,nodev 的 ext4 挂载点上"
     else
       storage_advice "$QUOTA_GIB"
     fi
@@ -1945,27 +1989,27 @@ step_quota() {
   fi
   if ! isolation_ready || [ "$(env_value AGENT_PROJECT_QUOTA_GIB)" != "$QUOTA_GIB" ]; then
     if [ "$CHECK_ONLY" = 1 ] || [ "$PROBLEMS" != 0 ]; then
-      bad "host isolation not ready; run $SETUP_CMD to configure this host"
+      bad "主机隔离未就绪，请运行 $SETUP_CMD 完成配置"
       return 0
     fi
-    CURRENT_STEP="install host isolation service"
-    need_sudo || die "administrator required"
+    CURRENT_STEP="安装主机隔离服务"
+    need_sudo || die "需要管理员权限"
     install_quota
   fi
-  ok "isolation service active; $QUOTA_GIB GiB per user, 10 Mbps each direction"
+  ok "隔离服务正在运行，每用户配额 $QUOTA_GIB GiB，上下行各限速 10 Mbps"
 }
 
 quota_settings() {
   local saved
-  section "Local ext4 project quotas"
+  section "本机 ext4 项目配额"
   saved="$(env_value AGENT_PROJECT_QUOTA_GIB)"
   [ "${saved:-0}" != 0 ] || saved=5
   QUOTA_GIB="${QUOTA_GIB:-$saved}"
-  valid_gib "$QUOTA_GIB" || die "invalid AGENT_PROJECT_QUOTA_GIB: expected 1–65536 GiB"
+  valid_gib "$QUOTA_GIB" || die "AGENT_PROJECT_QUOTA_GIB 无效，需为 1–65536 GiB"
   resolve_data_root
   if [ "$COMMAND" = enable-loop-quota ] && [ "$DATA_ROOT" = "$LOOP_ROOT" ]; then return 0; fi
   [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ] && [ "$(realpath "$DATA_ROOT")" = "$DATA_ROOT" ] ||
-    die "run ./init.sh first; AGENT_DATA_ROOT must be an existing absolute directory owned by $ME"
+    die "请先运行 ./init.sh；AGENT_DATA_ROOT 必须为 $ME 拥有的现有目录的绝对路径"
 }
 
 check_loop_source() {
@@ -1974,14 +2018,14 @@ check_loop_source() {
   if [ -e "$DATA_ROOT/users" ] || [ -L "$DATA_ROOT/users" ]; then
     [ -d "$DATA_ROOT/users" ] && [ ! -L "$DATA_ROOT/users" ] &&
       entry="$(find "$DATA_ROOT/users" -mindepth 1 -print -quit)" && [ -z "$entry" ] ||
-      die "existing user data in $DATA_ROOT/users; refusing to switch storage (no migration)"
+      die "$DATA_ROOT/users 已有用户数据，拒绝切换存储（不支持迁移）"
   fi
 }
 
 cmd_enable_loop_quota() {
   quota_settings
   configure_loop
-  finish "loop storage ready: $LOOP_GIB GiB, $QUOTA_GIB GiB per user at $DATA_ROOT"
+  finish "回环存储已就绪：$DATA_ROOT，总容量 $LOOP_GIB GiB，每用户 $QUOTA_GIB GiB"
 }
 
 check_storage_service() {
@@ -1990,12 +2034,12 @@ check_storage_service() {
   for unit in "$UNIT_NAME" "$ADMIN_UNIT"; do
     [ -f "$HOME/.config/systemd/user/$unit" ] || continue
     state="$(systemctl --user show -p SubState --value "$unit")" ||
-      die "cannot determine $unit state; check systemctl --user status $unit"
+      die "无法确定 $unit 状态，请运行 systemctl --user status $unit"
     case "$state" in
       dead|failed) continue ;;
       auto-restart)
-        if [ "${1:-}" != recheck ]; then warn "$unit is retrying a failed start; quota setup will not manage it"; fi ;;
-      *) die "$unit is ${state:-unknown}; before changing storage run: systemctl --user stop $UNIT_NAME $ADMIN_UNIT" ;;
+        if [ "${1:-}" != recheck ]; then warn "$unit 正在重试启动，配额配置不会接管该服务"; fi ;;
+      *) die "$unit 当前状态为 ${state:-未知}，请先运行 systemctl --user stop $UNIT_NAME $ADMIN_UNIT 再修改存储" ;;
     esac
   done
 }
@@ -2004,22 +2048,22 @@ configure_loop() {
   check_storage_service
   check_loop_source
   if [ -z "$LOOP_GIB" ]; then
-    CURRENT_STEP="inspect loop storage"
-    need_sudo || die "administrator required"
+    CURRENT_STEP="检查回环存储"
+    need_sudo || die "需要管理员权限"
     LOOP_GIB="$(sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" image-size)" ||
-      die "cannot determine loop image size"
+      die "无法确定回环镜像容量"
   fi
   valid_gib "$LOOP_GIB" && (( LOOP_GIB > QUOTA_GIB )) ||
-    usage_error "expected USER_GiB < TOTAL_GiB <= 65536"
-  info "Reserve $LOOP_GIB GiB at /var/lib/tanggou-storage/agents.ext4; limit each user to $QUOTA_GIB GiB."
-  info "Mount at /srv/tanggou-agents with prjquota,noexec,nosuid,nodev; back up and update /etc/fstab."
-  info "Switch AGENT_DATA_ROOT to $LOOP_ROOT."
-  info "No existing partition or image will be formatted."
-  [ "$(ask 'Type ENABLE to confirm' no)" = ENABLE ] || die "loop setup cancelled"
-  CURRENT_STEP="configure loop storage"
-  need_sudo || die "administrator required"
+    usage_error "容量必须满足 USER_GiB < TOTAL_GiB <= 65536"
+  info "将在 /var/lib/tanggou-storage/agents.ext4 预留 $LOOP_GIB GiB，每用户配额 $QUOTA_GIB GiB。"
+  info "将以 prjquota,noexec,nosuid,nodev 挂载到 /srv/tanggou-agents，备份并更新 /etc/fstab。"
+  info "将 AGENT_DATA_ROOT 切换到 $LOOP_ROOT。"
+  info "不会格式化已有分区或镜像。"
+  [ "$(ask '请输入 ENABLE 确认，回车取消' 取消)" = ENABLE ] || die "已取消回环存储配置"
+  CURRENT_STEP="配置回环存储"
+  need_sudo || die "需要管理员权限"
   if [ "$DATA_ROOT" = "$LOOP_ROOT" ] && { mountpoint -q "${LOOP_ROOT%/data}" || findmnt --fstab -n -M "${LOOP_ROOT%/data}" >/dev/null; }; then
-    sudo test -f /var/lib/tanggou-storage/agents.ext4 || die "configured loop image missing; restore it from backup"
+    sudo test -f /var/lib/tanggou-storage/agents.ext4 || die "已配置的回环镜像丢失，请从备份恢复"
   fi
   sudo apt-get install -y quota nftables e2fsprogs util-linux
   sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" loop "$MY_UID" "$LOOP_GIB" "$QUOTA_GIB"
@@ -2033,57 +2077,57 @@ configure_loop() {
 cmd_enable_quota() {
   local device mount options features source persistent
   quota_settings
-  [ "$DATA_ROOT" != "$LOOP_ROOT" ] || die "use --enable-loop-quota TOTAL_GiB USER_GiB for the loop image"
+  [ "$DATA_ROOT" != "$LOOP_ROOT" ] || die "回环镜像请使用 --enable-loop-quota TOTAL_GiB USER_GiB"
   check_storage_service
-  [ "$(findmnt -n -o FSTYPE -T "$DATA_ROOT")" = ext4 ] || die "AGENT_DATA_ROOT requires ext4"
+  [ "$(findmnt -n -o FSTYPE -T "$DATA_ROOT")" = ext4 ] || die "AGENT_DATA_ROOT 需要 ext4 文件系统"
   device="$(findmnt -n -o SOURCE -T "$DATA_ROOT")"
   mount="$(findmnt -n -o TARGET -T "$DATA_ROOT")"
   options="$(findmnt -n -o OPTIONS -T "$DATA_ROOT")"
   [ "$mount" != / ] && findmnt -n -O noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null ||
-    die "use a dedicated noexec,nosuid,nodev mount or --enable-loop-quota; never apply these flags to /"
-  [ -b "$device" ] || die "expected a local block device, got $device"
-  info "$DATA_ROOT: $device mounted at $mount ($options)"
-  CURRENT_STEP="enable project quotas"
-  need_sudo || die "administrator required"
+    die "请使用独立的 noexec,nosuid,nodev 挂载点或 --enable-loop-quota，禁止将这些选项应用到根分区"
+  [ -b "$device" ] || die "需要本地块设备，当前为 $device"
+  info "$DATA_ROOT：设备 $device 挂载于 $mount（$options）"
+  CURRENT_STEP="启用项目配额"
+  need_sudo || die "需要管理员权限"
   sudo apt-get install -y quota nftables e2fsprogs
   features="$(sudo env LC_ALL=C tune2fs -l "$device" | sed -n 's/^Filesystem features: *//p')"
   if [[ " $features " != *" project "* || " $features " != *" quota "* ]]; then
-    info "Back up first. In rescue mode, verify the device and unmount it before maintenance:"
+    info "请先备份。在救援模式下核对并卸载设备，再执行以下维护操作："
     info "  e2fsck -f $device"
     info "  tune2fs -O project,quota -Q prjquota $device"
     info "  e2fsck -f $device"
-    die "Missing ext4 features. Do NOT run these on a mounted filesystem. Boot normally and rerun --enable-quota $QUOTA_GIB."
+    die "缺少 ext4 特性。严禁在已挂载的文件系统上执行上述操作。完成后正常启动并重新运行 --enable-quota $QUOTA_GIB。"
   fi
   if ! sudo env LC_ALL=C tune2fs -l "$device" | grep -E '^Project quota inode: +[1-9]' >/dev/null; then
-    die "Missing project quota inode. Back up and use tune2fs -Q prjquota on the unmounted device in rescue mode, then rerun."
+    die "缺少项目配额 inode。请先备份，在救援模式下对已卸载的设备执行 tune2fs -Q prjquota 后重试。"
   fi
   source="$(findmnt --fstab --evaluate -n -o SOURCE --mountpoint "$mount" || true)"
   [ -b "$source" ] && [ "$(realpath "$source")" = "$(realpath "$device")" ] ||
-    die "fstab does not uniquely match the live ext4 mount; verify it manually"
+    die "/etc/fstab 与当前 ext4 挂载点无法唯一匹配，请手动核对"
   persistent="$(findmnt --fstab -n -o OPTIONS --mountpoint "$mount")"
   if [[ ",$persistent," != *,prjquota,* ]]; then
-    info "Append prjquota to the $mount ext4 entry in /etc/fstab (with backup and validation)."
-    [ "$(ask 'Type ENABLE to confirm' no)" = ENABLE ] || die "fstab unchanged"
+    info "将为 /etc/fstab 中的 $mount 添加 prjquota 选项，并备份和验证配置。"
+    [ "$(ask '请输入 ENABLE 确认，回车取消' 取消)" = ENABLE ] || die "未修改 /etc/fstab"
     sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" fstab "$mount"
     sudo systemctl daemon-reload
   fi
   [[ ",$options," == *,prjquota,* ]] ||
-    die "Schedule a reboot and rerun ./init.sh --enable-quota $QUOTA_GIB; quota is not active yet"
+    die "配额尚未生效，请安排重启后重新运行 ./init.sh --enable-quota $QUOTA_GIB"
   check_storage_service recheck
   install_quota
-  finish "local user quota enabled: $QUOTA_GIB GiB"
+  finish "已启用本机用户配额：$QUOTA_GIB GiB"
 }
 
 install_quota() {
   findmnt -n -t ext4 -O prjquota,noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null ||
-    die "use a protected ext4 data mount with prjquota,noexec,nosuid,nodev; do not apply these flags to /"
+    die "请使用启用 prjquota,noexec,nosuid,nodev 的独立 ext4 数据挂载点，禁止应用到根分区"
   sudo install -d -o root -g root -m 700 /var/lib/tanggou-projects
   sudo install -D -o root -g root -m 644 "$SERVER_DIR/isolation.py" "$QUOTA_HELPER"
   sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" policy "$DATA_ROOT" "$MY_UID" "$QUOTA_GIB"
   sudo systemctl daemon-reload
   sudo systemctl enable tanggou-isolation.socket tanggou-isolation.service
   sudo systemctl restart tanggou-isolation.socket tanggou-isolation.service
-  isolation_ready || die "host isolation failed; see sudo journalctl -u tanggou-isolation.service -n 50"
+  isolation_ready || die "主机隔离检查失败，请运行 sudo journalctl -u tanggou-isolation.service -n 50"
   if [ "$COMMAND" = setup ] && [ "$ROLE" = master ]; then
     env_stage AGENT_PROJECT_QUOTA_GIB "$QUOTA_GIB"
     env_stage AGENT_DATA_ROOT "$DATA_ROOT"
@@ -2100,19 +2144,38 @@ resolve_data_root() {
   DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
 }
 
-cmd_setup_master() {
-  info "Master $COMMAND: system dependencies, application settings and service health."
-  if [ "$SUDO_STATE" != no ]; then
-    warn "$ME can use sudo. Web users run arbitrary commands in their agents; a container escape would get $ME's rights. Fine for testing; for production use a dedicated user without sudo."
+phase() {
+  CHECK_HEADING=""
+  printf '\n%s========== %s ==========%s\n' "$B" "$1" "$N"
+}
+
+require_setup_ready() {
+  if [ "$CHECK_ONLY" = 0 ] && [ "$PROBLEMS" -gt 0 ]; then
+    warn "当前阶段未通过，已停止后续配置，不会启动或重启业务服务"
+    finish
   fi
+}
+
+cmd_setup_master() {
+  info "主机：检查公共依赖、各服务配置和运行状态。"
+  if [ "$SUDO_STATE" != no ]; then
+    warn "$ME 具有 sudo 权限。容器逃逸可能获得该用户的权限，生产环境建议使用无 sudo 权限的专用账号。"
+  fi
+  phase "1/5 公共依赖与数据库"
   step_os
   step_packages
   step_rootless
   step_podman
-  step_hermes
-  step_base_image
   step_postgres_server
   step_venv
+  step_front_dependencies
+  require_setup_ready
+  step_database
+  require_setup_ready
+
+  phase "2/5 Multiusermgmt 用户端"
+  step_hermes
+  step_base_image
   step_env
   resolve_data_root
   step_data_root
@@ -2120,23 +2183,54 @@ cmd_setup_master() {
   step_tls
   step_smtp
   step_ports
-  step_database
   step_write_env
-  if [ "$CHECK_ONLY" = 1 ] || [ "$PROBLEMS" = 0 ]; then step_admin; fi
+  require_setup_ready
+  step_bootstrap policy_setup "模型与运行策略"
+  step_slave_key
+  require_setup_ready
+  configure_unit "$UNIT_NAME"
+  require_setup_ready
+
+  phase "3/5 ManagementConsole 管理端"
+  section "管理端口（仅监听 127.0.0.1）"
+  check_listener "$ADMIN_UNIT" 8443
+  require_setup_ready
+  step_bootstrap management "管理员账号 Admin"
+  require_setup_ready
+  configure_unit "$ADMIN_UNIT"
+  require_setup_ready
+
+  phase "4/5 BackendService 前置服务"
+  if [ "$FRONT_ENABLED" = 1 ]; then
+    section "前置服务 HTTPS 端口"
+    check_listener "$FRONT_UNIT" 443
+    require_setup_ready
+    configure_unit "$FRONT_UNIT"
+  elif [[ "$(env_value PUBLIC_BASE_URL)" == *"$FRONT_PREFIX" ]]; then
+    bad "用户访问地址使用 $FRONT_PREFIX，但未找到 BackendService"
+    todo "请将 BackendService 部署到 $FRONT_DIR 后重新运行 ./init.sh"
+  else
+    info "采用直连模式，跳过前置服务"
+  fi
+  require_setup_ready
+  if [ "$CHECK_ONLY" = 1 ]; then
+    phase "5/5 检查结果（未修改配置或重启服务）"
+    finish
+  fi
+
+  phase "5/5 启用、启动并验证服务"
   step_service "$UNIT_NAME"
   step_service "$ADMIN_UNIT"
-  step_service "$FRONT_UNIT"
-  step_slave_key
-  if [ "$CHECK_ONLY" = 1 ]; then finish; fi
+  if [ "$FRONT_ENABLED" = 1 ]; then step_service "$FRONT_UNIT"; fi
   listen_lines
-  finish "master ready. Open $(env_value PUBLIC_BASE_URL)/ in a browser" \
+  finish "主机安装完成，请用浏览器打开 $(env_value PUBLIC_BASE_URL)/" \
     "${LISTEN_LINES[@]}" \
-    "Logs: journalctl --user -u $UNIT_NAME -u $ADMIN_UNIT -f; journalctl -u $FRONT_UNIT -f" \
-    "Hosts: (cd Server && .venv/bin/python hosts.py)    Agents and data: hosts.py --list-agents"
+    "服务日志：journalctl --user -u $UNIT_NAME -u $ADMIN_UNIT -f；journalctl -u $FRONT_UNIT -f" \
+    "主机列表：(cd Server && .venv/bin/python hosts.py)    智能体与数据：hosts.py --list-agents"
 }
 
 cmd_setup_slave() {
-  info "Slave $COMMAND: Podman, agent storage and SSH access."
+  info "从机：检查 Podman、智能体存储和 SSH 访问。"
   step_os
   step_packages
   step_rootless
@@ -2152,85 +2246,85 @@ cmd_setup_slave() {
   NAME="$(hostname -s | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9-' | cut -c1-32)"
   PORT_PART=""; [ "$SSH_PORT" = 22 ] || PORT_PART=":$SSH_PORT"
   MEM_GIB="$(awk '/MemTotal/ {printf "%.1f", $2 / 1048576}' /proc/meminfo)"
-  finish "slave ready" \
-    "This host: $ADDR, $(nproc) CPUs, $MEM_GIB GiB. Its host key fingerprints (the master will ask):" \
+  finish "从机已就绪" \
+    "本机：$ADDR，$(nproc) 个 CPU，内存 $MEM_GIB GiB。请在主机上核对以下密钥指纹：" \
     "  $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub')" \
-    "Hermes: install the master's Hermes version at the master's HERMES_INSTALL_DIR path; --add-slave checks it." \
-    "Now run on the master (in multiusermgmt/):" \
+    "请在与主机 HERMES_INSTALL_DIR 相同的路径安装相同版本的 Hermes，--add-slave 会进行验证。" \
+    "然后在主机的 multiusermgmt/ 目录运行：" \
     "  ./init.sh --add-slave ${NAME:-node} ssh://$ME@$ADDR$PORT_PART$XDG_RUNTIME_DIR/podman/podman.sock --data-root $(printf '%q' "$DATA_ROOT")"
 }
 
 cmd_add_slave() {
-  section "Add slave host '$ADD_SLAVE_NAME'"
-  [ -x "$VENV/bin/python" ] && [ -f "$ENV_FILE" ] || die "set up the master first: ./init.sh"
+  section "添加从机 '$ADD_SLAVE_NAME'"
+  [ -x "$VENV/bin/python" ] && [ -f "$ENV_FILE" ] || die "请先运行 ./init.sh 配置主机"
   SL_SPEC="$SL_HOST"; [ "$SL_PORT" = 22 ] || SL_SPEC="[$SL_HOST]:$SL_PORT"
-  [ -f "$SLAVE_KEY_DEFAULT" ] || die "no $SLAVE_KEY_DEFAULT yet: run ./init.sh once on this master"
-  ok "SSH key $SLAVE_KEY_DEFAULT"
+  [ -f "$SLAVE_KEY_DEFAULT" ] || die "缺少 $SLAVE_KEY_DEFAULT，请先在主机运行 ./init.sh"
+  ok "SSH 密钥：$SLAVE_KEY_DEFAULT"
 
   # The tunnel insists on a known host key (StrictHostKeyChecking=yes); trust it once, after a fingerprint check.
   if ssh-keygen -F "$SL_SPEC" >/dev/null 2>&1; then
-    ok "host key of $SL_SPEC already in ~/.ssh/known_hosts"
+    ok "~/.ssh/known_hosts 中已存在 $SL_SPEC 的主机密钥"
   else
     keys="$(ssh-keyscan -T 10 -p "$SL_PORT" -t ed25519,ecdsa,rsa "$SL_HOST" 2>/dev/null || true)"
-    [ -n "$keys" ] || die "cannot reach SSH on $SL_HOST:$SL_PORT"
-    info "host key fingerprints offered by $SL_HOST:"
+    [ -n "$keys" ] || die "无法连接 $SL_HOST:$SL_PORT 的 SSH 服务"
+    info "$SL_HOST 提供的主机密钥指纹："
     while read -r line; do info "  $line"; done < <(ssh-keygen -lf - <<<"$keys")
-    info "compare on the slave: for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf \$k; done"
+    info "请在从机执行以下命令核对指纹：for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf \$k; done"
     if [ "$INTERACTIVE" = 1 ]; then
-      [[ "$(ask "Do they match the slave's own fingerprints? (y/n)" n)" =~ ^[Yy] ]] || die "not trusted; nothing changed"
+      [[ "$(ask "指纹是否与从机上的一致？(y/n)" n)" =~ ^[Yy] ]] || die "未信任该主机，未做任何更改"
     else
-      warn "not interactive: trusting the host key without a fingerprint check"
+      warn "非交互模式：未核对指纹，直接信任该主机密钥"
     fi
     mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
     printf '%s\n' "$keys" >> "$HOME/.ssh/known_hosts"; chmod 600 "$HOME/.ssh/known_hosts"
-    ok "host key of $SL_SPEC added to ~/.ssh/known_hosts"
+    ok "已将 $SL_SPEC 的主机密钥添加到 ~/.ssh/known_hosts"
   fi
 
   args=(--add-host "$ADD_SLAVE_NAME" "$ADD_SLAVE_URL" --identity "$SLAVE_KEY_DEFAULT")
   [ -z "$DATA_ROOT_ARG" ] || args+=(--data-root "$DATA_ROOT_ARG")
   [ -z "$MAX_AGENTS_ARG" ] || args+=(--max-agents "$MAX_AGENTS_ARG")
-  info "→ probe the slave through its SSH tunnel and add it (Server/hosts.py ${args[*]})"
+  info "→ 通过 SSH 隧道检查并添加从机（Server/hosts.py ${args[*]}）"
   if (cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py "${args[@]}"); then
-    ok "slave '$ADD_SLAVE_NAME' added"
+    ok "已添加从机 '$ADD_SLAVE_NAME'"
     [ -n "$(env_get AGENT_HOSTS_FILE)" ] || env_set AGENT_HOSTS_FILE hosts.json
-    restart_service_if_running "new agents may now be placed on '$ADD_SLAVE_NAME'"
+    restart_service_if_running "可将新智能体分配到从机 '$ADD_SLAVE_NAME'"
     (cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py) || true
   else
-    bad "slave '$ADD_SLAVE_NAME' was not added (see above); fix it on the slave and run this again"
+    bad "未能添加从机 '$ADD_SLAVE_NAME'，请根据上方提示在从机修复后重试"
   fi
-  finish "slave added" "Status of all hosts: (cd Server && .venv/bin/python hosts.py)"
+  finish "已添加从机" "查看所有主机状态：(cd Server && .venv/bin/python hosts.py)"
 }
 
 cmd_set_hermes_dir() {
-  section "Hermes install for the agents"
-  [ -d "$HERMES_DIR_ARG" ] || die "no such directory: $HERMES_DIR_ARG"
+  section "智能体使用的 Hermes 安装目录"
+  [ -d "$HERMES_DIR_ARG" ] || die "目录不存在：$HERMES_DIR_ARG"
   local dir old
   dir="$(cd "$HERMES_DIR_ARG" && pwd)"
-  if ! check_hermes_install "$dir"; then finish "Hermes install not usable"; fi
+  if ! check_hermes_install "$dir"; then finish "Hermes 安装不可用"; fi
   old="$(env_get HERMES_INSTALL_DIR)"
   if [ "$old" = "$dir" ]; then
-    ok "Server/.env already uses $dir"
+    ok "Server/.env 已使用 $dir"
   else
     ensure_env_file
     env_set HERMES_INSTALL_DIR "$dir"
-    ok "HERMES_INSTALL_DIR=$dir (was: ${old:-not set})"
+    ok "HERMES_INSTALL_DIR=$dir（原值：${old:-未设置}）"
     if [ -n "$old" ]; then
-      info "existing agent containers keep $old until they are recreated; keep it installed until then"
+      info "已有智能体容器在重建前仍使用 $old，请暂时保留该目录"
     fi
-    restart_service_if_running "new agents use $dir"
+    restart_service_if_running "新智能体将使用 $dir"
   fi
-  finish "Hermes install set" "Every slave needs the same Hermes version at $dir."
+  finish "已设置 Hermes 安装目录" "每台从机都需要在 $dir 安装相同版本的 Hermes。"
 }
 
 cmd_build_base_image() {
   step_os
-  section "Agent base image"
+  section "智能体基础镜像"
   check_podman_version
   # A failed rebuild keeps the old image: podman import only retags on success.
-  fix "rebuild $BASE_IMAGE on this machine (debootstrap + podman import)" build_base_image && ok "built $BASE_IMAGE" || true
+  fix "在本机构建 $BASE_IMAGE（debootstrap + podman import）" build_base_image && ok "已构建 $BASE_IMAGE" || true
   test_base_image
-  finish "base image rebuilt" \
-    "Existing agent containers keep the old image until they are recreated (e.g. a model configuration change)."
+  finish "已重建基础镜像" \
+    "已有智能体容器在重建前仍使用旧镜像。"
 }
 
 step_user

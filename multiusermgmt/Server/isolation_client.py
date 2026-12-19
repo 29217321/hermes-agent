@@ -36,4 +36,4 @@ if __name__ == "__main__":
     try:
         request(SOCKET, "check", sys.argv[1], int(sys.argv[2]))
     except (OSError, ValueError) as exc:
-        raise SystemExit(f"Host isolation check failed: {exc}") from exc
+        raise SystemExit(f"主机隔离检查失败：{exc}") from exc

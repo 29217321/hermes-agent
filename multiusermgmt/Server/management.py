@@ -5,6 +5,7 @@ import getpass
 import logging
 import os
 import sys
+import warnings
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -29,15 +30,19 @@ logger = logging.getLogger(__name__)
 def bootstrap() -> None:
     with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
         if conn.execute("SELECT 1 FROM admin_users WHERE username='Admin'").fetchone():
-            print("Admin account ready")
             return
-        if "--check" in sys.argv or not sys.stdin.isatty():
-            sys.exit("Admin not initialized. Run ./init.sh in an interactive terminal.")
-        password = getpass.getpass("    Initial password for Admin (at least 10 characters): ")
-        if not 10 <= len(password) <= 256 or not password.strip():
-            sys.exit("Admin password must contain 10–256 characters and cannot be blank.")
-        if password != getpass.getpass("    Confirm Admin password: "):
-            sys.exit("Passwords do not match.")
+        if "--check" in sys.argv:
+            sys.exit(3)
+        if not sys.stdin.isatty():
+            sys.exit("管理员账号尚未初始化，请在交互终端运行 ./init.sh。")
+        conn.rollback()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            password = getpass.getpass("    Admin 初始密码（10–256 个字符，不回显）：")
+            if not 10 <= len(password) <= 256 or not password.strip():
+                sys.exit("管理员密码应为 10–256 个字符，不能全为空白。")
+            if password != getpass.getpass("    再次输入 Admin 密码："):
+                sys.exit("两次输入的密码不一致。")
         conn.execute("INSERT INTO admin_users(username, password_hash) VALUES ('Admin', %s)",
                      (security.hash_password(password),))
 
@@ -212,4 +217,9 @@ def configure_console(app: FastAPI) -> None:
 
 
 if __name__ == "__main__":
-    bootstrap()
+    try:
+        bootstrap()
+    except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
+        sys.exit("输入中断或终端无法隐藏密码，已取消管理员配置。")
+    except psycopg.Error:
+        sys.exit("读取或保存管理员账号失败，请检查数据库连接、权限和表结构。")

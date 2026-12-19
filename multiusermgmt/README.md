@@ -74,9 +74,19 @@ cd ~/hermes-mum/multiusermgmt
 | `./init.sh --check` | Master（默认 `--role master`） | 检查本机及已登记的 Slave，包括 Hermes 版本 | 不应用修复；可能请求 sudo、运行临时测试容器、连接数据库、SMTP 和 Slave |
 | `./init.sh --check --role slave [--data-root DIR]` | Slave | 检查 Podman、数据目录和 SSH；自定义目录需传入安装时的绝对路径。Hermes 由 Master 检查 | 不应用修复；可能请求 sudo、运行临时测试容器 |
 
-`--check` 汇总及退出码：`READY`（0）检查通过；`PENDING`（3）尚有安装时可处理的配置项，汇总提示运行安装命令，不逐条列出。首次安装前没有 `Server/.env` 时读取示例配置检查存储，跳过依赖实际配置的校验。`FAILED`（1）存在错误，优先于待配置项。参数错误返回 2，不进入安装流程。命令和选项不可重复，`--master-key` 与 `--master-key-file` 二选一，`--max-agents` 必须是正整数。
+`--check` 汇总及退出码：检查通过（0）、待配置（3）、检查失败（1，优先于待配置）。首次安装前没有 `Server/.env` 时读取示例配置检查存储，跳过依赖实际配置的校验。参数错误返回 2，不进入安装流程。命令和选项不可重复，`--master-key` 与 `--master-key-file` 二选一，`--max-agents` 必须是正整数。
 
-`./init.sh` 在 Master 上依次检查和准备：
+主机的 `./init.sh` 和 `./init.sh --check` 使用同一顺序。检查模式只报告配置与当前服务状态，不写文件、不启动或重启业务服务。安装器提示使用简体中文，系统工具的原始诊断保留原文。
+
+1. **公共依赖与数据库**：检查操作系统、APT 软件包、systemd、Podman、PostgreSQL、两个 Python 虚拟环境和数据库表结构。
+2. **Multiusermgmt 用户端**：完成 Hermes、镜像、存储、证书、邮件、网络设置。将完整配置写入同目录的临时文件，用实际服务配置解析器验证，再原子替换 `Server/.env`（600）。保存加密密钥后再连续完成模型、默认模型、运行策略、从机和用户端 systemd 配置。
+3. **ManagementConsole 管理端**：检查 8443 端口、初始化或检查 Admin 账号、配置管理端 systemd 单元。
+4. **BackendService 前置服务**：检查已有系统级服务或创建新单元，配置凭据和代理上游。直连部署可跳过。
+5. **启动与验证**：安装模式在所有配置阶段通过后，按用户端、管理端、前置服务顺序启用并重启，验证健康接口和代理路由。检查模式在各服务阶段验证当前运行状态，最后汇总。
+
+首次写入或更新 systemd 配置时会提示确认目标文件；拒绝写入将停止安装。后续步骤失败不会撤销已验证并保存的 `Server/.env`，再次运行时可沿用已有密钥和数据库连接。
+
+各项检查说明：
 
 | 步骤 | 内容 |
 |---|---|
@@ -84,24 +94,24 @@ cd ~/hermes-mum/multiusermgmt
 | 软件包 | 缺少时用 apt 安装：podman、uidmap、slirp4netns、passt、catatonit、dbus-user-session、python3、curl，Master 另装 postgresql、python3-venv、python3-pip、git、openssh-client、acl、openssl（Slave 另装 openssh-server）；并检查 Python ≥ 3.11、Podman ≥ 4.4、PostgreSQL ≥ 13。本服务只用到 PostgreSQL 核心功能（`gen_random_uuid`、advisory lock），不需要 `postgresql-contrib` |
 | Agent 基础镜像 | 在本机构建 `localhost/hermes-agent-base:24.04`（见第 3a 节），不从任何镜像仓库拉取，并写入 `AGENT_BASE_IMAGE` |
 | 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（新增委派后需重新登录，再运行一次脚本） |
-| Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器。版本、`info`、镜像存在性和测试容器探测各限时 10 秒，超时后最多再等 2 秒强制结束探测，报告 FAILED 并退出（码 1）。`/_ping` 正常不代表容器操作正常；可用 `timeout -k 2s 10s podman --log-level=debug info` 排查。 |
+| Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器。版本、`info`、镜像存在性和测试容器探测各限时 10 秒，超时后最多再等 2 秒强制结束探测，报告失败并退出（码 1）。`/_ping` 正常不代表容器操作正常；可用 `timeout -k 2s 10s podman --log-level=debug info` 排查。 |
 | Hermes | 使用宿主机安装模式：`Server/.env` 中的 `HERMES_INSTALL_DIR`，未设置时为 `~/.hermes/hermes-agent`（用 `./init.sh --set-hermes-dir DIR` 改为其他位置），并检查其依赖环境（`installs/<key>/facts.json`）。`init.sh` 不再配置镜像模式 |
 | 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
 | Agent 数据目录 | 默认 `AGENT_DATA_ROOT=/srv/tanggou-agents/data`（权限 700）。未挂载时不在系统盘创建该目录；首次 `--check` 提示独立存储配置命令 |
 | HTTPS 证书 | 优先使用 `.env` 指定的路径，否则识别 BackendService 的证书和私钥，最后使用 Let's Encrypt 默认路径。支持 PEM 编码的 `.crt`、`.pem`（输入 `off` 关闭 HTTPS）。检查有效期和密钥匹配，配置读取权限；仅对 Certbot 证书配置续期。默认访问地址使用证书中的域名或 IP，详见第 5 节 |
 | 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
-| 端口与防火墙 | `Local TCP ports` 检查服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）和管理端口 8443 是否有本机进程监听，不代表防火墙放行或外网可达；低于 1024 时设置 sysctl。`Inbound firewall (UFW)` 单独检查入站规则。在 BackendService 之后（`HOST=127.0.0.1`）时，询问后把 ufw 设为只放行 SSH（端口取自 sshd 和当前 SSH 连接）、80 和 443，拒绝其他入站连接，并删除放行 8080 的旧规则；直接对外提供时，ufw 已启用则放行服务端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行设置 |
-| 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和密码（留空则随机生成），创建或更新角色和库，执行 `sql/01_schema.sql` 并检查全部表。已有数据库可选择保留；仅在确认清空并沿用库名时删除库中所有数据及本机智能体容器。首次安装交互设置 Admin 密码 |
+| 端口与防火墙 | 用户端（默认 8080；`TLS_MODE=acme` 时为 443 和 80）和管理端（8443）分别检查本机监听进程，不代表防火墙放行或外网可达。入站防火墙（UFW）单独检查规则。在 BackendService 之后（`HOST=127.0.0.1`）时，询问后把 ufw 设为只放行 SSH（端口取自 sshd 和当前 SSH 连接）、80 和 443，拒绝其他入站连接，并删除放行 8080 的旧规则；直接对外提供时，ufw 已启用则放行服务端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行设置 |
+| 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和密码（留空则随机生成），创建或更新角色和库，执行 `sql/01_schema.sql` 并检查全部表。已有数据库可选择保留；仅在确认清空并沿用库名时删除库中所有数据及本机智能体容器 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
 | HTTPS 端口 | 仅当服务端口低于 1024 时（如 `TLS_MODE=acme` 的 80/443），允许普通用户绑定 |
 | 服务 | 分别检查用户级 `hermes-mum.service`、`management-console.service` 和系统级 `backend-service.service` 的配置、开机启动、运行状态和健康接口。普通安装配置并依次启动或重启服务；使用前置代理时还检查 `/AgentService/api/health` 和 `/ManagementConsole/api/health` |
 | Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；已有 Slave 时，用与 `--add-slave` 相同的方式重新检查每台主机（`hosts.py --probe-hosts`：无 root Podman、基础镜像、数据目录、Hermes 能否启动，以及版本是否与 Master 相同）；`--role slave` 与 `--add-slave` 见第 7 节 |
 
-每一项输出 ✓（正常）、!（提醒）、✗（问题）或（仅 `--check`）↻（留给 `./init.sh` 自行完成），最后汇总；有 ✗ 时退出码为 1。`./init.sh` 有任何 ✗ 时既不写入 `Server/.env`，也不启动服务。每个 ✗ 下面都有一行 `→ to fix:`，说明由谁（当前用户或管理员）运行哪条命令来修复、是否需要 sudo。例如 `--check` 报告缺少基础镜像时，提示运行 `./init.sh`（需要 sudo；也可以只运行 `./init.sh --build-base-image`）；`init.sh` 无法修复的（如系统版本、端口被占用），则说明需要手动做什么。下面第 1–5 步是脚本所做工作的手动版本，供排查问题或在其他发行版上参考。
+输出标记：✓ 正常、! 提醒、✗ 问题、↻ 待配置或等待前置条件。遇到问题请按“→ 处理方法”操作。下文第 1–5 步是手动部署说明，供排查问题或在其他发行版上参考。
 
 ### 管理控制台
 
-首次交互运行 `./init.sh` 时为 `Admin` 设置 10–256 位初始密码，数据库仅保存带随机盐的 scrypt 哈希。然后循环添加 OpenAI 兼容模型、选择默认模型并初始化容器和全局策略。密钥不回显。再次运行保留现有发布；`--check` 只检查，不创建账号或发布。微信和 QQ 按需手动配置。
+首次交互运行 `./init.sh` 时，先在用户端阶段添加 OpenAI 兼容模型、选择默认模型并初始化容器和全局策略，之后在管理端阶段为 `Admin` 设置 10–256 个字符的初始密码。密钥和密码不回显，数据库仅保存带随机盐的密码哈希。再次运行保留现有发布及账号；`--check` 只检查，不创建账号或发布。微信和 QQ 按需手动配置。
 
 用户端和管理端分别运行在独立进程中，共用 `Server/.env` 和 PostgreSQL，各自维护连接池。只有用户端启动终端管理和容器后台任务。管理端仅监听 `http://127.0.0.1:8443`，不在防火墙开放。访问 `https://<域名或 IP>/ManagementConsole/` 时，由 BackendService 终止 TLS、去除前缀并转发，域名与 `PUBLIC_BASE_URL` 同源。
 
@@ -149,7 +159,7 @@ psql "postgresql://hermes_mum:换成强密码@127.0.0.1:5432/multiusermgmt" -f S
 
 建库脚本通过标准输入传入，而不是 `-f`。原因是 Ubuntu 的家目录权限默认为 750，`postgres` 用户读不到你家目录下的文件。Ubuntu 默认允许本机 `127.0.0.1` 用密码（`scram-sha-256`）连接，无需修改 `pg_hba.conf`。`01_schema.sql` 可以重复执行，已存在的表和索引会被跳过。
 
-`--check` 中，若 Python 环境或数据库仍待初始化，`ManagementConsole (Admin)` 显示 `↻ PENDING` 和具体原因，表示尚未检查 Admin 账号，不重复计算待办项。数据库连接失败且没有待执行的建库步骤时显示 `✗`。
+`--check` 中，若 Python 环境或数据库仍待初始化，模型和管理员账号检查分别显示 `↻ 未检查` 及原因，不重复计算待办项。尚未发布模型或创建账号显示 `↻ 待配置`，读取或验证出错显示 `✗`。
 
 **表结构变化：** 系统尚在开发，没有升级脚本。`01_schema.sql` 变化后，运行 `./init.sh`，对“保留数据库”回答 n、对“清空”回答 y，沿用原库名重建空库。即使 `Server/.env` 尚未保存或无法连接，输入库名、角色和密码后，发现已有同名库且所有者匹配时也会询问。默认保留；确认清空会删除库内所有数据和本机托管的智能体容器，请先备份。
 
