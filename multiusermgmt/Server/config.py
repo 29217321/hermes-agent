@@ -106,7 +106,7 @@ class Settings:
     qq_app_key: str = ""
     podman_url: str = field(default_factory=_default_podman_url)
     # User container data on each host: <root>/users/<user id>/containers/<container id>/hermes-home (see agent_runtime).
-    agent_data_root: str = str(Path.home() / "multiusermgmt_data")
+    agent_data_root: str = "/srv/tanggou-agents/data"
     agent_project_quota_gib: int = 0
     # From AGENT_HOSTS_FILE; empty means one unlimited host "local" at podman_url (see hosts()).
     agent_hosts: tuple[HostConfig, ...] = ()
@@ -289,7 +289,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         except InstallError as exc:
             raise ConfigError(str(exc)) from None
 
-    agent_data_root = str(Path(text("AGENT_DATA_ROOT", str(Path.home() / "multiusermgmt_data"))).expanduser())
+    agent_data_root = Path(text("AGENT_DATA_ROOT", Settings.agent_data_root)).expanduser().as_posix()
     if not agent_data_root.startswith("/"):
         raise ConfigError("AGENT_DATA_ROOT must be an absolute path (or start with ~/)")
 

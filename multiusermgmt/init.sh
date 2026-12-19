@@ -23,13 +23,15 @@ Setup and maintenance
   -h, --help                    Show this summary without making changes.
 
 Storage on each host (setup requires quotas and installs the isolation service)
+  Default data root: /srv/tanggou-agents/data on the protected mount.
+  Stop a running hermes-mum.service first. Neither quota command starts it.
   --enable-loop-quota [TOTAL_GiB [USER_GiB]] [--role slave]
-      Reserve a protected ext4 image and switch the data path (brief downtime).
+      Reserve a protected ext4 image and switch the data path.
       Reuse existing sizes when omitted (initially 50 GiB total, 5 per user).
       Updates fstab and app settings. No repartitioning or data migration.
   --enable-quota [USER_GiB] [--role slave [--data-root DIR]]
       Limit users on existing ext4 storage (initial default: 5 GiB each).
-      May update fstab, app settings and restart the service. No automatic reboot.
+      May update fstab and app settings. No automatic reboot.
 
 Multiple hosts
   --role slave [--master-key KEY | --master-key-file FILE] [--data-root DIR]
@@ -60,7 +62,7 @@ MIN_POSTGRES=13          # gen_random_uuid() without the pgcrypto extension
 SUBID_COUNT=65536
 DB_NAME_DEFAULT="multiusermgmt"
 DB_ROLE_DEFAULT="hermes_mum"
-DATA_ROOT_DEFAULT="$HOME/multiusermgmt_data"
+LOOP_ROOT=/srv/tanggou-agents/data
 HERMES_DIR_DEFAULT="$HOME/.hermes/hermes-agent"
 BASE_IMAGE="localhost/hermes-agent-base:24.04"   # the agents' image, built on every host (no registry needed)
 # Everyday tools for the agent's terminal; Hermes itself comes from the mounted host install.
@@ -100,7 +102,6 @@ MAX_AGENTS_ARG=""
 HERMES_DIR_ARG=""
 QUOTA_GIB=""
 LOOP_GIB=""
-LOOP_ROOT=/srv/tanggou-agents/data
 QUOTA_HELPER=/usr/local/libexec/tanggou-isolation.py
 
 usage_error() { echo "init.sh: $1 (see ./init.sh --help)" >&2; exit 2; }
@@ -221,11 +222,22 @@ PROBLEM_LINES=()         # each ✗, repeated in the summary
 WARNINGS=0
 ADMIN_STEPS=()           # what an administrator must run when this user cannot use sudo
 PENDING=()               # under --check: what the setup command sets up by itself, as this user
-section() { printf '\n%s== %s ==%s\n' "$B" "$1" "$N"; }
-ok()      { printf '  %s✓%s %s\n' "$G" "$N" "$1"; }
-warn()    { printf '  %s!%s %s\n' "$Y" "$N" "$1"; WARNINGS=$((WARNINGS + 1)); }
-bad()     { printf '  %s✗%s %s\n' "$R" "$N" "$1"; PROBLEMS=$((PROBLEMS + 1)); PROBLEM_LINES+=("$1"); }
-info()    { printf '    %s\n' "$1"; }
+# Do not print empty headings for checks that only found first-run setup work.
+CHECK_HEADING=""
+show_heading() {
+  if [ -n "$CHECK_HEADING" ]; then
+    printf '\n%s== %s ==%s\n' "$B" "$CHECK_HEADING" "$N"
+    CHECK_HEADING=""
+  fi
+}
+section() {
+  CHECK_HEADING="$1"
+  if [ "$CHECK_ONLY" = 0 ] || [ "$1" = Summary ]; then show_heading; fi
+}
+ok()      { show_heading; printf '  %s✓%s %s\n' "$G" "$N" "$1"; }
+warn()    { show_heading; printf '  %s!%s %s\n' "$Y" "$N" "$1"; WARNINGS=$((WARNINGS + 1)); }
+bad()     { show_heading; printf '  %s✗%s %s\n' "$R" "$N" "$1"; PROBLEMS=$((PROBLEMS + 1)); PROBLEM_LINES+=("$1"); }
+info()    { show_heading; printf '    %s\n' "$1"; }
 die()     { printf '\n%s✗ FAILED: %s%s\n' "$R" "$1" "$N" >&2; exit 1; }
 trap 'die "init.sh stopped at line $LINENO: $BASH_COMMAND"' ERR
 
@@ -234,7 +246,7 @@ todo() { info "→ to fix: $1"; }
 
 # Under --check, a missing step the setup command does by itself as this user: not a problem, only
 # listed in the summary as what that command will do.
-pending() { printf '  %s↻%s left for %s: %s\n' "$Y" "$N" "$SETUP_CMD" "$1"; PENDING+=("$1"); }
+pending() { PENDING+=("$1"); }
 
 # Who repairs a root step --check found missing: $1 = the command.
 fix_hint() {
@@ -297,7 +309,7 @@ need_sudo() {
   SUDO_READY=1
 }
 
-env_read() { [ -f "$2" ] && sed -n "s/^$1=//p" "$2" | tail -n1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true; }
+env_read() { [ -f "$2" ] && sed -n "s/^$1=//p" "$2" | tail -n1 | sed -e 's/\r$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true; }
 env_get() { env_read "$1" "$ENV_FILE"; }
 
 # The setup command collects the values Server/.env needs while it checks, and writes them only at the
@@ -331,7 +343,10 @@ env_set() {
 }
 
 ensure_env_file() {
-  if [ ! -f "$ENV_FILE" ]; then cp "$SERVER_DIR/.env.example" "$ENV_FILE"; info "created Server/.env from .env.example"; fi
+  if [ ! -f "$ENV_FILE" ]; then
+    (umask 077; sed 's/\r$//' "$SERVER_DIR/.env.example" > "$ENV_FILE")
+    info "created Server/.env from .env.example"
+  fi
   chmod 600 "$ENV_FILE"
 }
 
@@ -362,8 +377,7 @@ finish() {
   fi
   if [ "$PROBLEMS" -eq 0 ] && [ "${#PENDING[@]}" -gt 0 ]; then
     printf '  %s↻ PENDING%s (%d warning(s))\n' "$Y" "$N" "$WARNINGS"
-    info "Run $SETUP_CMD as $ME next; it sets up these ${#PENDING[@]} item(s) by itself:"
-    for item in "${PENDING[@]}"; do info "- $item"; done
+    info "Run $SETUP_CMD as $ME to complete ${#PENDING[@]} setup item(s)."
     exit 3
   fi
   if [ "$PROBLEMS" -eq 0 ]; then
@@ -380,7 +394,6 @@ finish() {
   [ "$CHECK_ONLY" = 1 ] && printf ' Run %s as %s to fix what it can (see each "→ to fix" line).' "$SETUP_CMD" "$ME"
   printf '\n'
   for line in "${PROBLEM_LINES[@]}"; do info "✗ $line"; done
-  if [ "${#PENDING[@]}" -gt 0 ]; then info "$SETUP_CMD also sets up the ${#PENDING[@]} item(s) marked ↻ above."; fi
   exit 1
 }
 
@@ -426,8 +439,26 @@ step_os() {
   fi
 }
 
+podman_probe() {
+  timeout --kill-after=2s 10s podman "$@"
+}
+
+podman_probe_failed() {
+  case "$2" in
+    124|137)
+      bad "podman $1 timed out after 10s; stopping before further Podman operations"
+      todo "as $ME run: timeout -k 2s 10s podman --log-level=debug info; check for stuck container cleanup processes"
+      finish "Podman unavailable" ;;
+    *) bad "podman $1 failed (exit $2)${3:+: $3}" ;;
+  esac
+}
+
 check_podman_version() {
-  PODMAN_VERSION="$(podman version --format '{{.Client.Version}}' 2>/dev/null || echo 0)"
+  PODMAN_VERSION="$(podman_probe version --format '{{.Client.Version}}' 2>/dev/null)" || {
+    podman_probe_failed version "$?"
+    todo "check that Podman is installed and accessible to $ME"
+    return 0
+  }
   if version_ge "$PODMAN_VERSION" "$MIN_PODMAN"; then ok "Podman $PODMAN_VERSION"; else
     bad "Podman $PODMAN_VERSION; need $MIN_PODMAN or newer"
     todo "missing: the apt step of $SETUP_CMD installs it (uses sudo); too old: an administrator upgrades to Ubuntu 24.04 or newer"
@@ -518,16 +549,23 @@ step_rootless() {
 
 step_podman() {
   section "Rootless Podman and its API socket"
-  if [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)" = true ]; then ok "podman runs rootless"; else
-    bad "podman info failed or is not rootless"
-    todo "run 'podman info' as $ME to see why; missing packages or subuid/subgid are set up by $SETUP_CMD"
-  fi
-  CGM="$(podman info --format '{{.Host.CgroupManager}}' 2>/dev/null || true)"
-  if [ "$CGM" = systemd ]; then
-    ok "cgroup manager: systemd (each container gets its own scope under your user manager)"
+  local details rootless manager
+  info "Checking podman info (10s timeout)…"
+  if details="$(podman_probe info --format '{{.Host.Security.Rootless}} {{.Host.CgroupManager}}')"; then
+    read -r rootless manager <<<"$details"
+    if [ "$rootless" = true ]; then ok "podman runs rootless"; else
+      bad "podman is not running rootless"
+      todo "run this command as $ME without sudo"
+    fi
+    if [ "$manager" = systemd ]; then
+      ok "cgroup manager: systemd (each container gets its own scope under your user manager)"
+    else
+      bad "cgroup manager is '${manager:-unknown}', not systemd: with cgroupfs, containers are not tracked by your user manager"
+      todo "$SETUP_CMD installs dbus-user-session (uses sudo); then $ME logs out and in again over SSH"
+    fi
   else
-    bad "cgroup manager is '${CGM:-unknown}', not systemd: with cgroupfs, containers are not tracked by your user manager"
-    todo "$SETUP_CMD installs dbus-user-session (uses sudo); then $ME logs out and in again over SSH"
+    podman_probe_failed info "$?"
+    todo "check the Podman error above; missing packages or subuid/subgid are set up by $SETUP_CMD"
   fi
 
   SOCKET="$XDG_RUNTIME_DIR/podman/podman.sock"
@@ -609,10 +647,12 @@ build_base_image() {
 }
 
 test_base_image() {
-  podman image exists "$BASE_IMAGE" 2>/dev/null || return 0
   local got
-  got="$(podman run --rm --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges --init \
-           --memory=64m --cpus=0.5 --pids-limit=64 "$BASE_IMAGE" id -u 2>&1 || true)"
+  got="$(podman_probe run --rm --pull=never --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges --init \
+           --memory=64m --cpus=0.5 --pids-limit=64 "$BASE_IMAGE" id -u 2>&1)" || {
+    podman_probe_failed run "$?" "$got"
+    return 0
+  }
   if [ "$got" = "$MY_UID" ]; then ok "test container ran as uid $MY_UID with keep-id and resource limits"; else
     bad "test container failed: $got"
     todo "fix the Podman problems above first; after cgroup delegation, $ME logs out of every session (or reboots) and runs this again"
@@ -622,11 +662,18 @@ test_base_image() {
 # Builds the base image only when it is missing (the setup commands).
 step_base_image() {
   section "Agent base image"
-  if podman image exists "$BASE_IMAGE" 2>/dev/null; then
+  local rc
+  if podman_probe image exists "$BASE_IMAGE"; then
     ok "image present: $BASE_IMAGE (rebuild with ./init.sh --build-base-image)"
   else
+    rc=$?
+    if [ "$rc" != 1 ]; then
+      podman_probe_failed "image exists" "$rc"
+      return 0
+    fi
     fix --root --cmd "$SETUP_CMD (or only this step: ./init.sh --build-base-image)" \
-      "build $BASE_IMAGE on this machine (debootstrap + podman import)" build_base_image && ok "built $BASE_IMAGE" || true
+      "build $BASE_IMAGE on this machine (debootstrap + podman import)" build_base_image || return 0
+    ok "built $BASE_IMAGE"
   fi
   test_base_image
 }
@@ -636,7 +683,7 @@ step_data_root() {
   section "Agent data directory"
   case "$DATA_ROOT" in /*) ;; *) die "the agent data root must be an absolute path: $DATA_ROOT" ;; esac
   if [ "$DATA_ROOT" = "$LOOP_ROOT" ] && ! mountpoint -q "${LOOP_ROOT%/data}"; then
-    bad "loop storage is not mounted; check the image and rerun --enable-loop-quota with its original size"
+    info "$LOOP_ROOT requires the dedicated mount at ${LOOP_ROOT%/data}; no directory will be created on the host filesystem."
     return 0
   fi
   if [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ]; then
@@ -703,7 +750,7 @@ remove_agent_containers() {
     mapfile -t old < <(podman ps -aq --filter label=io.hermes.multiusermgmt.managed=true 2>/dev/null)
     if [ "${#old[@]}" -gt 0 ]; then podman rm -f -t 5 "${old[@]}" >/dev/null && info "removed ${#old[@]} agent container(s) on this host"; fi
   fi
-  root="$(env_value AGENT_DATA_ROOT)"; root="${root:-$DATA_ROOT_DEFAULT}"
+  root="$(env_value AGENT_DATA_ROOT)"; root="${root:-$LOOP_ROOT}"
   info "their data under $root/users/ is no longer used; delete it with: podman unshare rm -rf ${root/#\~/$HOME}/users"
 }
 
@@ -751,8 +798,8 @@ step_venv() {
 # The values Server/.env needs besides the database (step_database collects DATABASE_URL). The setup
 # command only collects them here; step_write_env writes them once every check has passed.
 step_env() {
-  section "Configuration (Server/.env)"
   ENV_PENDING=0
+  section "Configuration (Server/.env)"
   if [ "$CHECK_ONLY" = 0 ]; then
     env_stage_default JWT_SECRET "$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
     env_stage_default MODEL_CONFIG_KEY "$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
@@ -762,12 +809,12 @@ step_env() {
     fi
     env_stage_default HERMES_INSTALL_DIR "$HERMES_DIR"
     [ "$(env_value AGENT_BASE_IMAGE)" = "$BASE_IMAGE" ] || env_stage AGENT_BASE_IMAGE "$BASE_IMAGE"
-    env_stage_default AGENT_DATA_ROOT "$DATA_ROOT_DEFAULT"
+    env_stage_default AGENT_DATA_ROOT "$LOOP_ROOT"
     if [ ! -f "$ENV_FILE" ]; then ok "Server/.env is created from .env.example at the end, once every check passes"
     elif [ "${#ENV_ORDER[@]}" -gt 0 ]; then ok "Server/.env gets ${ENV_ORDER[*]} at the end, once every check passes"
     else ok "Server/.env has the keys, data root, Hermes install and base image"; fi
   elif [ ! -f "$ENV_FILE" ]; then
-    pending "create Server/.env (keys, data root, Hermes install, base image)"; ENV_PENDING=1
+    pending "create Server/.env"; ENV_PENDING=1
   else
     local missing=() key
     for key in JWT_SECRET MODEL_CONFIG_KEY HERMES_INSTALL_DIR AGENT_DATA_ROOT; do [ -n "$(env_get "$key")" ] || missing+=("$key"); done
@@ -1326,11 +1373,10 @@ step_admin() {
 # above (real environment variables override Server/.env), then write them into Server/.env, but only
 # when every check passed. Under --check: only the settings check, once nothing is left for ./init.sh.
 step_write_env() {
-  section "Write Server/.env"
   if [ "$CHECK_ONLY" = 1 ] && [ "$ENV_PENDING$DB_PENDING" != 00 ]; then
-    info "the settings are checked once ./init.sh has written Server/.env and created the database"
     return 0
   fi
+  section "Server settings"
   if [ "$VENV_READY" != 1 ] || ! db_works "$(env_value DATABASE_URL)"; then
     info "the settings are checked once Server/.venv and the database work (see above)"
   elif out="$(
@@ -1599,6 +1645,10 @@ storage_advice() {
   else
     info "Use the same user limit on every host: $SETUP_CMD --enable-loop-quota $size $gib"
     info "This reserves $size GiB for all agents and limits each user to $gib GiB. No changes without confirmation."
+    if [ "$CHECK_ONLY" = 1 ] && [ "$SUDO_STATE" != no ] && [ -z "$DATA_ROOT_ARG" ]; then
+      pending "confirm isolated storage"
+      return 0
+    fi
     if [ "$CHECK_ONLY" = 0 ] && [ "$INTERACTIVE" = 1 ] && [ "$PROBLEMS" = 0 ] && [ -z "$DATA_ROOT_ARG" ]; then
       LOOP_GIB="$size"
       QUOTA_GIB="$gib"
@@ -1622,7 +1672,20 @@ step_quota() {
   section "Host isolation: storage, container limits and network"
   QUOTA_GIB="$(env_value AGENT_PROJECT_QUOTA_GIB)"
   if [ "${QUOTA_GIB:-0}" = 0 ]; then QUOTA_GIB=5; fi
-  valid_gib "$QUOTA_GIB" || die "invalid AGENT_PROJECT_QUOTA_GIB"
+  if ! valid_gib "$QUOTA_GIB"; then
+    bad "invalid AGENT_PROJECT_QUOTA_GIB: expected 1–65536 GiB"
+    return 0
+  fi
+  if [ "$DATA_ROOT" = "$LOOP_ROOT" ] && ! mountpoint -q "${LOOP_ROOT%/data}"; then
+    if findmnt --fstab -n -M "${LOOP_ROOT%/data}" >/dev/null; then
+      bad "configured loop storage is not mounted at ${LOOP_ROOT%/data}; check the image and restore the mount"
+    elif [ -n "$DATA_ROOT_ARG" ]; then
+      bad "$LOOP_ROOT is not mounted; run ./init.sh --enable-loop-quota TOTAL_GiB $QUOTA_GIB --role slave"
+    else
+      storage_advice "$QUOTA_GIB"
+    fi
+    return 0
+  fi
   if ! findmnt -n -t ext4 -O prjquota,noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null; then
     if [ "$DATA_ROOT" = "$LOOP_ROOT" ] || [ -n "$DATA_ROOT_ARG" ]; then
       bad "$DATA_ROOT requires a mounted ext4 filesystem with prjquota,noexec,nosuid,nodev"
@@ -1650,9 +1713,8 @@ quota_settings() {
   [ "${saved:-0}" != 0 ] || saved=5
   QUOTA_GIB="${QUOTA_GIB:-$saved}"
   valid_gib "$QUOTA_GIB" || die "invalid AGENT_PROJECT_QUOTA_GIB: expected 1–65536 GiB"
-  DATA_ROOT="${DATA_ROOT_ARG:-$(env_value AGENT_DATA_ROOT)}"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
-  if [[ "$COMMAND" = enable-loop-quota && ( "$DATA_ROOT" = "$LOOP_ROOT" ||
-        ( "$DATA_ROOT" = "$DATA_ROOT_DEFAULT" && ! -e "$DATA_ROOT" ) ) ]]; then return 0; fi
+  resolve_data_root
+  if [ "$COMMAND" = enable-loop-quota ] && [ "$DATA_ROOT" = "$LOOP_ROOT" ]; then return 0; fi
   [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ] && [ "$(realpath "$DATA_ROOT")" = "$DATA_ROOT" ] ||
     die "run ./init.sh first; AGENT_DATA_ROOT must be an existing absolute directory owned by $ME"
 }
@@ -1673,12 +1735,21 @@ cmd_enable_loop_quota() {
   finish "loop storage ready: $LOOP_GIB GiB, $QUOTA_GIB GiB per user at $DATA_ROOT"
 }
 
+check_storage_service() {
+  local state
+  [ "$ROLE" = master ] && [ -f "$HOME/.config/systemd/user/$UNIT_NAME" ] || return 0
+  state="$(systemctl --user show -p SubState --value "$UNIT_NAME")" ||
+    die "cannot determine $UNIT_NAME state; check systemctl --user status $UNIT_NAME"
+  case "$state" in
+    dead|failed) return 0 ;;
+    auto-restart)
+      if [ "${1:-}" != recheck ]; then warn "$UNIT_NAME is retrying a failed start; quota setup will not manage it"; fi ;;
+    *) die "$UNIT_NAME is ${state:-unknown}; before changing storage run: systemctl --user stop $UNIT_NAME" ;;
+  esac
+}
+
 configure_loop() {
-  local service_state=inactive restart=0
-  if [ "$ROLE" = master ] && [ "$COMMAND" = setup ] &&
-      [ -f "$HOME/.config/systemd/user/$UNIT_NAME" ] && systemctl --user is-active --quiet "$UNIT_NAME"; then
-    die "stop $UNIT_NAME before changing storage during setup"
-  fi
+  check_storage_service
   check_loop_source
   if [ -z "$LOOP_GIB" ]; then
     CURRENT_STEP="inspect loop storage"
@@ -1692,47 +1763,26 @@ configure_loop() {
   info "Mount at /srv/tanggou-agents with prjquota,noexec,nosuid,nodev; back up and update /etc/fstab."
   info "Switch AGENT_DATA_ROOT to $LOOP_ROOT."
   info "No existing partition or image will be formatted."
-  if [ "$ROLE" = master ]; then info "A running management service will briefly stop during cutover."; fi
   [ "$(ask 'Type ENABLE to confirm' no)" = ENABLE ] || die "loop setup cancelled"
   CURRENT_STEP="configure loop storage"
   need_sudo || die "administrator required"
-  if [ "$DATA_ROOT" = "$LOOP_ROOT" ]; then
+  if [ "$DATA_ROOT" = "$LOOP_ROOT" ] && { mountpoint -q "${LOOP_ROOT%/data}" || findmnt --fstab -n -M "${LOOP_ROOT%/data}" >/dev/null; }; then
     sudo test -f /var/lib/tanggou-storage/agents.ext4 || die "configured loop image missing; restore it from backup"
   fi
   sudo apt-get install -y quota nftables e2fsprogs util-linux
   sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" loop "$MY_UID" "$LOOP_GIB" "$QUOTA_GIB"
   sudo systemctl daemon-reload
-  if [ "$ROLE" = master ] && [ -f "$HOME/.config/systemd/user/$UNIT_NAME" ]; then
-    service_state="$(systemctl --user show -p ActiveState --value "$UNIT_NAME")"
-    if [ "$COMMAND" = setup ] && [[ "$service_state" != inactive && "$service_state" != failed ]]; then
-      die "stop $UNIT_NAME before changing storage during setup"
-    fi
-  fi
-  case "$service_state" in
-    active|activating|reloading)
-      # A synchronous stop also cancels a pending Restart=on-failure retry.
-      info "Stopping $UNIT_NAME ($service_state) for storage cutover"
-      systemctl --user stop "$UNIT_NAME"
-      restart=1
-      trap 'systemctl --user start "$UNIT_NAME" || echo "Failed to start $UNIT_NAME" >&2' EXIT ;;
-    inactive|failed) info "Leaving $UNIT_NAME stopped ($service_state)" ;;
-    *) die "unexpected $UNIT_NAME state: $service_state; retry after the service settles" ;;
-  esac
+  check_storage_service recheck
   check_loop_source
   DATA_ROOT="$LOOP_ROOT"
   install_quota
-  if [ "$restart" = 1 ]; then
-    trap - EXIT
-    if ! systemctl --user start "$UNIT_NAME" || ! wait_for_service; then
-      die "Storage configured, but $UNIT_NAME is not healthy. Run: journalctl --user -u $UNIT_NAME -n 50 --no-pager"
-    fi
-  fi
 }
 
 cmd_enable_quota() {
   local device mount options features source persistent
   quota_settings
   [ "$DATA_ROOT" != "$LOOP_ROOT" ] || die "use --enable-loop-quota TOTAL_GiB USER_GiB for the loop image"
+  check_storage_service
   [ "$(findmnt -n -o FSTYPE -T "$DATA_ROOT")" = ext4 ] || die "AGENT_DATA_ROOT requires ext4"
   device="$(findmnt -n -o SOURCE -T "$DATA_ROOT")"
   mount="$(findmnt -n -o TARGET -T "$DATA_ROOT")"
@@ -1767,8 +1817,8 @@ cmd_enable_quota() {
   fi
   [[ ",$options," == *,prjquota,* ]] ||
     die "Schedule a reboot and rerun ./init.sh --enable-quota $QUOTA_GIB; quota is not active yet"
+  check_storage_service recheck
   install_quota
-  if [ "$ROLE" = master ]; then restart_service_if_running "project quota enabled"; fi
   finish "local user quota enabled: $QUOTA_GIB GiB"
 }
 
@@ -1792,6 +1842,12 @@ install_quota() {
   fi
 }
 
+resolve_data_root() {
+  DATA_ROOT="${DATA_ROOT_ARG:-$(env_value AGENT_DATA_ROOT)}"
+  DATA_ROOT="${DATA_ROOT:-$LOOP_ROOT}"
+  DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
+}
+
 cmd_setup_master() {
   info "Master $COMMAND: system dependencies, application settings and service health."
   if [ "$SUDO_STATE" != no ]; then
@@ -1806,7 +1862,7 @@ cmd_setup_master() {
   step_postgres_server
   step_venv
   step_env
-  DATA_ROOT="$(env_value AGENT_DATA_ROOT)"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
+  resolve_data_root
   step_data_root
   step_quota
   step_tls
@@ -1832,7 +1888,7 @@ cmd_setup_slave() {
   step_rootless
   step_podman
   step_base_image
-  DATA_ROOT="${DATA_ROOT_ARG:-$(env_value AGENT_DATA_ROOT)}"; DATA_ROOT="${DATA_ROOT:-$DATA_ROOT_DEFAULT}"; DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
+  resolve_data_root
   step_data_root
   step_quota
   step_sshd

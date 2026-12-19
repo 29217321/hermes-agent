@@ -74,7 +74,7 @@ cd ~/hermes-mum/multiusermgmt
 | `./init.sh --check` | Master（默认 `--role master`） | 检查本机及已登记的 Slave，包括 Hermes 版本 | 不应用修复；可能请求 sudo、运行临时测试容器、连接数据库、SMTP 和 Slave |
 | `./init.sh --check --role slave [--data-root DIR]` | Slave | 检查 Podman、数据目录和 SSH；自定义目录需传入安装时的绝对路径。Hermes 由 Master 检查 | 不应用修复；可能请求 sudo、运行临时测试容器 |
 
-`--check` 汇总及退出码：`READY`（0）检查通过；`PENDING`（3）尚有 ↻ 标记的配置项，按提示运行安装命令；`FAILED`（1）存在错误，优先于待配置项。参数错误返回 2，不进入安装流程。命令和选项不可重复，`--master-key` 与 `--master-key-file` 二选一，`--max-agents` 必须是正整数。
+`--check` 汇总及退出码：`READY`（0）检查通过；`PENDING`（3）尚有安装时可处理的配置项，汇总提示运行安装命令，不逐条列出。首次安装前没有 `Server/.env` 时读取示例配置检查存储，跳过依赖实际配置的校验。`FAILED`（1）存在错误，优先于待配置项。参数错误返回 2，不进入安装流程。命令和选项不可重复，`--master-key` 与 `--master-key-file` 二选一，`--max-agents` 必须是正整数。
 
 `./init.sh` 在 Master 上依次检查和准备：
 
@@ -84,10 +84,10 @@ cd ~/hermes-mum/multiusermgmt
 | 软件包 | 缺少时用 apt 安装：podman、uidmap、slirp4netns、passt、catatonit、dbus-user-session、python3、curl，Master 另装 postgresql、python3-venv、python3-pip、git、openssh-client、acl、openssl（Slave 另装 openssh-server）；并检查 Python ≥ 3.11、Podman ≥ 4.4、PostgreSQL ≥ 13。本服务只用到 PostgreSQL 核心功能（`gen_random_uuid`、advisory lock），不需要 `postgresql-contrib` |
 | Agent 基础镜像 | 在本机构建 `localhost/hermes-agent-base:24.04`（见第 3a 节），不从任何镜像仓库拉取，并写入 `AGENT_BASE_IMAGE` |
 | 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（新增委派后需重新登录，再运行一次脚本） |
-| Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器 |
+| Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器。版本、`info`、镜像存在性和测试容器探测各限时 10 秒，超时后最多再等 2 秒强制结束探测，报告 FAILED 并退出（码 1）。`/_ping` 正常不代表容器操作正常；可用 `timeout -k 2s 10s podman --log-level=debug info` 排查。 |
 | Hermes | 使用宿主机安装模式：`Server/.env` 中的 `HERMES_INSTALL_DIR`，未设置时为 `~/.hermes/hermes-agent`（用 `./init.sh --set-hermes-dir DIR` 改为其他位置），并检查其依赖环境（`installs/<key>/facts.json`）。`init.sh` 不再配置镜像模式 |
 | 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
-| Agent 数据目录 | 创建 `AGENT_DATA_ROOT`（默认 `~/multiusermgmt_data`，权限 700） |
+| Agent 数据目录 | 默认 `AGENT_DATA_ROOT=/srv/tanggou-agents/data`（权限 700）。未挂载时不在系统盘创建该目录；首次 `--check` 提示独立存储配置命令 |
 | HTTPS 证书 | 询问证书（完整证书链）和私钥的位置，默认与 BackendService 相同：`/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem` 和 `privkey.pem`（输入 `off` 则不用 HTTPS）；检查有效期、私钥与证书是否匹配；用 ACL 让服务用户能读取证书，并安装 certbot 续期 hook 保证续期后仍可读取；检查 certbot 是否已定时续期（没有时添加 cron）、`--standalone` 续期所需的 80 端口是否空闲；询问用户访问的地址（默认 `https://<证书域名>/AgentService`）。写入 `TLS_MODE=files`、`TLS_CERT_FILE`、`TLS_KEY_FILE`、`HTTP_PORT=0`、`PUBLIC_BASE_URL`，详见第 5 节 |
 | 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
 | 端口与防火墙 | 服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；在 BackendService 之后（`HOST=127.0.0.1`）时，询问后把 ufw 设为只放行 SSH（端口取自 sshd 和当前 SSH 连接）、80 和 443，拒绝其他入站连接，并删除放行 8080 的旧规则；直接对外提供时，ufw 已启用则放行服务端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行设置 |
@@ -239,7 +239,7 @@ AGENT_BASE_IMAGE=localhost/hermes-agent-base:24.04
 **文件系统映射（每个网页用户一个容器，每个 Agent 一个 profile）：**
 
 ```text
-<AGENT_DATA_ROOT>                                   默认 ~/multiusermgmt_data，权限 700，属于服务用户
+<AGENT_DATA_ROOT>                                   默认 /srv/tanggou-agents/data，权限 700，属于服务用户
 └── users/
     └── <网页用户 ID>/                              一个注册用户一个目录（700）
         └── containers/
@@ -295,7 +295,7 @@ sudo repquota -P /srv/tanggou-agents
 
 重复执行 `./init.sh --enable-loop-quota` 时，通过 sudo 读取已有镜像容量并沿用已配置的用户额度（首次默认 50/5 GiB）。显式指定容量必须与原镜像一致，例如 `./init.sh --enable-loop-quota 40 8` 将 40 GiB 镜像的每用户额度调为 8 GiB，下次确保容器运行时应用，不批量调整正在运行的容器。不会重建已有镜像或自动扩容。启动时挂载失败不会阻止系统启动；恢复镜像并重新挂载后再启动服务。备份时要保证文件系统一致性，不要直接复制使用中的镜像作为唯一备份。
 
-`findmnt --verify` 可能提示镜像是普通文件；对于 Loop 挂载，`0 parse errors, 0 errors` 且仅有该警告不影响安装。服务处于 `active`、`activating`（含自动重试）或 `reloading` 时，脚本先同步停止服务，再切换目录并启动、检查管理端健康接口。原本停止或失败的服务不自动启动。若提示 `Storage configured` 但服务不健康，先用 `journalctl --user -u hermes-mum.service -n 50 --no-pager` 排查，不需要重新格式化。
+`findmnt --verify` 可能提示镜像是普通文件；对于 Loop 挂载，`0 parse errors, 0 errors` 且仅有该警告不影响安装。`--enable-loop-quota` 和 `--enable-quota` 只配置存储、隔离服务和相关配置，不启停或检查 `hermes-mum.service` 的健康接口。Master 上管理服务正在运行时，先执行 `systemctl --user stop hermes-mum.service`。旧服务处于 `auto-restart` 时只提示，不接管重试。首次部署完成配额设置后运行 `./init.sh`，由完整初始化写入管理服务单元并启动。
 
 #### 方式 B：直接使用现有 ext4 分区
 
@@ -462,7 +462,7 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 
    脚本完成以下工作：
    - 安装 Podman 及无 root 所需组件，配置 subuid/subgid、linger 和 cgroup 委派，启用 `podman.socket` 和 `podman-restart.service`，并用与 Agent 相同的选项运行一个测试容器。
-   - 创建数据根目录 `~/multiusermgmt_data`（700）。
+   - 检查独立挂载上的数据根目录 `/srv/tanggou-agents/data`（700）。
    - 确认 sshd 已运行，且允许该用户转发 Unix socket（必要时写入 `/etc/ssh/sshd_config.d/50-hermes-mum.conf`）；ufw 已启用时放行 SSH 端口。
    - 把 Master 的公钥写入 `~/.ssh/authorized_keys`，前面加上 `restrict,port-forwarding,command="/bin/false"`：这把钥匙只能转发，不能登录 shell，也不能执行命令。
 
@@ -470,7 +470,7 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 3. **Master 上**运行 Slave 打印的命令：
 
    ```bash
-   ./init.sh --add-slave node-2 ssh://zhengc@10.0.0.12/run/user/1000/podman/podman.sock --data-root /home/zhengc/multiusermgmt_data
+   ./init.sh --add-slave node-2 ssh://zhengc@10.0.0.12/run/user/1000/podman/podman.sock --data-root /srv/tanggou-agents/data
    ```
 
    脚本依次：
