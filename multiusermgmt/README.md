@@ -88,7 +88,7 @@ cd ~/hermes-mum/multiusermgmt
 | Hermes | 使用宿主机安装模式：`Server/.env` 中的 `HERMES_INSTALL_DIR`，未设置时为 `~/.hermes/hermes-agent`（用 `./init.sh --set-hermes-dir DIR` 改为其他位置），并检查其依赖环境（`installs/<key>/facts.json`）。`init.sh` 不再配置镜像模式 |
 | 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
 | Agent 数据目录 | 默认 `AGENT_DATA_ROOT=/srv/tanggou-agents/data`（权限 700）。未挂载时不在系统盘创建该目录；首次 `--check` 提示独立存储配置命令 |
-| HTTPS 证书 | 询问证书（完整证书链）和私钥的位置，默认与 BackendService 相同：`/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem` 和 `privkey.pem`（输入 `off` 则不用 HTTPS）；检查有效期、私钥与证书是否匹配；用 ACL 让服务用户能读取证书，并安装 certbot 续期 hook 保证续期后仍可读取；检查 certbot 是否已定时续期（没有时添加 cron）、`--standalone` 续期所需的 80 端口是否空闲；询问用户访问的地址（默认 `https://<证书域名>/AgentService`）。写入 `TLS_MODE=files`、`TLS_CERT_FILE`、`TLS_KEY_FILE`、`HTTP_PORT=0`、`PUBLIC_BASE_URL`，详见第 5 节 |
+| HTTPS 证书 | 优先使用 `.env` 指定的路径，否则识别 BackendService 的证书和私钥，最后使用 Let's Encrypt 默认路径。支持 PEM 编码的 `.crt`、`.pem`（输入 `off` 关闭 HTTPS）。检查有效期和密钥匹配，配置读取权限；仅对 Certbot 证书配置续期。默认访问地址使用证书中的域名或 IP，详见第 5 节 |
 | 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
 | 端口与防火墙 | 服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；在 BackendService 之后（`HOST=127.0.0.1`）时，询问后把 ufw 设为只放行 SSH（端口取自 sshd 和当前 SSH 连接）、80 和 443，拒绝其他入站连接，并删除放行 8080 的旧规则；直接对外提供时，ufw 已启用则放行服务端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行设置 |
 | 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和密码（留空则随机生成），创建或更新角色和库，执行 `sql/01_schema.sql` 并检查全部表。已有数据库可选择保留；仅在确认清空并沿用库名时删除库中所有数据及本机智能体容器。首次安装交互设置 Admin 密码 |
@@ -389,7 +389,11 @@ sudo sysctl --system
 
 #### 与 BackendService 共用一份证书（`/AgentService`）
 
-本机的网站后端 BackendService（`backend-service.service`，root 运行，监听 443）使用 certbot 维护的证书 `/etc/letsencrypt/live/cloudtools.ltd/`。本服务作为它的子服务：用户访问 `https://cloudtools.ltd/AgentService/`（首页“网站说明”右上角的“唐狗(TangGou)云端智能体服务”链接），BackendService 去掉 `/AgentService` 前缀后流式转发到本服务的 8080 端口（BackendService 的 `AGENT_SERVICE_UPSTREAM`，默认 `https://127.0.0.1:8080`）。`./init.sh` 询问证书位置（回车即用上述默认值）后写入：
+BackendService（`backend-service.service`，监听 443）去掉 `/AgentService` 前缀后流式转发到本服务的 8080 端口（`AGENT_SERVICE_UPSTREAM` 默认 `https://127.0.0.1:8080`）。`./init.sh` 优先保留 `Server/.env` 中的路径；未指定时读取前置服务的 systemd `Environment=` 中的 `TLS_CERT_FILE` 和 `TLS_KEY_FILE`，对 `%d/文件名` 通过 `LoadCredential=文件名:源路径` 查找持久文件。其他部署方式可手动指定。
+
+例如内网自签名证书 `/etc/backend-service/server.crt` 或 `server.pem` 均可配合 `server.key`。脚本按 PEM 内容检查，私钥单独保存；手动更换后须确保服务用户仍可读。默认网址选用证书 SAN 中第一个非回环、非通配符的域名或 IP，如 `https://10.79.17.47/AgentService`。自签名证书需客户端另行信任。
+
+未检测到前置服务证书时默认使用以下 Let's Encrypt 路径，`fullchain.pem` 配对同目录下的 `privkey.pem`：
 
 ```ini
 PUBLIC_BASE_URL=https://cloudtools.ltd/AgentService   # 带路径：Cookie 路径和登录回跳都加上 /AgentService

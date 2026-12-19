@@ -79,7 +79,7 @@ MASTER_PACKAGES=(postgresql python3-venv python3-pip git openssh-client
 SLAVE_PACKAGES=(openssh-server)                   # the master reaches this host's Podman socket over SSH
 SLAVE_KEY_DEFAULT="$HOME/.ssh/hermes_nodes"       # the master's key for its slaves
 
-# HTTPS: one certificate, kept by certbot, serves the whole server. BackendService (FRONT_UNIT, a root system
+# HTTPS: one shared certificate, optionally managed by certbot. BackendService (FRONT_UNIT, a system
 # service) serves it on 443 and forwards https://<host>/AgentService/... to this service's PORT, which serves the
 # same files (TLS_MODE=files). Port 80 stays free for `certbot renew --standalone`.
 TLS_CERT_DEFAULT="/etc/letsencrypt/live/cloudtools.ltd/fullchain.pem"
@@ -948,31 +948,65 @@ renewal_scheduled() {
   [ "$SUDO_READY" = 1 ] && sudo grep -qsE 'certbot.*renew' /var/spool/cron/crontabs/root
 }
 
+# systemd expands %d to a private directory that disappears when the front service stops.
+front_tls_path() {
+  local variable="$1" path id
+  path="$(systemctl show "$FRONT_UNIT" -p Environment --value |
+    tr ' ' '\n' | sed -n "s/^$variable=//p" | tail -n1)" || return 1
+  if [[ "$path" == "/run/credentials/$FRONT_UNIT/"* ]]; then
+    id="${path##*/}"
+    path="$(systemctl cat "$FRONT_UNIT" | awk -v id="$id" '
+      /^LoadCredential=$/ { path="" }
+      index($0, "LoadCredential=" id ":") == 1 { path=substr($0, length("LoadCredential=" id ":")+1) }
+      END { print path }')" || return 1
+  fi
+  [[ "$path" =~ ^/[a-zA-Z0-9_./+-]+$ ]] || return 1
+  printf '%s' "$path"
+}
+
+tls_key_default() {
+  case "$1" in
+    */fullchain.pem|/etc/letsencrypt/live/*/cert.pem) printf '%s/privkey.pem' "$(dirname "$1")" ;;
+    *.pem|*.crt) printf '%s.key' "${1%.*}" ;;
+    *) printf '%s/privkey.pem' "$(dirname "$1")" ;;
+  esac
+}
+
 # HTTPS with the server's shared certificate: asks where it is (default: BackendService's), checks it, lets this
 # user read it, keeps that working across certbot renewals and makes sure renewals are scheduled. Collects
 # TLS_MODE=files, TLS_CERT_FILE, TLS_KEY_FILE, HTTP_PORT=0 and PUBLIC_BASE_URL for Server/.env.
 step_tls() {
   section "HTTPS certificate (shared with BackendService)"
-  local mode cert key answer certbot_dir=0 front=0 names="" end hook lineage conf auth holder certbot_bin candidate port url domain
+  local mode cert key answer certbot_dir=0 front=0 names="" end hook lineage conf auth holder certbot_bin candidate port url domain san
+  local -a addresses
   mode="$(env_value TLS_MODE)"; cert="$(env_value TLS_CERT_FILE)"; key="$(env_value TLS_KEY_FILE)"
   if [ "$mode" = acme ]; then ok "TLS_MODE=acme: the service obtains and renews its own certificate (tls.py)"; return 0; fi
-  if [ "$CHECK_ONLY" = 1 ] && [ "$mode" != files ]; then
-    info "HTTPS is off (TLS_MODE=${mode:-off}); ./init.sh asks for the certificate (default $TLS_CERT_DEFAULT)"
-    return 0
+  if [ "$CHECK_ONLY" = 1 ] && [ "$mode" = files ] && { [ -z "$cert" ] || [ -z "$key" ]; }; then
+    bad "TLS_MODE=files requires TLS_CERT_FILE and TLS_KEY_FILE in Server/.env"; return 0
   fi
   if systemctl cat "$FRONT_UNIT" >/dev/null 2>&1; then front=1; fi
+  if [ -z "$cert" ] && [ "$front" = 1 ] && cert="$(front_tls_path TLS_CERT_FILE)"; then
+    if [ -z "$key" ]; then key="$(front_tls_path TLS_KEY_FILE || tls_key_default "$cert")"; fi
+  fi
+  cert="${cert:-$TLS_CERT_DEFAULT}"
+  if [ "$CHECK_ONLY" = 1 ] && [ "$mode" != files ]; then
+    info "HTTPS is off (TLS_MODE=${mode:-off}); setup defaults to $cert and ${key:-$(tls_key_default "$cert")}"
+    return 0
+  fi
   if [ "$CHECK_ONLY" = 0 ]; then
-    [ -n "$cert" ] || cert="$TLS_CERT_DEFAULT"
-    answer="$(ask "HTTPS certificate, full chain (BackendService serves the same one; 'off' = plain HTTP)" "$cert")"
+    answer="$(ask "HTTPS certificate or full chain (PEM content, .crt or .pem; 'off' = plain HTTP)" "$cert")"
     if [ "$answer" = off ]; then
       [ "$mode" = off ] || env_stage TLS_MODE off
       ok "HTTPS off: the service speaks plain HTTP"; return 0
     fi
     [ "$answer" = "$cert" ] || key=""
     cert="$answer"
-    key="$(ask "Its private key" "${key:-$(dirname "$cert")/privkey.pem}")"
+    key="$(ask "Its private key" "${key:-$(tls_key_default "$cert")}")"
   fi
-  [ -n "$key" ] || key="$(dirname "$cert")/privkey.pem"
+  [ -n "$key" ] || key="$(tls_key_default "$cert")"
+  if [[ ! "$cert" =~ ^/[a-zA-Z0-9_./+-]+$ || ! "$key" =~ ^/[a-zA-Z0-9_./+-]+$ ]]; then
+    bad "use absolute certificate and key paths without spaces or shell metacharacters"; return 0
+  fi
   case "$cert" in /etc/letsencrypt/live/*) certbot_dir=1 ;; esac
 
   # /etc/letsencrypt/live and archive are root-only until this user has been granted access.
@@ -990,18 +1024,29 @@ step_tls() {
     todo "$ME runs ./init.sh again and enters the right paths (certbot keeps them in /etc/letsencrypt/live/<domain>/), or 'off'"
     return 0
   fi
-  end="$(tls_root openssl x509 -in "$cert" -noout -enddate 2>/dev/null | cut -d= -f2 || true)"
+  end="$(tls_root openssl x509 -inform PEM -in "$cert" -noout -enddate 2>/dev/null | cut -d= -f2 || true)"
   if [ -z "$end" ]; then
-    bad "$cert is not a PEM certificate"; todo "$ME runs ./init.sh again and enters the full chain (fullchain.pem)"; return 0
+    bad "$cert is not a PEM certificate"; todo "provide a PEM-encoded certificate or full chain (.crt or .pem)"; return 0
   fi
-  names="$(tls_root openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null | grep -o 'DNS:[^,]*' | cut -d: -f2 | tr '\n' ' ' || true)"
-  names="${names% }"; domain="${names%% *}"
+  san="$(tls_root openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null || true)"
+  names="$(tr ',' '\n' <<<"$san" | sed -nE 's/^[[:space:]]*(DNS:|IP Address:)//p' | paste -sd ' ' -)"
+  domain=""
+  read -r -a addresses <<<"$names"
+  for candidate in "${addresses[@]}"; do
+    case "$candidate" in localhost|127.*|::1|0:0:0:0:0:0:0:1|*'*'*) continue ;; esac
+    if [[ "$candidate" == *:* ]]; then domain="[$candidate]"; else domain="$candidate"; fi
+    break
+  done
+  if [ -z "$domain" ]; then
+    warn "no public DNS name or IP in the certificate; specify the public URL explicitly"
+    domain=localhost
+  fi
   if ! tls_root openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
     bad "the certificate for ${names:-?} expired on $end"
-    todo "an administrator renews it: sudo certbot renew (port 80 must be free for --standalone), then runs ./init.sh again"
+    todo "renew the certificate with its issuer, then run ./init.sh again"
   elif ! tls_root openssl x509 -in "$cert" -noout -checkend $((14 * 86400)) >/dev/null 2>&1; then
     warn "the certificate for ${names:-?} expires soon: $end"
-    todo "an administrator checks the renewal: sudo certbot renew --dry-run"
+    todo "check renewal with the issuer before $end"
   else
     ok "certificate for ${names:-?}, valid until $end"
   fi
@@ -1032,7 +1077,7 @@ step_tls() {
       && ok "$ME may read the certificate and key" || true
   fi
   if [ "$certbot_dir" = 0 ]; then
-    warn "not a certbot certificate: whoever renews $cert must keep it readable by $ME (sudo setfacl -m u:$ME:r <file>)"
+    info "Manual renewal: keep the replacement certificate and key readable by $ME."
   else
     lineage="$(basename "$(dirname "$cert")")"
     conf="$(tls_root cat "/etc/letsencrypt/renewal/$lineage.conf" 2>/dev/null || true)"
@@ -1086,7 +1131,7 @@ step_tls() {
       if [ "$front" = 1 ]; then url="https://$domain$FRONT_PREFIX"; else url="https://$domain:$port"; fi
     fi
     while :; do
-      url="$(ask "Public URL users open (via BackendService: https://<domain>$FRONT_PREFIX)" "$url")"; url="${url%/}"
+      url="$(ask "Public URL users open (via BackendService: https://<domain-or-IP>$FRONT_PREFIX)" "$url")"; url="${url%/}"
       [[ "$url" == https://?* ]] && break
       info "it must start with https://"; [ "$INTERACTIVE" = 1 ] || die "invalid PUBLIC_BASE_URL $url"
     done
@@ -1100,7 +1145,7 @@ step_tls() {
     ok "HTTPS on port ${port:-443} with $cert; users open $(env_value PUBLIC_BASE_URL)/"
   fi
   if systemctl is-active --quiet "$FRONT_UNIT" 2>/dev/null; then
-    ok "BackendService ($FRONT_UNIT) serves 443 with the same certificate and forwards $FRONT_PREFIX/ to port ${port:-8080}"
+    ok "BackendService ($FRONT_UNIT) is active; expected upstream for $FRONT_PREFIX/ is port ${port:-8080}"
   elif [ "$front" = 1 ]; then
     warn "$FRONT_UNIT is installed but not running: https://<domain>$FRONT_PREFIX/ does not reach this service"
     todo "an administrator starts it: sudo systemctl start $FRONT_UNIT"
