@@ -416,9 +416,9 @@ step_user() {
   [ "$(id -u)" -ne 0 ] || die "请使用普通服务用户运行 init.sh，不要使用 root 或 sudo 启动脚本"
   ME="$(id -un)"
   MY_UID="$(id -u)"
-  # systemctl --user needs these; a `sudo -iu`/`su` shell does not set them.
-  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}"
-  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+  # Always target the service user's systemd bus, not an inherited desktop or su session.
+  export XDG_RUNTIME_DIR="/run/user/$MY_UID"
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
   if [ "$COMMAND" = restart-service ]; then return 0; fi
   section "运行用户与权限"
   ok "当前用户：$ME（UID $MY_UID），容器和服务将以此身份运行"
@@ -508,6 +508,40 @@ step_packages() {
   fi
 }
 
+check_user_manager() {
+  local unit="user@$MY_UID.service" state error
+  USER_MANAGER=0
+  state="$(systemctl is-active "$unit" 2>/dev/null || true)"
+  if [[ "$state" == inactive || "$state" == failed ]]; then
+    start_user_manager() { need_sudo && sudo systemctl start "$unit"; }
+    if ! fix --root "启动用户级 systemd 管理器：systemctl start $unit" start_user_manager; then
+      todo "请检查 systemctl status $unit 和 sudo journalctl -b -u $unit --no-pager"
+      return 0
+    fi
+  fi
+
+  if [ "$CHECK_ONLY" = 0 ]; then
+    for _ in {1..10}; do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.5; done
+  fi
+  if error="$(timeout -k 2s 5s systemctl --user show -p Version --value 2>&1)"; then
+    USER_MANAGER=1
+    ok "用户级 systemd 管理器可用（$unit，$XDG_RUNTIME_DIR/bus）"
+    return 0
+  fi
+  state="$(systemctl is-active "$unit" 2>/dev/null || true)"
+  bad "无法连接用户级 systemd：$unit 状态 ${state:-未知}，$XDG_RUNTIME_DIR/bus：${error:-查询超时}"
+  todo "请检查 systemctl status $unit 和 sudo journalctl -b -u $unit --no-pager"
+  if [ "$state" = active ] && [ ! -S "$XDG_RUNTIME_DIR/bus" ]; then
+    todo "用户管理器在运行，但缺少会话总线。请检查 dbus-user-session；若刚安装，请在维护窗口重启主机后再运行 $SETUP_CMD"
+  else
+    todo "请直接以 $ME 身份通过 SSH 登录，运行 systemctl --user show -p Version 确认连接"
+  fi
+}
+
+has_required_controllers() {
+  [[ " $1 " == *" cpu "* && " $1 " == *" memory "* && " $1 " == *" pids "* ]]
+}
+
 step_rootless() {
   section "非特权容器用户配置"
   subid_ok() { awk -F: -v u="$ME" -v id="$MY_UID" -v n="$SUBID_COUNT" '($1==u || $1==id) && $3>=n {f=1} END{exit !f}' "$1"; }
@@ -532,35 +566,54 @@ step_rootless() {
     fix --root "loginctl enable-linger $ME" enable_linger && ok "已启用 linger" || true
   fi
 
-  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.5; done
-  if systemctl --user show-environment >/dev/null 2>&1; then
-    ok "用户级 systemd 管理器可用（$XDG_RUNTIME_DIR）"
-    USER_MANAGER=1
-  else
-    bad "无法连接用户级 systemd 管理器：$XDG_RUNTIME_DIR/bus"
-    todo "请直接以 $ME 身份通过 SSH 登录，不要用 su 或 sudo -iu；刚启用 linger 时请重新登录"
-    USER_MANAGER=0
+  check_user_manager
+  if [ "$USER_MANAGER" != 1 ]; then
+    info "↻ 未检查 cgroup 委派：请先恢复用户级 systemd"
+    return 0
   fi
-
-  CTRL_FILE="/sys/fs/cgroup/user.slice/user-$MY_UID.slice/user@$MY_UID.service/cgroup.controllers"
-  controllers="$(cat "$CTRL_FILE" 2>/dev/null || true)"
-  if [[ " $controllers " == *" cpu "* && " $controllers " == *" memory "* && " $controllers " == *" pids "* ]]; then
+  local ctrl_file="/sys/fs/cgroup/user.slice/user-$MY_UID.slice/user@$MY_UID.service/cgroup.controllers"
+  local controllers configured
+  if ! controllers="$(cat "$ctrl_file" 2>/dev/null)"; then
+    bad "无法读取 cgroup 控制器：$ctrl_file"
+    todo "请检查 cgroup v2 和 systemctl show user@$MY_UID.service -p ControlGroup"
+    return 0
+  fi
+  if has_required_controllers "$controllers"; then
     ok "已向当前用户委派 cgroup 控制器：$controllers"
   else
     delegate() {
       need_sudo || return 1
-      sudo mkdir -p /etc/systemd/system/user@.service.d
-      printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf >/dev/null
+      sudo mkdir -p /etc/systemd/system/user@.service.d || return 1
+      printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf >/dev/null || return 1
       sudo systemctl daemon-reload
     }
-    if fix --root "将 cpu、memory、pids 控制器委派给用户级 systemd" delegate; then
-      warn "委派将在用户管理器重启后生效。请退出所有会话或重启主机，再运行 ./init.sh；此前无法应用 CPU 和内存限制。"
+    if ! configured="$(systemctl show "user@$MY_UID.service" -p DelegateControllers --value)"; then
+      bad "无法查询 user@$MY_UID.service 的 cgroup 委派配置，未修改配置"
+      return 0
     fi
+    if ! has_required_controllers "$configured"; then
+      fix --root "将 cpu、memory、pids 控制器委派给用户级 systemd" delegate || return 0
+      if ! controllers="$(cat "$ctrl_file")"; then
+        bad "重新加载配置后无法读取 cgroup 控制器：$ctrl_file"
+        return 0
+      fi
+      if has_required_controllers "$controllers"; then
+        ok "已向当前用户委派 cgroup 控制器：$controllers"
+        return 0
+      fi
+    fi
+    bad "cgroup 委派尚未生效：需要 cpu、memory、pids，当前为 ${controllers:-无}"
+    todo "启用 linger 后重新登录不会重启用户管理器。请在维护窗口重启主机，再运行 $SETUP_CMD；若仍缺少控制器，请检查 /sys/fs/cgroup/cgroup.controllers"
   fi
 }
 
 step_podman() {
   section "非特权 Podman 与 API 套接字"
+  PODMAN_API_READY=0
+  if [ "$USER_MANAGER" != 1 ]; then
+    info "↻ 未检查 Podman 运行环境和 API：用户级 systemd 不可用，无法管理 podman.socket。请先解决上方问题。"
+    return 0
+  fi
   local details rootless manager
   info "正在执行 podman info（超时 10 秒）…"
   if details="$(podman_probe info --format '{{.Host.Security.Rootless}} {{.Host.CgroupManager}}')"; then
@@ -573,7 +626,7 @@ step_podman() {
       ok "cgroup 管理器为 systemd，每个容器使用独立的用户级作用域"
     else
       bad "cgroup 管理器为 ${manager:-未知}，不是 systemd，用户级管理器无法跟踪容器"
-      todo "运行 $SETUP_CMD 安装 dbus-user-session（需要 sudo），再以 $ME 身份重新登录 SSH"
+      todo "请检查 dbus-user-session 和用户级 systemd；若刚安装会话总线，请在维护窗口重启主机再运行 $SETUP_CMD"
     fi
   else
     podman_probe_failed info "$?"
@@ -582,21 +635,20 @@ step_podman() {
 
   SOCKET="$XDG_RUNTIME_DIR/podman/podman.sock"
   SOCKET_PENDING=0
-  if [ "$USER_MANAGER" = 1 ]; then
-    if systemctl --user is-enabled podman.socket >/dev/null 2>&1 && systemctl --user is-active podman.socket >/dev/null 2>&1; then
-      ok "podman.socket 已启用并正在监听"
-    elif fix "systemctl --user enable --now podman.socket" systemctl --user enable --now podman.socket; then
-      ok "已启用 podman.socket"
-    elif [ "$CHECK_ONLY" = 1 ]; then
-      SOCKET_PENDING=1
-    fi
-    if systemctl --user is-enabled podman-restart.service >/dev/null 2>&1; then
-      ok "已启用 podman-restart.service，开机自动启动 restart=always 的容器"
-    else
-      fix "systemctl --user enable podman-restart.service" systemctl --user enable podman-restart.service && ok "已启用 podman-restart.service" || true
-    fi
+  if systemctl --user is-enabled podman.socket >/dev/null 2>&1 && systemctl --user is-active podman.socket >/dev/null 2>&1; then
+    ok "podman.socket 已启用并正在监听"
+  elif fix "systemctl --user enable --now podman.socket" systemctl --user enable --now podman.socket; then
+    ok "已启用 podman.socket"
+  elif [ "$CHECK_ONLY" = 1 ]; then
+    SOCKET_PENDING=1
+  fi
+  if systemctl --user is-enabled podman-restart.service >/dev/null 2>&1; then
+    ok "已启用 podman-restart.service，开机自动启动 restart=always 的容器"
+  else
+    fix "systemctl --user enable podman-restart.service" systemctl --user enable podman-restart.service && ok "已启用 podman-restart.service" || true
   fi
   if [ -S "$SOCKET" ] && [ "$(curl -s --max-time 10 --unix-socket "$SOCKET" http://d/_ping 2>/dev/null)" = OK ]; then
+    PODMAN_API_READY=1
     ok "Podman API 响应正常：unix://$SOCKET"
   elif [ "$SOCKET_PENDING" = 1 ]; then
     info "↻ 待启用 podman.socket 后检查 Podman API：unix://$SOCKET"
@@ -674,6 +726,10 @@ test_base_image() {
 # Builds the base image only when it is missing (the setup commands).
 step_base_image() {
   section "智能体基础镜像"
+  if [ "$USER_MANAGER" != 1 ]; then
+    info "↻ 未检查基础镜像：请先恢复用户级 systemd"
+    return 0
+  fi
   local rc
   if podman_probe image exists "$BASE_IMAGE"; then
     ok "镜像已存在：$BASE_IMAGE（可运行 ./init.sh --build-base-image 重建）"
@@ -1444,6 +1500,10 @@ step_bootstrap() {
   fi
   if [ "$module" = policy_setup ] && [ "$ENV_READY" != 1 ]; then
     info "↻ 未检查${label}：请先完成 Server/.env 配置"
+    return 0
+  fi
+  if [ "$module" = policy_setup ] && [ "$PODMAN_API_READY" != 1 ]; then
+    info "↻ 未检查${label}：请先恢复用户级 systemd 和 Podman API"
     return 0
   fi
   if [ "$CHECK_ONLY" = 1 ]; then args+=(--check); fi
@@ -2270,6 +2330,7 @@ cmd_setup_slave() {
   step_packages
   step_rootless
   step_podman
+  require_setup_ready
   step_base_image
   resolve_data_root
   step_data_root

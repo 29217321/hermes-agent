@@ -93,7 +93,7 @@ cd ~/hermes-mum/multiusermgmt
 | 系统 | Ubuntu 24.04 及以上、systemd 为 1 号进程且版本 ≥ 249、cgroup v2 |
 | 软件包 | 缺少时用 apt 安装：podman、uidmap、slirp4netns、passt、catatonit、dbus-user-session、python3、curl，Master 另装 postgresql、python3-venv、python3-pip、git、openssh-client、acl、openssl（Slave 另装 openssh-server）；并检查 Python ≥ 3.11、Podman ≥ 4.4、PostgreSQL ≥ 13。本服务只用到 PostgreSQL 核心功能（`gen_random_uuid`、advisory lock），不需要 `postgresql-contrib` |
 | Agent 基础镜像 | 在本机构建 `localhost/hermes-agent-base:24.04`（见第 3a 节），不从任何镜像仓库拉取，并写入 `AGENT_BASE_IMAGE` |
-| 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（新增委派后需重新登录，再运行一次脚本） |
+| 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（以当前生效的控制器为准，见第 3 节） |
 | Podman | 无 root 模式、cgroup 管理器为 systemd、启用 `podman.socket` 和 `podman-restart.service`、API socket 响应 `/_ping`；用与 Agent 相同的选项（keep-id、资源限制）运行一个测试容器。版本、`info`、镜像存在性和测试容器探测各限时 10 秒，超时后最多再等 2 秒强制结束探测，报告失败并退出（码 1）。`/_ping` 正常不代表容器操作正常；可用 `timeout -k 2s 10s podman --log-level=debug info` 排查。 |
 | Hermes | 使用宿主机安装模式：`Server/.env` 中的 `HERMES_INSTALL_DIR`，未设置时为 `~/.hermes/hermes-agent`（用 `./init.sh --set-hermes-dir DIR` 改为其他位置），并检查其依赖环境（`installs/<key>/facts.json`）。`init.sh` 不再配置镜像模式 |
 | 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
@@ -178,10 +178,13 @@ sudo loginctl enable-linger hermesmgmt         # 未登录时也保留该用户�
 
 sudo -iu hermesmgmt
 export XDG_RUNTIME_DIR=/run/user/$(id -u)       # 通过 sudo 切换的用户没有这个变量，systemctl --user 需要它
+export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 systemctl --user enable --now podman.socket     # 后端通过这个 socket 管理容器
 systemctl --user enable podman-restart.service  # 主机重启后，自动拉起 restart=always 的容器
 podman run --rm localhost/hermes-agent-base:24.04 echo ok   # 基础镜像由 init.sh 在本机构建（见第 3a 节）；确认无 root 容器能正常运行
 ```
+
+**用户级 systemd 连接失败：** `linger=yes` 只说明已启用常驻，不代表用户管理器和 D-Bus 已就绪。脚本使用当前服务用户的 `/run/user/<UID>/bus`；正常安装时会尝试启动未运行或失败的 `user@<UID>.service`，`--check` 不启动服务。若连接失败，跳过依赖它的 Podman 套接字和镜像检查。先用 `systemctl status user@$(id -u).service`、`sudo journalctl -b -u user@$(id -u).service --no-pager` 排查，再用 `systemctl --user show -p Version` 验证。若刚安装 `dbus-user-session` 但总线仍不存在，请在维护窗口重启主机后重跑初始化。启用 linger 后，退出 SSH 再登录并不会重启已有用户管理器。
 
 **检查 CPU 限制能否生效：** 每个 Agent 容器都设置了 CPU、内存和进程数上限。无 root 容器要使用这些限制，systemd 必须把对应的 cgroup 控制器委派给该用户。运行：
 
@@ -189,7 +192,7 @@ podman run --rm localhost/hermes-agent-base:24.04 echo ok   # 基础镜像由 in
 cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
 ```
 
-如果输出中没有 `cpu`，用有 sudo 权限的账户执行以下命令，然后重新登录 `hermesmgmt`：
+若文件可读但缺少 `cpu`、`memory` 或 `pids`，先用 `systemctl show user@$(id -u).service -p DelegateControllers` 核对已配置的委派。仅在配置缺失时执行以下命令。配置已写入但尚未生效时，请安排维护窗口重启主机并重跑初始化。脚本不会自动重启已有用户管理器，以免中断该用户的服务及容器。
 
 ```bash
 sudo mkdir -p /etc/systemd/system/user@.service.d
@@ -223,7 +226,7 @@ sudo systemctl daemon-reload
 - **linger 正是为此需要：** 开启 linger 后，用户的 systemd 实例在开机时启动，退出登录后也不停止，它下面的 socket、后端服务和所有容器 scope 都保留。没有 linger，最后一个 SSH 会话退出时，这些都会被结束。
 - **systemd 中的位置：** Podman 使用 systemd cgroup 管理器时，conmon 和容器各自放在服务用户 systemd 实例下的 `libpod-conmon-<id>.scope` 和 `libpod-<id>.scope` 中。
 - **重启策略：** 容器创建时设为 `restart=always`，进程退出后由 `conmon` 重新拉起。主机重启后，由 `podman-restart.service` 启动这些容器，因此必须启用它。已暂停的 Agent 例外，见“暂停与删除”。
-- **自检：** `loginctl show-user $USER -p Linger`（应为 `yes`）；`podman info --format '{{.Host.CgroupManager}}'`（应为 `systemd`，否则检查 `dbus-user-session` 是否安装，并重新登录）；`systemctl --user list-units 'libpod-*'` 可以看到每个容器的 scope。
+- **自检：** `loginctl show-user $USER -p Linger`（应为 `yes`）；`podman info --format '{{.Host.CgroupManager}}'`（应为 `systemd`，否则检查 `dbus-user-session` 和用户级 systemd）；`systemctl --user list-units 'libpod-*'` 可以看到每个容器的 scope。
 
 **Hermes 从哪里来（两种模式）：** 后端支持两种模式，`init.sh` 只配置宿主机安装模式（写入 `HERMES_INSTALL_DIR`，镜像在本机构建）；镜像模式仅在手动删除 `HERMES_INSTALL_DIR` 时使用。
 
