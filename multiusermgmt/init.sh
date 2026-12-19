@@ -23,7 +23,9 @@ usage() {
 
 存储与隔离（每台主机分别配置）
   默认数据目录：/srv/tanggou-agents/data，必须使用受保护的独立挂载点。
-  操作前请停止正在运行的 hermes-mum.service 和 management-console.service。配额命令不会启动服务。
+  执行配额命令前请停止正在运行的 hermes-mum.service 和 management-console.service。
+  两个配额命令都会安装并启用系统级 tanggou-isolation.socket 和 tanggou-isolation.service，
+  只重启隔离单元，不启动网站服务。普通初始化按需安装隔离组件，--check 只检查。
   --enable-loop-quota [TOTAL_GiB [USER_GiB]] [--role slave]
       预留受保护的 ext4 镜像并切换数据目录，省略容量时沿用现有值（首次默认总计 50 GiB，每用户 5 GiB）。
       更新 fstab 和应用配置，不重新分区，不迁移数据。
@@ -1961,8 +1963,20 @@ isolation_ready() {
     python3 -I "$SERVER_DIR/isolation_client.py" "$DATA_ROOT" "$QUOTA_GIB"
 }
 
+isolation_files() {
+  info "系统级隔离组件：/etc/systemd/system/tanggou-isolation.service 和 tanggou-isolation.socket"
+  info "运行程序：$QUOTA_HELPER（来自 Server/isolation.py，以 root 身份运行）"
+  info "主机策略：/etc/tanggou-quota.json（数据目录、目录 inode、服务用户 UID、每用户配额）"
+}
+
 step_quota() {
   section "主机隔离：存储、容器资源和网络"
+  isolation_files
+  if [ "$CHECK_ONLY" = 1 ]; then
+    info "仅检查隔离状态，不安装组件或重启服务。"
+  else
+    info "存储就绪后按需安装隔离组件；检查通过则沿用，不重启。"
+  fi
   QUOTA_GIB="$(env_value AGENT_PROJECT_QUOTA_GIB)"
   if [ "${QUOTA_GIB:-0}" = 0 ]; then QUOTA_GIB=5; fi
   if ! valid_gib "$QUOTA_GIB"; then
@@ -2024,6 +2038,7 @@ check_loop_source() {
 
 cmd_enable_loop_quota() {
   quota_settings
+  isolation_files
   configure_loop
   finish "回环存储已就绪：$DATA_ROOT，总容量 $LOOP_GIB GiB，每用户 $QUOTA_GIB GiB"
 }
@@ -2058,6 +2073,7 @@ configure_loop() {
   info "将在 /var/lib/tanggou-storage/agents.ext4 预留 $LOOP_GIB GiB，每用户配额 $QUOTA_GIB GiB。"
   info "将以 prjquota,noexec,nosuid,nodev 挂载到 /srv/tanggou-agents，备份并更新 /etc/fstab。"
   info "将 AGENT_DATA_ROOT 切换到 $LOOP_ROOT。"
+  info "挂载成功后将安装隔离程序、写入主机策略和系统单元，启用并重启隔离套接字和服务。"
   info "不会格式化已有分区或镜像。"
   [ "$(ask '请输入 ENABLE 确认，回车取消' 取消)" = ENABLE ] || die "已取消回环存储配置"
   CURRENT_STEP="配置回环存储"
@@ -2077,6 +2093,8 @@ configure_loop() {
 cmd_enable_quota() {
   local device mount options features source persistent
   quota_settings
+  isolation_files
+  info "配额挂载就绪后将安装隔离程序、写入主机策略和系统单元，启用并重启隔离套接字和服务。"
   [ "$DATA_ROOT" != "$LOOP_ROOT" ] || die "回环镜像请使用 --enable-loop-quota TOTAL_GiB USER_GiB"
   check_storage_service
   [ "$(findmnt -n -o FSTYPE -T "$DATA_ROOT")" = ext4 ] || die "AGENT_DATA_ROOT 需要 ext4 文件系统"
@@ -2121,13 +2139,16 @@ cmd_enable_quota() {
 install_quota() {
   findmnt -n -t ext4 -O prjquota,noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null ||
     die "请使用启用 prjquota,noexec,nosuid,nodev 的独立 ext4 数据挂载点，禁止应用到根分区"
+  info "正在安装主机隔离组件：数据目录 $DATA_ROOT，每用户 $QUOTA_GIB GiB。"
   sudo install -d -o root -g root -m 700 /var/lib/tanggou-projects
   sudo install -D -o root -g root -m 644 "$SERVER_DIR/isolation.py" "$QUOTA_HELPER"
   sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" policy "$DATA_ROOT" "$MY_UID" "$QUOTA_GIB"
+  info "正在重新加载 systemd，启用并重启 tanggou-isolation.socket 和 tanggou-isolation.service。"
   sudo systemctl daemon-reload
   sudo systemctl enable tanggou-isolation.socket tanggou-isolation.service
   sudo systemctl restart tanggou-isolation.socket tanggou-isolation.service
   isolation_ready || die "主机隔离检查失败，请运行 sudo journalctl -u tanggou-isolation.service -n 50"
+  ok "主机隔离组件已安装，隔离服务和配额策略检查通过"
   if [ "$COMMAND" = setup ] && [ "$ROLE" = master ]; then
     env_stage AGENT_PROJECT_QUOTA_GIB "$QUOTA_GIB"
     env_stage AGENT_DATA_ROOT "$DATA_ROOT"

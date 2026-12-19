@@ -201,7 +201,7 @@ sudo systemctl daemon-reload
 
 第一个和后续智能体均新建独立 profile（`--no-credentials`，不克隆），路径为 `/opt/data/profiles/agent-<ID 前 12 位>/`。平台合并 `platform_defaults`、`agents.selected_model_id` 和 `agent_settings`，写入该 profile 的 `config.yaml`（行为及模型别名）、`.env`（受限转发凭据）和 `SOUL.md`（身份）。`agent_connectors` 单独同步到 `connectors.json`，不计入模型配置同步状态。
 
-1. 交互窗口拒绝 Hermes 的 `/` 命令（`/config`、`/model`、`/mcp`、`/skills` 等）和 `!` shell 模式，编辑器打不开（见第“交互窗口”一节）；有模型才能打开，所以不会进入设置向导。
+1. 网页原生 Console 将有输入权的窗口发送的内容直接交给 Hermes CLI，不过滤 `/` 命令或 `!` 模式。容器内的 Profile `config.yaml` 可由具备写权限的进程修改；禁用默认编辑器不等于文件只读。直接修改不会回写平台数据库。
 2. 网页配置 API 限制可修改的参数。Hermes 文件工具禁止写入 `.env`，但 `config.yaml` 不在同一写入禁止列表中。
 3. 每次实际启动控制台程序前重新同步数据库管理的字段；重新连接已有进程不等于重新启动。
 
@@ -335,7 +335,9 @@ sudo repquota -P /srv/tanggou-agents
 
 #### 两种方式共用的配额与隔离检查
 
-安装器启用系统级 `tanggou-isolation.socket` 和 `tanggou-isolation.service`，通过仅服务用户可访问的 Unix socket 验证配置。Web 服务不需要 sudo。`/etc/tanggou-quota.json` 保存管理员确认的目录、UID 和大小；`/var/lib/tanggou-projects/` 持久保存用户和项目号的对应关系，应随数据备份。
+主机和从机分别安装隔离组件。`--enable-loop-quota` 完成回环挂载后、`--enable-quota` 确认独立 ext4 挂载和配额生效后，都会调用 `install_quota`。普通初始化在存储就绪但隔离未就绪时也会安装；检查通过时沿用现有服务。`--check` 不安装、不重启。
+
+安装器通过 sudo 将 `Server/isolation.py` 安装到 `/usr/local/libexec/tanggou-isolation.py`，调用 `Server/quota_setup.py policy` 生成 `/etc/tanggou-quota.json`（目录、inode、UID、配额）和 `/etc/systemd/system/` 下的 `tanggou-isolation.socket`、`tanggou-isolation.service`，再启用并重启这两个系统单元。隔离服务以 root 身份运行，通过仅服务用户可访问的 Unix socket 验证配置。Web 服务不需要 sudo。`/var/lib/tanggou-projects/` 持久保存用户和项目号的对应关系，应随数据备份。
 
 创建本机容器前，服务提交用户 UUID，由 root 安装的助手为新空目录设置项目硬限额和继承标志，并复核内核报告的容量；失败则拒绝创建。重复使用同一项目号，改额度后在下次 `ensure_container` 时应用，不批量更新运行中的用户。**不接管已有非空数据目录**。用全新测试账号创建智能体后，可检查 `df -h "<AGENT_DATA_ROOT>/users/<用户UUID>"` 及 `sudo repquota -P <挂载点>`。使用 loop 镜像时分别替换为 `/srv/tanggou-agents/data` 和 `/srv/tanggou-agents`。
 
