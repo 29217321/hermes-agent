@@ -15,7 +15,7 @@ export function installHint(expanded = true) {
   const embedded = /MicroMessenger|QQ\/|;\s*wv\b/i.test(ua);
   const start = embedded ? `先从右上角菜单选择用 ${browser} 打开。` : `在 ${browser} 中，`;
   const steps = ios
-    ? '点「分享」（方框向上箭头）→「添加到主屏幕」→「添加」。若有「作为网页 App 打开」，请保持开启。'
+    ? '点「分享」（方框加向上箭头）→「添加到主屏幕」→「添加」。'
     : '点右上角「⋮」→「添加到主屏幕」或「安装应用」，再点「安装」或「添加」。';
   return h('details', { class: 'install-hint', open: expanded },
     h('summary', {}, h('img', { src: 'icons/icon-192.png', width: 24, height: 24, alt: '' }),
