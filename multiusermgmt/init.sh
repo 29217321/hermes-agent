@@ -1155,7 +1155,7 @@ step_tls() {
 }
 
 step_ports() {
-  section "Network ports and firewall"
+  section "Local TCP ports"
   TLS_MODE="$(env_value TLS_MODE)"; TLS_MODE="${TLS_MODE:-off}"
   if [ "$TLS_MODE" = off ]; then
     PORT="$(env_value PORT)"; PORT="${PORT:-8080}"; SCHEME=http
@@ -1165,12 +1165,12 @@ step_ports() {
     HTTP_PORT="$(env_value HTTP_PORT)"; HTTP_PORT="${HTTP_PORT:-80}"
     PORTS=("$PORT"); [ "$HTTP_PORT" = 0 ] || PORTS+=("$HTTP_PORT")
   fi
-  ok "the service listens on ${PORTS[*]} (TLS_MODE=$TLS_MODE)"
+  info "Configured ports: user service ${PORTS[*]} (TLS_MODE=$TLS_MODE); ManagementConsole 8443 (localhost only)"
 
   LOWEST="$(printf '%s\n' "${PORTS[@]}" | sort -n | head -n1)"
   UNPRIV="$(sysctl -n net.ipv4.ip_unprivileged_port_start)"
   if [ "$LOWEST" -ge "$UNPRIV" ]; then
-    ok "port $LOWEST needs no privileges (unprivileged ports start at $UNPRIV)"
+    ok "no root privileges needed to bind TCP ports $UNPRIV and above"
   else
     allow_ports() {
       need_sudo || return 1
@@ -1183,18 +1183,21 @@ step_ports() {
 
   if [[ " ${PORTS[*]} " == *" 8443 "* ]]; then bad "port 8443 is reserved for ManagementConsole"; fi
   for port in "${PORTS[@]}" 8443; do
-    holder="$(ss -ltnpH "sport = :$port" 2>/dev/null | head -n1 || true)"
-    if [ -z "$holder" ]; then ok "port $port is free"
-    elif grep -q 'server.py\|python' <<<"$holder" && systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null; then ok "port $port is used by $UNIT_NAME"
+    if ! holder="$(ss -ltnpH "sport = :$port")"; then
+      bad "could not check local TCP listeners on port $port"
+      todo "check that ss is installed and run: ss -ltnp 'sport = :$port'"
+    elif [ -z "$holder" ]; then ok "TCP $port: no local process is listening"
+    elif grep -q 'server.py\|python' <<<"${holder%%$'\n'*}" && systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null; then ok "TCP $port: $UNIT_NAME is listening"
     else
-      bad "port $port is already in use: ${holder##* }"
+      bad "TCP $port: already in use by a local listener: ${holder%%$'\n'*}"
       todo "stop that program (its owner or an administrator), or $ME sets another PORT / HTTP_PORT in Server/.env"
     fi
   done
 
+  section "Inbound firewall (UFW)"
   host="$(env_value HOST)"
   if [ "$host" = 127.0.0.1 ] || [ "$host" = ::1 ] || [ "$host" = localhost ]; then
-    ok "the service listens on $host only: other machines reach it through BackendService ($FRONT_PREFIX on 443)"
+    info "Configured for $host only: external access uses BackendService ($FRONT_PREFIX on 443)"
     firewall_front_only
     return 0
   elif ! command -v ufw >/dev/null; then
@@ -1207,19 +1210,19 @@ step_ports() {
       warn "could not read the ufw status (needs sudo)"
       todo "an administrator checks that 'sudo ufw status' allows ${PORTS[*]}/tcp"
     elif grep -q 'Status: inactive' <<<"$UFW_STATUS"; then
-      ok "ufw is inactive: the host firewall does not block ${PORTS[*]}/tcp"
+      ok "UFW is inactive: UFW does not filter incoming traffic"
     else
       for port in "${PORTS[@]}"; do
         if grep -qE "^$port(/tcp)?[[:space:]]+ALLOW" <<<"$UFW_STATUS"; then
-          ok "ufw allows $port/tcp"
+          ok "UFW: found an inbound ALLOW rule for $port/tcp"
         else
           open_port() { need_sudo || return 1; sudo ufw allow "$1/tcp" comment 'hermes-mum' >/dev/null; }
-          fix --root "sudo ufw allow $port/tcp" open_port "$port" && ok "ufw now allows $port/tcp" || true
+          fix --root "inbound UFW rule for $port/tcp (no explicit ALLOW rule found): sudo ufw allow $port/tcp" open_port "$port" && ok "UFW now allows $port/tcp" || true
         fi
       done
     fi
   fi
-  info "Cloud or corporate firewalls (security groups) are outside this host: their administrator opens ${PORTS[*]}/tcp there too."
+  info "External connectivity not tested. For direct access, also check cloud security groups and corporate firewalls."
 }
 
 # Behind BackendService: the host firewall admits SSH, 80 and 443 only (8080 stays on 127.0.0.1 anyway).
@@ -1400,10 +1403,25 @@ SQL
 
 step_admin() {
   section "ManagementConsole (Admin)"
-  local db args=()
+  local db args=() waiting=()
   db="$(env_value DATABASE_URL)"
-  if [ "$VENV_READY" != 1 ] || [ "$DB_PENDING" != 0 ] || ! db_works "$db"; then
-    info "Admin setup requires the database and Python environment"
+  if [ "$VENV_READY" != 1 ]; then waiting+=("Python environment"); fi
+  if [ "$DB_PENDING" != 0 ]; then
+    waiting+=("database setup")
+  elif ! db_works "$db"; then
+    bad "Admin account not checked: database connection failed"
+    todo "check DATABASE_URL and the PostgreSQL service, then run $SETUP_CMD again"
+    return 0
+  fi
+  if [ "${#waiting[@]}" -gt 0 ]; then
+    local reason="${waiting[0]}${waiting[1]:+ and ${waiting[1]}}"
+    if [ "$CHECK_ONLY" = 1 ]; then
+      # The prerequisite steps already count these items in the summary.
+      show_heading
+      printf '  %s↻ PENDING%s: Admin account not checked; waiting for %s.\n' "$Y" "$N" "$reason"
+    else
+      bad "Admin setup blocked: $reason not ready"
+    fi
     return 0
   fi
   if [ "$CHECK_ONLY" = 1 ]; then args+=(--check); fi

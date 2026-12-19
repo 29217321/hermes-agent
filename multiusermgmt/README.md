@@ -90,7 +90,7 @@ cd ~/hermes-mum/multiusermgmt
 | Agent 数据目录 | 默认 `AGENT_DATA_ROOT=/srv/tanggou-agents/data`（权限 700）。未挂载时不在系统盘创建该目录；首次 `--check` 提示独立存储配置命令 |
 | HTTPS 证书 | 优先使用 `.env` 指定的路径，否则识别 BackendService 的证书和私钥，最后使用 Let's Encrypt 默认路径。支持 PEM 编码的 `.crt`、`.pem`（输入 `off` 关闭 HTTPS）。检查有效期和密钥匹配，配置读取权限；仅对 Certbot 证书配置续期。默认访问地址使用证书中的域名或 IP，详见第 5 节 |
 | 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
-| 端口与防火墙 | 服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）是否空闲；低于 1024 时设置 sysctl；在 BackendService 之后（`HOST=127.0.0.1`）时，询问后把 ufw 设为只放行 SSH（端口取自 sshd 和当前 SSH 连接）、80 和 443，拒绝其他入站连接，并删除放行 8080 的旧规则；直接对外提供时，ufw 已启用则放行服务端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行设置 |
+| 端口与防火墙 | `Local TCP ports` 检查服务端口（默认 8080；`TLS_MODE=acme` 时为 443 和 80）和管理端口 8443 是否有本机进程监听，不代表防火墙放行或外网可达；低于 1024 时设置 sysctl。`Inbound firewall (UFW)` 单独检查入站规则。在 BackendService 之后（`HOST=127.0.0.1`）时，询问后把 ufw 设为只放行 SSH（端口取自 sshd 和当前 SSH 连接）、80 和 443，拒绝其他入站连接，并删除放行 8080 的旧规则；直接对外提供时，ufw 已启用则放行服务端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行设置 |
 | 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和密码（留空则随机生成），创建或更新角色和库，执行 `sql/01_schema.sql` 并检查全部表。已有数据库可选择保留；仅在确认清空并沿用库名时删除库中所有数据及本机智能体容器。首次安装交互设置 Admin 密码 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
 | HTTPS 端口 | 仅当服务端口低于 1024 时（如 `TLS_MODE=acme` 的 80/443），允许普通用户绑定 |
@@ -136,6 +136,8 @@ psql "postgresql://hermes_mum:换成强密码@127.0.0.1:5432/multiusermgmt" -f S
 ```
 
 建库脚本通过标准输入传入，而不是 `-f`。原因是 Ubuntu 的家目录权限默认为 750，`postgres` 用户读不到你家目录下的文件。Ubuntu 默认允许本机 `127.0.0.1` 用密码（`scram-sha-256`）连接，无需修改 `pg_hba.conf`。`01_schema.sql` 可以重复执行，已存在的表和索引会被跳过。
+
+`--check` 中，若 Python 环境或数据库仍待初始化，`ManagementConsole (Admin)` 显示 `↻ PENDING` 和具体原因，表示尚未检查 Admin 账号，不重复计算待办项。数据库连接失败且没有待执行的建库步骤时显示 `✗`。
 
 **表结构变化：** 系统尚在开发，没有升级脚本。`01_schema.sql` 变化后，运行 `./init.sh`，对“保留数据库”回答 n、对“清空”回答 y，沿用原库名重建空库。即使 `Server/.env` 尚未保存或无法连接，输入库名、角色和密码后，发现已有同名库且所有者匹配时也会询问。默认保留；确认清空会删除库内所有数据和本机托管的智能体容器，请先备份。
 
