@@ -410,6 +410,37 @@ def test_attachment_policy_and_expiry(env, admin_client):
     assert c.post(other, files={"file": ("test.txt", b"x")}, headers=auth).status_code == 201
 
 
+def test_attachment_limits_follow_published_categories(env, admin_client):
+    import attachments
+
+    c, auth = env.client, register_and_verify(env)
+    admin_login(c)
+    config = {**DEFAULTS, "models": [{**FIRST, "supports_vision": True}]}
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=config).status_code == 200
+    agent = c.post("/api/agents", json={"name": "media"}, headers=auth).json()
+    url = f"/api/agents/{agent['id']}/attachments"
+    defaults = {"images_mb": 10, "files_mb": 10, "audio_mb": 20, "video_mb": 100}
+    changed = {"images_mb": 1, "files_mb": 2, "audio_mb": 3, "video_mb": 4}
+    for expected in (defaults, changed):
+        if expected == changed:
+            result = c.put(ADMIN + "defaults", headers=ADMIN_HEADERS,
+                           json={**config, "config_version": 1, "storage": changed})
+            assert result.status_code == 200
+        limits = c.get(url, headers=auth).json()["limits"]
+        assert limits == c.get(ADMIN + "defaults").json()["defaults"]["storage"]
+        current = {"policy": {"storage": limits}, "status": "running", "capabilities": {"supports_vision": True}}
+        for name, key in [("a.JPG", "images_mb"), ("a.pdf", "files_mb"), ("a.m4a", "audio_mb"), ("a.MP4", "video_mb")]:
+            assert limits[key] == expected[key]
+            boundary = expected[key] * 1024**2
+            attachments.check_file(current, name, boundary - 1, False)
+            with pytest.raises(attachments.HTTPException) as rejected:
+                attachments.check_file(current, name, boundary, False)
+            assert rejected.value.status_code == 413
+    sample = b"0000ftyp" + bytes(3 * 1024**2)
+    assert c.post(url, files={"file": ("clip.mp4", sample)}, headers=auth).status_code == 201
+    assert c.post(url, files={"file": ("song.m4a", sample)}, headers=auth).status_code == 413
+
+
 def test_console_attachments(env, admin_client, monkeypatch):
     import wave
 

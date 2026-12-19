@@ -1,6 +1,7 @@
 """Executed with isolated Python in a disposable, offline Podman helper."""
 import json
 import os
+import shutil
 import stat
 
 
@@ -27,7 +28,7 @@ def export_names(folder):
 
 
 def main():
-    action, profile, name = json.loads(os.environ["FILE_REQUEST"])
+    action, profile, name, limit = json.loads(os.environ["FILE_REQUEST"])
     root = os.open("/agent-data", os.O_DIRECTORY)
     profiles = os.open("profiles", os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
     home = os.open(profile, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=profiles)
@@ -55,18 +56,19 @@ def main():
         os.close(directory(home, "exports"))
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
         with os.fdopen(fd, "wb") as dest, open("/tmp/upload", "rb") as src:
-            dest.write(src.read())
+            shutil.copyfileobj(src, dest)
     elif action in ("get", "export"):
         fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=folder)
         info = os.fstat(fd)
-        limit = 40 * 1024**2
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
             raise ValueError("invalid attachment")
         with os.fdopen(fd, "rb") as src, open("/tmp/result", "xb") as dest:
-            data = src.read(limit + 1)
-            if len(data) > limit:
-                raise ValueError("attachment too large")
-            dest.write(data)
+            remaining = limit
+            while chunk := src.read(min(1024**2, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("attachment too large")
+                dest.write(chunk)
     else:
         raise ValueError("unknown action")
 

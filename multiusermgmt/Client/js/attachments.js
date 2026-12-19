@@ -5,24 +5,26 @@ const button = (text, onClick) => h('button', { class: 'btn btn-small', type: 'b
 const size = bytes => bytes < 1024 ** 2 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1024 ** 2).toFixed(2)} MB`;
 const labels = { ready: '未发送', attached: '已发送', generated: '智能体生成' };
 const fileTypes = [
-  { description: '图片', accept: { 'image/png': ['.png'], 'image/jpeg': ['.jpg', '.jpeg'] } },
-  { description: '音频', accept: {
-    'audio/mpeg': ['.mp3'], 'audio/mp4': ['.m4a'], 'audio/wav': ['.wav'],
-    'audio/flac': ['.flac'], 'audio/ogg': ['.ogg'], 'audio/aac': ['.aac'],
-  } },
-  { description: '视频', accept: {
-    'video/x-msvideo': ['.avi'], 'video/x-matroska': ['.mkv'], 'video/mp4': ['.mp4'],
-    'video/webm': ['.webm'], 'video/quicktime': ['.mov'], 'video/x-m4v': ['.m4v'],
-    'video/x-flv': ['.flv'], 'video/mpeg': ['.mpg', '.mpeg'],
-  } },
-  { description: '文档', accept: {
+  { key: 'images_mb', description: '图片', accept: { 'image/png': ['.png'], 'image/jpeg': ['.jpg', '.jpeg'] } },
+  { key: 'files_mb', description: '文件', accept: {
     'text/plain': ['.txt', '.log'], 'text/markdown': ['.md'], 'text/csv': ['.csv'],
     'application/json': ['.json'], 'application/pdf': ['.pdf'],
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'],
     'application/vnd.openxmlformats-officedocument.presentationml.presentation': ['.pptx'],
   } },
+  { key: 'audio_mb', description: '音频', accept: {
+    'audio/mpeg': ['.mp3'], 'audio/mp4': ['.m4a'], 'audio/wav': ['.wav'],
+    'audio/flac': ['.flac'], 'audio/ogg': ['.ogg'], 'audio/aac': ['.aac'],
+  } },
+  { key: 'video_mb', description: '视频', accept: {
+    'video/x-msvideo': ['.avi'], 'video/x-matroska': ['.mkv'], 'video/mp4': ['.mp4'],
+    'video/webm': ['.webm'], 'video/quicktime': ['.mov'], 'video/x-m4v': ['.m4v'],
+    'video/x-flv': ['.flv'], 'video/mpeg': ['.mpg', '.mpeg'],
+  } },
 ];
+const limitKeys = new Map(fileTypes.flatMap(({ key, accept }) =>
+  Object.values(accept).flat().map(ext => [ext.slice(1), key])));
 
 export function attachments(agent, element, latest, send, notice) {
   const path = `api/agents/${agent.id}/attachments`;
@@ -117,10 +119,10 @@ export function attachments(agent, element, latest, send, notice) {
       if (drafts.size + files.length > limits.count) throw new Error(`每条消息最多 ${limits.count} 个附件`);
       for (const file of files) {
         const ext = file.name.split('.').pop().toLowerCase();
-        const image = ['jpg', 'jpeg', 'png'].includes(ext);
-        if (!extensions.includes(ext)) throw new Error(`不支持该格式：${file.name}`);
-        if (image && !vision) throw new Error('当前模型不支持图片，请先切换模型');
-        const max = image ? limits.images_mb : limits.files_mb;
+        const key = limitKeys.get(ext);
+        if (!key || !extensions.includes(ext)) throw new Error(`不支持该格式：${file.name}`);
+        if (key === 'images_mb' && !vision) throw new Error('当前模型不支持图片，请先切换模型');
+        const max = limits[key];
         if (!file.size || file.size >= max * 1024 ** 2) throw new Error(`${file.name} 不能为空且须小于 ${max} MiB`);
       }
       const queue = files.map(file => [file, card(file.name, file.size)]);
@@ -210,10 +212,9 @@ export function attachments(agent, element, latest, send, notice) {
     picker.accept = data.extensions.map(ext => `.${ext}`).join(',');
     pickers.hidden = !canAdd;
     if (canAdd) {
-      const { count, images_mb: images, files_mb: files } = data.limits;
-      const limit = images === files ? `每个文件小于 ${files} MB` : `每张图片小于 ${images} MB，每个音视频或文档小于 ${files} MB`;
-      hint.textContent = `每次最多 ${count} 个附件，${limit}。` +
-        (data.vision ? '单次发送图片合计不超过 30 MB。' : '当前模型不支持图片，请先切换模型。');
+      const limits = fileTypes.map(({ key, description }) => `${description}小于 ${data.limits[key]} MiB`);
+      hint.textContent = `每次最多 ${data.limits.count} 个附件，${limits.join('，')}。` +
+        (data.vision ? '单次发送图片合计不超过 30 MiB。' : '当前模型不支持图片，请先切换模型。');
     } else {
       hint.textContent = !data.limits.enabled ? '平台未开启附件功能' : pending ? '正在发送附件…' : '当前窗口只读';
     }

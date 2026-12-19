@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import agent_settings
-from agent_runtime import RuntimePolicy
+from agent_runtime import MAX_PROFILE_FILE_MIB, RuntimePolicy
 from schemas import ModelConfigIn
 from secretbox import SecretBox
 
@@ -46,8 +46,10 @@ MAX_ATTACHMENTS = 5
 class Storage(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool = True
-    images_mb: int = Field(20, ge=1, le=20)
-    files_mb: int = Field(20, ge=1, le=20)
+    images_mb: int = Field(10, ge=1, le=30)
+    files_mb: int = Field(10, ge=1, le=MAX_PROFILE_FILE_MIB)
+    audio_mb: int = Field(20, ge=1, le=MAX_PROFILE_FILE_MIB)
+    video_mb: int = Field(100, ge=1, le=MAX_PROFILE_FILE_MIB)
     agent_mb: int = Field(500, ge=1, le=1048576)
     user_mb: int = Field(2048, ge=1, le=1048576)
     count: int = Field(MAX_ATTACHMENTS, ge=1, le=MAX_ATTACHMENTS)
@@ -94,6 +96,7 @@ def unpack(row: dict | None) -> dict:
     if not row:
         return {**Policy().model_dump(), "updated_at": None}
     values = row.pop("policy")
+    values["storage"] = Storage.model_validate(values.get("storage", {})).model_dump()
     row["models"] = [{k: v for k, v in model.items() if k in CatalogEntry.model_fields}
                      for model in row["models"]]
     return {**values, **row}

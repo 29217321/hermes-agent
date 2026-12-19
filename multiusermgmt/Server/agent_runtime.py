@@ -73,6 +73,7 @@ LABEL_MANAGED = "io.hermes.multiusermgmt.managed"
 LABEL_OWNER = "io.hermes.multiusermgmt.owner"
 LABEL_CONTAINER = "io.hermes.multiusermgmt.container"
 AGENT_DATA_DIR = host_install.AGENT_DATA_DIR
+MAX_PROFILE_FILE_MIB = 100
 HERMES_SESSION_TITLE = "web-console"
 # Time the supervised gateway gets to shut down cleanly before Podman kills it.
 STOP_TIMEOUT_SECONDS = 20
@@ -424,7 +425,9 @@ def terminal_command(profile: str, generation: int = 0) -> list[str]:
 
 
 # The console's pseudo-terminal. EDITOR/VISUAL: Hermes' /prompt opens an editor, and editors run shell commands.
-TERMINAL_ENV = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+# The web terminal is dark. Skip OSC 11 probing across the asynchronous PTY/WebSocket bridge.
+TERMINAL_ENV = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "HERMES_LIGHT": "0",
+                "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
                 "EDITOR": "/bin/false", "VISUAL": "/bin/false"}
 
 
@@ -770,7 +773,8 @@ class PodmanRuntime:
         mounts = install.mounts() if install else []
         mounts.append({"type": "bind", "source": spec.data_dir, "target": HELPER_ROOT, "read_only": False})
         env = install.container_env() if install else {}
-        env["FILE_REQUEST"] = json.dumps([action, profile, name])
+        limit = MAX_PROFILE_FILE_MIB * 1024**2
+        env["FILE_REQUEST"] = json.dumps([action, profile, name, limit])
         code = Path(__file__).with_name("profile_files.py").read_text(encoding="utf8")
         if install:
             env["MUM_HERMES_BOOT_PY"] = code
@@ -800,7 +804,7 @@ class PodmanRuntime:
                 try:
                     with tarfile.open(fileobj=io.BytesIO(b"".join(chunks)), mode="r:*") as tar:
                         item = next((entry for entry in tar if entry.isfile()), None)
-                        if not item or item.size > 40 * 1024**2:
+                        if not item or item.size > limit:
                             raise RuntimeUnavailable("invalid attachment response")
                         stream = tar.extractfile(item)
                         if stream is None:

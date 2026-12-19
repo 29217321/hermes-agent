@@ -105,7 +105,8 @@ def parse(data, ext):
     return worker.stdout.decode()
 
 
-async def multipart(request, maximum):
+async def multipart(request, agent, policy):
+    maximum = max(policy.images_mb, policy.files_mb, policy.audio_mb, policy.video_mb) * MB
     async def bounded():
         total = 0
         async for chunk in request.stream():
@@ -124,6 +125,8 @@ async def multipart(request, maximum):
         file = form.get("file")
         if not file or not file.filename:
             raise api_error(422, "invalid_form", "缺少 file 文件")
+        if file.size is not None:
+            check_file(agent, file.filename, file.size, False)
         return file.filename, await file.read(maximum + 1)
     finally:
         await form.close()
@@ -163,11 +166,12 @@ def check_file(agent, name, size, generated):
     policy = limits(agent)
     if not policy.enabled or agent["status"] != "running":
         raise api_error(409, "disabled", "附件功能未开启或智能体未运行")
-    image = TYPES[extension(name)].startswith("image/")
-    if image and not generated and not (agent["capabilities"] or {}).get("supports_vision"):
+    kind = TYPES[extension(name)].partition("/")[0]
+    if kind == "image" and not generated and not (agent["capabilities"] or {}).get("supports_vision"):
         raise api_error(422, "no_vision", "当前模型不支持图片，请先切换模型")
-    if not 0 < size < (policy.images_mb if image else policy.files_mb) * MB:
-        raise api_error(413, "invalid_size", "文件为空或超出单文件限制")
+    maximum = {"image": policy.images_mb, "audio": policy.audio_mb, "video": policy.video_mb}.get(kind, policy.files_mb)
+    if not 0 < size < maximum * MB:
+        raise api_error(413, "invalid_size", f"附件不能为空且须小于 {maximum} MiB")
     return policy
 
 
@@ -181,7 +185,7 @@ async def upload(request: Request, agent_id: UUID, user: CurrentUserDep, pool: P
     if export is None:
         try:
             async with asyncio.timeout(120):
-                name, data = await multipart(request, max(policy.images_mb, policy.files_mb) * MB)
+                name, data = await multipart(request, agent, policy)
         except TimeoutError as exc:
             raise api_error(408, "upload_timeout", "附件上传超时") from exc
     else:

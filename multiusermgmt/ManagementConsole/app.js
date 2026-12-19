@@ -20,7 +20,7 @@ const statusLine = $("#status");
 const catalog = $("#models");
 const defaultModel = fields.default_model_id;
 const runtimeFields = ["memory_mb", "cpus", "pids", "timeout"];
-const storageFields = ["images_mb", "files_mb", "agent_mb", "user_mb", "draft_hours", "keep_days"];
+const storageFields = ["images_mb", "files_mb", "audio_mb", "video_mb", "agent_mb", "user_mb", "draft_hours", "keep_days"];
 const toolsets = {
   web: "网页搜索与提取", browser: "浏览器", terminal: "终端", file: "文件", code_execution: "代码执行",
   vision: "图像理解", video: "视频分析", image_gen: "图像生成", video_gen: "视频生成", x_search: "X 平台搜索",

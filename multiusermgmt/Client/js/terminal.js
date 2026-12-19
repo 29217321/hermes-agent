@@ -39,6 +39,7 @@ export function createTerminal(agent, { paused = false } = {}) {
   let fitFrame = null;
   let sentSize = '';
   let writable = false;
+  let replaying = false;
   let exited = false;
   let closeReason = '';
 
@@ -150,7 +151,10 @@ export function createTerminal(agent, { paused = false } = {}) {
     if (typeof event.data !== 'string') {
       const buffer = term.buffer.active;
       const pinned = !prefs.follow && buffer.viewportY === buffer.baseY ? buffer.viewportY : null;
+      // xterm may parse scrollback after the server has already granted input.
+      const replayQuery = replaying ? term.parser.registerOscHandler(11, data => data === '?') : null;
       term.write(new Uint8Array(event.data), () => {
+        replayQuery?.dispose();
         if (disposed) return;
         if (pinned !== null && buffer.viewportY === buffer.baseY) term.scrollToLine(pinned);
         updateLatest();
@@ -160,10 +164,12 @@ export function createTerminal(agent, { paused = false } = {}) {
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
     if (message.type === 'readonly') {
+      replaying = false;
       setWriter(message.active === false);
       state.textContent = writable ? (exited ? '已退出 · 按回车重新启动' : '就绪') : '只读 · 另一窗口正在使用控制台';
       if (writable) focus();
     } else if (message.type === 'attached') {
+      replaying = true;
       // The output that follows starts with scrollback. Wait for the server's
       // readonly event before allowing input, even on a reconnect.
       term.reset();
