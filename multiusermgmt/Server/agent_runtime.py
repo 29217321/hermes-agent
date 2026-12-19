@@ -24,8 +24,9 @@ Two ways to provide Hermes in the container:
   install mounted read-only (``host_install``). The container uses ``--userns=keep-id``, so Hermes runs
   with the service user's uid and the user's files belong to that user on the host.
 
-User data lives in a host directory, one per container (``container_data_dir``):
+The shared policy and per-container user data live separately on each host:
 
+    <data root>/managed/                                                read-only at /etc/hermes/managed
     <data root>/users/<user id>/containers/<container id>/container.json   whose it is, which container
     <data root>/users/<user id>/containers/<container id>/hermes-home/     bind-mounted as /opt/data
 
@@ -73,6 +74,7 @@ LABEL_MANAGED = "io.hermes.multiusermgmt.managed"
 LABEL_OWNER = "io.hermes.multiusermgmt.owner"
 LABEL_CONTAINER = "io.hermes.multiusermgmt.container"
 AGENT_DATA_DIR = host_install.AGENT_DATA_DIR
+MANAGED_DIR = "/etc/hermes/managed"
 MAX_PROFILE_FILE_MIB = 100
 HERMES_SESSION_TITLE = "web-console"
 # Time the supervised gateway gets to shut down cleanly before Podman kills it.
@@ -85,6 +87,10 @@ CPU_PERIOD_US = 100_000
 # decides at boot whether it serves every profile; an explicit setting is used as is, so a user whose
 # first agent is being created gets a gateway that also picks up the profiles added later.
 BOOT_SCRIPT = """\
+for file in config.yaml .env; do
+  test -s "$HERMES_MANAGED_DIR/$file" && test -r "$HERMES_MANAGED_DIR/$file" || {
+    echo "[multiusermgmt] missing global policy: $file" >&2; exit 1; }
+done
 if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
   # Podman can restart containers before the host has re-applied network rules.
   start=$(awk '{print $22}' /proc/1/stat) || exit 1
@@ -106,6 +112,11 @@ exec "$@" gateway run
 # exists but something listed on stderr was not applied.
 PROFILE_SCRIPT = """\
 set -u
+if [ -n "${MUM_POLICY_VERSION:-}" ]; then
+  test -s "$HERMES_MANAGED_DIR/config.yaml" &&
+    grep -Fxq "TANGGOU_POLICY_VERSION=$MUM_POLICY_VERSION" "$HERMES_MANAGED_DIR/.env" || {
+      echo "[multiusermgmt] host policy not synchronized" >&2; exit 1; }
+fi
 P="$MUM_PROFILE"
 home="${HERMES_HOME:-/opt/data}/profiles/$P"
 if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
@@ -265,8 +276,6 @@ class RuntimePolicy:
     cpus: float = 1.0
     pids: int = 512
     timeout: int = 900
-    managed_yaml: str = "{}"
-    managed_env: str = ""
 
 
 @dataclass(frozen=True)
@@ -309,17 +318,27 @@ def data_root_of(spec: ContainerSpec) -> str:
 
 
 # Helper container scripts. Paths arrive as environment variables, never as script text.
+CHECK_POLICY_SCRIPT = """\
+set -eu
+managed="$HELPER_ROOT/managed"
+test ! -L "$managed"
+test "$(cat "$managed/config.yaml")" = "$MANAGED_YAML"
+test "$(cat "$managed/.env")" = "$MANAGED_ENV"
+"""
 PUBLISH_SCRIPT = """\
 set -eu
-managed="$HELPER_ROOT/$CONTAINER_REL/managed"
+managed="$HELPER_ROOT/managed"
+test ! -L "$managed"
 mkdir -p "$managed"
 chmod 755 "$managed"
-printf '%s\\n' "$MANAGED_YAML" > "$managed/config.yaml.new"
-printf '%s' "$MANAGED_ENV" > "$managed/.env.new"
-chmod 644 "$managed/config.yaml.new" "$managed/.env.new"
-mv -f "$managed/.env.new" "$managed/.env"
-mv -f "$managed/config.yaml.new" "$managed/config.yaml"
-"""
+tmp=$(mktemp -d "$managed/.publish.XXXXXXXX")
+trap 'rm -f "$tmp/config.yaml" "$tmp/.env"; rmdir "$tmp"' EXIT
+printf '%s\\n' "$MANAGED_YAML" > "$tmp/config.yaml"
+printf '%s\\n' "$MANAGED_ENV" > "$tmp/.env"
+chmod 644 "$tmp/config.yaml" "$tmp/.env"
+mv -fT "$tmp/config.yaml" "$managed/config.yaml"
+mv -fT "$tmp/.env" "$managed/.env"
+""" + CHECK_POLICY_SCRIPT
 PREPARE_SCRIPT = """\
 set -eu
 dir="$HELPER_ROOT/$CONTAINER_REL"
@@ -327,7 +346,7 @@ mkdir -p "$dir/hermes-home"
 chmod 700 "$HELPER_ROOT/users/$OWNER_ID" "$HELPER_ROOT/users/$OWNER_ID/containers" "$dir" "$dir/hermes-home"
 printf '%s\\n' "$CONTAINER_MANIFEST" > "$dir/container.json"
 if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$dir/hermes-home"; fi
-""" + PUBLISH_SCRIPT
+"""
 # ``hermes --version`` through the host-install launcher (which execs with "$@").
 PROBE_HERMES_SCRIPT = "set -- --version\n" + host_install.LAUNCHER
 # Libpod API version used for the raw exec attach; Podman >= 4.4 (init.sh's minimum) serves it.
@@ -379,9 +398,7 @@ class AgentRuntime(Protocol):
 
     def profile_file(self, spec: ContainerSpec, profile: str, action: str, name: str, data: bytes = b"") -> bytes: ...
 
-    @property
-    def public_base_url(self) -> str: ...
-    def publish_policy(self, spec: ContainerSpec) -> None: ...
+    def sync_policy(self, host: str, config: str, dotenv: str, *, check: bool) -> None: ...
     def apply_resources(self, spec: ContainerSpec) -> None: ...
     def ensure_container(self, spec: ContainerSpec) -> str: ...
     def configure_profile(self, host: str, container_name: str, profile: str, env: dict[str, str]) -> None: ...
@@ -597,24 +614,19 @@ class PodmanRuntime:
         finally:
             client.close()
 
-    @property
-    def public_base_url(self) -> str:
-        return self._settings.public_base_url
-
     def apply_resources(self, spec: ContainerSpec) -> None:
         with self._client(spec.host) as client:
             client.containers.get(spec.container_name).update(
                 cpu={"period": CPU_PERIOD_US, "quota": round(spec.policy.cpus * CPU_PERIOD_US)},
                 memory={"limit": spec.policy.memory_mb * 1024**2}, pids={"limit": spec.policy.pids})
 
-    @staticmethod
-    def _managed_env(spec: ContainerSpec) -> dict[str, str]:
-        return {"CONTAINER_REL": container_relative_dir(spec.owner_id, spec.container_id),
-                "MANAGED_YAML": spec.policy.managed_yaml, "MANAGED_ENV": spec.policy.managed_env}
-
-    def publish_policy(self, spec: ContainerSpec) -> None:
-        with self._client(spec.host) as client:
-            self._run_helper(client, spec.image, data_root_of(spec), PUBLISH_SCRIPT, self._managed_env(spec))
+    def sync_policy(self, host: str, config: str, dotenv: str, *, check: bool) -> None:
+        root = self._settings.data_root(host)
+        mount = {"type": "bind", "source": root, "target": HELPER_ROOT, "read_only": check}
+        with self._client(host) as client:
+            self._run_helper(client, self._settings.container_image(), None,
+                             CHECK_POLICY_SCRIPT if check else PUBLISH_SCRIPT,
+                             {"MANAGED_YAML": config, "MANAGED_ENV": dotenv}, mounts=[mount])
 
     def ensure_container(self, spec: ContainerSpec) -> str:
         """The user's container, running: created (with its data directory) when missing, started when
@@ -640,8 +652,6 @@ class PodmanRuntime:
                         logger.debug("cleanup after a failed create of %s", spec.container_name, exc_info=True)
                     raise
             else:
-                if container.status != "running":
-                    self._run_helper(client, spec.image, data_root_of(spec), PUBLISH_SCRIPT, self._managed_env(spec))
                 try:
                     container.update(restart_policy="always")
                 except (APIError, PodmanError):
@@ -660,7 +670,7 @@ class PodmanRuntime:
                                "mounted_at": AGENT_DATA_DIR,
                                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
                               ensure_ascii=False)
-        env = {**self._managed_env(spec), "OWNER_ID": spec.owner_id,
+        env = {"CONTAINER_REL": container_relative_dir(spec.owner_id, spec.container_id), "OWNER_ID": spec.owner_id,
                "CONTAINER_MANIFEST": manifest}
         if self._settings.hermes_install is None:
             # Image mode: Hermes runs as the image's hermes user; host-install mode runs as the service user.
@@ -676,12 +686,12 @@ class PodmanRuntime:
             options = {"mounts": s.hermes_install.mounts(), "userns_mode": "keep-id", "init": True,
                        "read_only": True, "read_write_tmpfs": True,
                        "cap_drop": ["ALL"], "working_dir": AGENT_DATA_DIR, "network_mode": "slirp4netns"}
-        env["HERMES_MANAGED_DIR"] = "/etc/hermes"
-        managed = spec.data_dir.rsplit("/", 1)[0] + "/managed"
+        env["HERMES_MANAGED_DIR"] = MANAGED_DIR
+        managed = s.data_root(spec.host) + "/managed"
         # podman-py preserves these bind flags through extended_mode, not mounts[].options.
         options["volumes"] = {
             spec.data_dir: {"bind": AGENT_DATA_DIR, "mode": "rw", "extended_mode": ["noexec", "nosuid", "nodev"]},
-            managed: {"bind": "/etc/hermes", "mode": "ro", "extended_mode": ["noexec", "nosuid", "nodev"]},
+            managed: {"bind": MANAGED_DIR, "mode": "ro", "extended_mode": ["noexec", "nosuid", "nodev"]},
         }
         if s.hermes_install:
             options["volumes"][f"/var/lib/tanggou-gates/{uuid.UUID(spec.owner_id)}"] = {

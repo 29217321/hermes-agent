@@ -539,7 +539,7 @@ def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_
     profile = env.runtime.profiles[agent["container_name"]][agent["profile"]]
     assert "model.context_length=" not in profile["MUM_CONFIG_SET"]
     assert "context_length" not in catalog.json()["models"][0]
-    for data in (catalog.text, str(agent), str(profile), str(env.runtime.policy)):
+    for data in (catalog.text, str(agent), str(profile), str(env.runtime.policies)):
         assert MODEL["api_token"] not in data and "llm.example.com" not in data
     with psycopg.connect(env.database_url) as conn:
         stored = conn.execute("SELECT token_ciphertext FROM platform_models").fetchone()
@@ -1187,18 +1187,36 @@ def test_new_agents_start_with_the_platform_defaults_and_their_own_choices_win(e
     updated = {**DEFAULTS, "config_version": 1, "default_model_id": SECOND["id"], "max_turns": 25,
                "disabled_toolsets": ["web"], "approvals": "smart", "memory_mb": 3072}
     result = c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=updated)
-    assert result.json() == {"applied": 2, "failed": 0}
+    assert result.json() == {"applied": 2, "failed": 0, "failed_hosts": []}
     profiles = env.runtime.profiles[agent["container_name"]]
     assert profiles[second["profile"]]["MUM_MODEL_NAME"] != profiles[agent["profile"]]["MUM_MODEL_NAME"]
     config = profiles[agent["profile"]]["MUM_CONFIG_SET"]
     assert "timezone=Europe/Berlin" in config and "agent.max_turns=25" in config and "web" in config
-    assert json.loads(env.runtime.policy.managed_yaml)["approvals"]["mode"] == "smart"
+    assert json.loads(env.runtime.policies["local"][0])["approvals"]["mode"] == "smart"
     assert c.put(url, json={"selected_model_id": None}, headers=auth).json()["applied"]
     assert profiles[second["profile"]]["MUM_MODEL_NAME"] == profiles[agent["profile"]]["MUM_MODEL_NAME"]
     assert c.put(url.replace("/model", "/settings"), headers=auth,
                  json={"settings": {"agent.max_turns": 26}}).status_code == 422
     assert c.post(ADMIN + "runtime/apply", headers=ADMIN_HEADERS).json() == {"applied": 1, "failed": 0}
     assert env.runtime.resources.memory_mb == 3072
+
+
+def test_global_policy_reaches_empty_hosts_and_retries_without_a_new_version(env, admin_client):
+    from config import HostConfig
+
+    c = admin_client
+    admin_login(c)
+    state = c.app.router.routes[0].app.state
+    state.settings = dataclasses.replace(env.settings, agent_hosts=(
+        *env.settings.hosts(), HostConfig("slave", "ssh://user@node/run/podman.sock")))
+    env.runtime.down.add("slave")
+    response = c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS)
+    assert response.json() == {"applied": 0, "failed": 0, "failed_hosts": ["slave"]}
+    assert set(env.runtime.policies) == {"local"}
+    env.runtime.down.clear()
+    assert c.post(ADMIN + "sync/retry", headers=ADMIN_HEADERS).json()["failed_hosts"] == []
+    assert env.runtime.policies["slave"] == env.runtime.policies["local"]
+    assert "TANGGOU_POLICY_VERSION=1" in env.runtime.policies["slave"][1]
 
 
 def test_config_sync_versions_retry_and_resume(env, admin_client):
@@ -1216,7 +1234,8 @@ def test_config_sync_versions_retry_and_resume(env, admin_client):
     assert c.post(base + "/pause", headers=auth).status_code == 200
     env.runtime.profile_error = "private diagnostic sk-should-not-leak"
     updated = {**DEFAULTS, "timezone": "UTC", "config_version": 1}
-    assert c.put(ADMIN + "defaults", json=updated, headers=ADMIN_HEADERS).json() == {"applied": 0, "failed": 1}
+    assert c.put(ADMIN + "defaults", json=updated, headers=ADMIN_HEADERS).json() == {
+        "applied": 0, "failed": 1, "failed_hosts": []}
     result = c.get(url)
     assert "sk-should-not-leak" not in result.text
     report = result.json()
@@ -1226,8 +1245,8 @@ def test_config_sync_versions_retry_and_resume(env, admin_client):
     assert failed["config_sync_error"] and failed["config_sync_at"]
     assert pending["id"] == second["id"] and pending["applied_config_version"] == 1
     env.runtime.profile_error = None
-    assert c.post(url + "/retry", headers=ADMIN_HEADERS).json() == {"applied": 1, "failed": 0}
-    assert c.post(url + "/retry", headers=ADMIN_HEADERS).json() == {"applied": 0, "failed": 0}
+    assert c.post(url + "/retry", headers=ADMIN_HEADERS).json() == {"applied": 1, "failed": 0, "failed_hosts": []}
+    assert c.post(url + "/retry", headers=ADMIN_HEADERS).json() == {"applied": 0, "failed": 0, "failed_hosts": []}
     assert c.post(base + "/resume", headers=auth).status_code == 200
     report = c.get(url).json()
     assert report["version"] == 2 and report["counts"] == {"applied": 2, "failed": 0, "pending": 0}
@@ -1255,10 +1274,17 @@ def test_policy_installation_publish_and_disabled_models(env, admin_client, monk
     monkeypatch.setenv("DATABASE_URL", env.database_url)
     monkeypatch.setattr(policy_setup.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(policy_setup, "load_settings", lambda: env.settings)
+    monkeypatch.setattr(policy_setup, "PodmanRuntime", lambda settings: env.runtime)
     monkeypatch.setattr(policy_setup, "prompt_policy", lambda: Policy.model_validate(DEFAULTS))
     with pytest.raises(SystemExit) as pending:
         policy_setup.setup(True)
     assert pending.value.code == 3
+    policy_setup.setup(False)
+    config, dotenv = env.runtime.policies.pop("local")
+    assert "TANGGOU_POLICY_VERSION=1" in dotenv and "testserver/api/relay/v1" in config
+    with pytest.raises(SystemExit, match="local"):
+        policy_setup.setup(True)
+    assert not env.runtime.policies
     policy_setup.setup(False)
     policy_setup.setup(True)
     c, auth = admin_client, register_and_verify(env)
@@ -1271,7 +1297,8 @@ def test_policy_installation_publish_and_disabled_models(env, admin_client, monk
     assert agent["model_name"] == "Test 2"
     assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json={**data, "models": data["models"][:1]}).status_code == 422
     data["models"][1]["enabled"] = False
-    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=data).json() == {"applied": 1, "failed": 0}
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=data).json() == {
+        "applied": 1, "failed": 0, "failed_hosts": []}
     assert len(c.get("/api/models", headers=auth).json()["models"]) == 1
     assert c.post("/api/agents", json=selected, headers=auth).status_code == 422
     assert "MUM_MODEL_TOKEN" not in env.runtime.profiles[agent["container_name"]][agent["profile"]]
@@ -1288,7 +1315,8 @@ def test_admin_validation_publish_failure_and_logout(env, admin_client):
         result = c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json={**DEFAULTS, **bad})
         assert result.status_code == 422 and MODEL["api_token"] not in result.text
     env.runtime.unavailable = True
-    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).json() == {"applied": 0, "failed": 1}
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).json() == {
+        "applied": 0, "failed": 1, "failed_hosts": ["local"]}
     assert c.get(ADMIN + "defaults").json()["defaults"]["models"][0]["key_set"]
     changed = {**DEFAULTS, "config_version": 1,
                "models": [{**FIRST, "base_url": "https://other.example/v1", "api_token": ""}]}
@@ -1357,7 +1385,8 @@ def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_ex
         def close(self):
             pass
 
-    runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48, podman_url="ssh://test@node/run/test.sock"),
+    runtime = PodmanRuntime(Settings(database_url="unused", jwt_secret="t" * 48, agent_data_root="/srv/data",
+                                     podman_url="ssh://test@node/run/test.sock"),
                             client_factory=lambda host: FakeClient())
     runtime._run_helper = lambda client, image, root, script, env, **kw: calls.append(("helper", env["CONTAINER_REL"]))
     assert runtime.ensure_container(spec) == "cid-1"
@@ -1365,8 +1394,7 @@ def test_ensure_container_creates_a_missing_container_once_and_only_starts_an_ex
                      "start"]
     calls.clear()
     assert runtime.ensure_container(spec) == "cid-1"  # it exists now: only made to run
-    assert calls == [("helper", f"users/{OWNER_UUID}/containers/{CONTAINER_UUID}"),
-                     ("update", {"restart_policy": "always"}), "start"]
+    assert calls == [("update", {"restart_policy": "always"}), "start"]
     runtime.apply_resources(spec)
     assert calls[-1] == ("update", {"cpu": {"period": 100000, "quota": 150000},
                                     "memory": {"limit": 3 * 1024**3}, "pids": {"limit": 128}})
@@ -1379,7 +1407,8 @@ def check_data_mounts(kwargs, data_dir):
     binds = {m["destination"]: (m["source"], set(m["options"])) for m in payload["mounts"]}
     flags = {"noexec", "nosuid", "nodev"}
     assert binds["/opt/data"] == (data_dir, flags | {"rw"})
-    assert binds["/etc/hermes"] == (data_dir.rsplit("/", 1)[0] + "/managed", flags | {"ro"})
+    assert kwargs["environment"]["HERMES_MANAGED_DIR"] == "/etc/hermes/managed"
+    assert binds["/etc/hermes/managed"] == (data_dir.rsplit("/users/", 1)[0] + "/managed", flags | {"ro"})
     if kwargs.get("userns_mode") == "keep-id":
         assert binds["/etc/tanggou-gate"] == (f"/var/lib/tanggou-gates/{OWNER_UUID}", flags | {"ro"})
         assert payload["netns"]["nsmode"] == "slirp4netns"
@@ -1391,7 +1420,11 @@ def test_boot_script_turns_on_profile_multiplexing_before_the_gateway(tmp_path):
     bin_dir.mkdir()
     (bin_dir / "hermes").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n')
     (bin_dir / "hermes").chmod(0o755)
-    subprocess.run(["sh", "-c", BOOT_SCRIPT], check=True, env={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "HERMES_MANAGED_DIR": str(tmp_path)}
+    assert subprocess.run(["sh", "-c", BOOT_SCRIPT], env=env).returncode != 0
+    (tmp_path / "config.yaml").write_text("{}")
+    (tmp_path / ".env").write_text("TANGGOU_POLICY_VERSION=1")
+    subprocess.run(["sh", "-c", BOOT_SCRIPT], check=True, env=env)
     assert log.read_text().splitlines() == ["config set gateway.multiplex_profiles true", "gateway run"]
 
 
@@ -2168,19 +2201,34 @@ def _run_helper_script(script, root, **env):
     subprocess.run(["sh", "-c", script], check=True, env={"PATH": os.environ["PATH"], "HELPER_ROOT": str(root), **env})
 
 
+def test_shared_policy_updates_in_place_and_stale_profiles_are_rejected(tmp_path):
+    from agent_runtime import CHECK_POLICY_SCRIPT, PUBLISH_SCRIPT
+
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    inode = managed.stat().st_ino
+    for version, mode in enumerate(("manual", "smart"), 1):
+        files = {"MANAGED_YAML": json.dumps({"approvals": {"mode": mode}}),
+                 "MANAGED_ENV": f"TANGGOU_POLICY_VERSION={version}"}
+        _run_helper_script(PUBLISH_SCRIPT, tmp_path, **files)
+        _run_helper_script(CHECK_POLICY_SCRIPT, tmp_path, **files)
+        assert managed.stat().st_ino == inode
+        assert json.loads((managed / "config.yaml").read_text())["approvals"]["mode"] == mode
+    assert _run_profile_script(tmp_path, HERMES_MANAGED_DIR=str(managed), MUM_POLICY_VERSION="1") == ([], 1)
+    assert _run_profile_script(tmp_path, HERMES_MANAGED_DIR=str(managed), MUM_POLICY_VERSION="2")[1] == 0
+
+
 def test_data_helper_scripts_create_and_remove_one_users_directory(tmp_path):
     from agent_runtime import PREPARE_SCRIPT, REMOVE_SCRIPT, container_relative_dir
 
     rel = container_relative_dir(OWNER_UUID, CONTAINER_UUID)
     manifest = json.dumps({"container_id": CONTAINER_UUID, "container": "?? $(touch pwned)"}, ensure_ascii=False)
-    common = {"CONTAINER_REL": rel, "OWNER_ID": OWNER_UUID, "MANAGED_YAML": '{"approvals":{"mode":"manual"}}',
-              "MANAGED_ENV": "TANGGOU_POLICY_VERSION=1\n"}
+    common = {"CONTAINER_REL": rel, "OWNER_ID": OWNER_UUID}
     # Without HOME_UID (host-install mode); with it, the container's root chowns hermes-home to the image's user.
     _run_helper_script(PREPARE_SCRIPT, tmp_path, CONTAINER_MANIFEST=manifest, **common)
     user_dir = tmp_path / rel
     assert (user_dir / "hermes-home").is_dir()
-    assert json.loads((user_dir / "managed" / "config.yaml").read_text())["approvals"]["mode"] == "manual"
-    assert (user_dir / "managed" / ".env").read_text() == common["MANAGED_ENV"]
+    assert not (user_dir / "managed").exists()
     assert json.loads((user_dir / "container.json").read_text()) == json.loads(manifest)
     assert oct((user_dir / "hermes-home").stat().st_mode & 0o777) == "0o700"
     assert not (tmp_path / "pwned").exists()
@@ -2400,10 +2448,14 @@ def test_add_host_creates_the_hosts_file_with_this_machine_first(tmp_path, monke
                 "image": "img", "data_root": host.data_root or settings.agent_data_root, "hermes": None}
 
     monkeypatch.setattr(hosts, "probe_host", fake_probe)
+    monkeypatch.setattr(hosts, "PodmanRuntime", lambda settings: env.runtime)
+    from policy import Policy, publish
+    publish(env.database_url, env.client.app.state.secret_box, Policy.model_validate(DEFAULTS))
     settings = Settings(database_url=env.database_url, jwt_secret="t" * 48, podman_url="unix:///run/user/1000/podman/podman.sock")
     url = "ssh://zhengc@10.0.0.12/run/user/1001/podman/podman.sock"
     assert hosts.add_host(settings, "node-2", url, max_agents=None, data_root="/home/zhengc/multiusermgmt_data",
                           identity=None, local_max_agents=None) == 0
+    assert "TANGGOU_POLICY_VERSION=1" in env.runtime.policies["node-2"][1]
     document = json.loads(hosts_file.read_text())
     assert document == {"hosts": [
         {"name": "local", "podman_url": "unix:///run/user/1000/podman/podman.sock", "max_agents": 3},

@@ -64,7 +64,6 @@ class FakeTerminalProgram(threading.Thread):
 
 
 class FakeRuntime:
-    public_base_url = "https://testserver/AgentService"
 
     def profile_file(self, spec, profile, action, name, data=b""):
         key = (spec.host, spec.container_name, profile, name)
@@ -80,8 +79,13 @@ class FakeRuntime:
             return self.files[key]
         return b""
 
-    def publish_policy(self, spec):
-        self.policy = spec.policy
+    def sync_policy(self, host, config, dotenv, *, check):
+        self._reach(host)
+        if check:
+            if self.policies.get(host) != (config, dotenv):
+                raise RuntimeUnavailable("host policy mismatch")
+        else:
+            self.policies[host] = (config, dotenv)
 
     def apply_resources(self, spec):
         self.resources = spec.policy
@@ -90,6 +94,7 @@ class FakeRuntime:
 
     def __init__(self) -> None:
         self.files = {}
+        self.policies = {}
         self.hosts: dict[str, str] = {}  # container name -> host it was created on
         self.down: set[str] = set()      # hosts whose Podman is unreachable
         self.containers: dict[str, ContainerInfo] = {}

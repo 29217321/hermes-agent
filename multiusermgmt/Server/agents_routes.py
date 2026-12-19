@@ -50,8 +50,7 @@ AGENT_SELECT = """SELECT a.id, a.user_id, a.name, a.status, a.profile, a.error, 
                          c.id AS container_row, c.host, c.container_name, c.container_id, c.image, c.data_dir,
                          a.selected_model_id, m.id AS effective_model_id, d.policy,
                          (m.attributes->>'name') || ' ' || (m.attributes->>'version') AS model_name,
-                         m.attributes AS capabilities, COALESCE(d.config_version,0) AS config_version,
-                         ARRAY(SELECT id FROM platform_models WHERE enabled ORDER BY position) AS enabled_ids
+                         m.attributes AS capabilities, COALESCE(d.config_version,0) AS config_version
                     FROM agents a LEFT JOIN user_containers c ON c.user_id = a.user_id
                     LEFT JOIN platform_defaults d ON d.singleton
                     LEFT JOIN platform_models m ON m.id=COALESCE(a.selected_model_id,d.default_model_id) AND m.enabled"""
@@ -113,7 +112,6 @@ async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, box: Secr
     agent_id = agent["id"]
     await conn.execute("SELECT id FROM agents WHERE id=%s FOR UPDATE", (agent_id,))
     agent = await load_agent(conn, agent_id)
-    await run_in_threadpool(runtime.publish_policy, container_spec(agent, runtime))
     selected = agent["effective_model_id"]
     model = ModelConfig(model=policy.alias(selected), api_token=box.relay_token(agent_id)) if selected else None
     values, soul = await load_agent_settings(conn, agent_id)
@@ -128,6 +126,8 @@ async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, box: Secr
         if not (agent["capabilities"] or {}).get("supports_reasoning"):
             values.pop("agent.reasoning_effort", None)
     env = {**model_env(model), **settings_env(values, soul)}
+    if defaults:
+        env["MUM_POLICY_VERSION"] = str(agent["config_version"])
     # Hermes checks the raw profile (not Managed Scope) for an explicit, current answer.
     settings = ["telemetry.shared_metrics.enabled=false", "telemetry.shared_metrics.send=false",
                 "telemetry.shared_metrics.offer_version=2"]
@@ -157,10 +157,10 @@ async def has_model(conn: AsyncConnection, agent_id: uuid.UUID) -> bool:
     return bool(row and row["effective_model_id"])
 
 
-def container_spec(row: dict, runtime: AgentRuntime) -> ContainerSpec:
+def container_spec(row: dict) -> ContainerSpec:
     return ContainerSpec(container_id=str(row["container_row"]), owner_id=str(row["user_id"]),
                          container_name=row["container_name"], image=row["image"], host=row["host"],
-                         data_dir=row["data_dir"], policy=policy.runtime_policy(row, runtime.public_base_url))
+                         data_dir=row["data_dir"], policy=policy.runtime_policy(row))
 
 
 async def _check_selection(conn: AsyncConnection, selected: uuid.UUID | None) -> None:
@@ -279,11 +279,17 @@ async def provision_agent(pool: AsyncConnectionPool, runtime: AgentRuntime, box:
     """Start the user's container if needed, then create and configure the agent's profile in it."""
     async with pool.connection() as conn:
         row = await load_agent(conn, agent_id)
+    if row is None:
+        logger.warning("Agent %s disappeared before provisioning", agent_id)
+        return
     note = None
     async with _user_guard(pool, row["user_id"]) as conn:
         try:
             row = await load_agent(conn, agent_id)
-            container_id = await run_in_threadpool(runtime.ensure_container, container_spec(row, runtime))
+            if row is None:
+                logger.warning("Agent %s disappeared during provisioning", agent_id)
+                return
+            container_id = await run_in_threadpool(runtime.ensure_container, container_spec(row))
             try:
                 await _write_profile(conn, runtime, box, row)
             except ProfileError as exc:
@@ -470,7 +476,9 @@ async def resume_agent(agent_id: uuid.UUID, user: CurrentUserDep, settings: Sett
             marked = await cur.fetchone() is not None
             if marked:
                 agent = await load_agent(conn, agent_id)
-                await run_in_threadpool(runtime.ensure_container, container_spec(agent, runtime))
+                if agent is None:
+                    raise RuntimeUnavailable("Agent disappeared during resume")
+                await run_in_threadpool(runtime.ensure_container, container_spec(agent))
                 # Serves the parked profile again, with settings and connectors saved while it was paused.
                 stored = await connectors.load_all(conn, box, agent_id)
                 try:
@@ -509,9 +517,9 @@ async def _remove_agent(pool: AsyncConnectionPool, runtime: AgentRuntime, agent:
         if agent["container_name"]:
             try:
                 if last:
-                    await run_in_threadpool(runtime.remove_container, container_spec(agent, runtime))
+                    await run_in_threadpool(runtime.remove_container, container_spec(agent))
                 else:
-                    await run_in_threadpool(runtime.ensure_container, container_spec(agent, runtime))
+                    await run_in_threadpool(runtime.ensure_container, container_spec(agent))
                     await run_in_threadpool(runtime.delete_profile, agent["host"], agent["container_name"],
                                             agent["profile"])
             except ProfileError as exc:

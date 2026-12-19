@@ -30,6 +30,7 @@ import json
 import os
 import re
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import psycopg
@@ -38,6 +39,7 @@ from psycopg.rows import dict_row
 from agent_runtime import PodmanRuntime, RuntimeUnavailable
 from config import LOCAL_HOST, SERVER_DIR, ConfigError, HostConfig, Settings, load_hosts_file, load_settings, parse_env_file
 from placement import ACTIVE_STATUSES
+from policy import sync_hosts
 
 
 RESERVED_BYTES = 2 * 1024**3  # left to the OS (and, on the master, PostgreSQL and the server)
@@ -135,6 +137,11 @@ def add_host(settings: Settings, name: str, url: str, *, max_agents: int | None,
     print(f"  ✓ 镜像 {facts['image']} 已存在，数据目录 {facts['data_root']} 可写")
     if facts["hermes"]:
         print(f"  {name} 的 Hermes 版本：{facts['hermes']}")
+    target = dataclasses.replace(settings, agent_hosts=(new,))
+    with closing(PodmanRuntime(target)) as runtime:
+        if sync_hosts(target, runtime):
+            raise RuntimeUnavailable(f"{name} 全局受管配置发布失败")
+    print(f"  ✓ 已将全局受管配置发布到 {name}:{target.data_root(name)}/managed")
     write_hosts_file(path, updated_hosts(document, local, host_entry(new)))
     print(f"已写入 {path}（共 {len(json.loads(path.read_text())['hosts'])} 台主机）")
     if not configured:

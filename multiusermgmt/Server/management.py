@@ -153,11 +153,16 @@ def configure_console(app: FastAPI) -> None:
         return {"version": version, "counts": counts, "items": items}
 
     async def sync_outstanding(username: str):
+        failed_hosts = await asyncio.to_thread(policy.sync_hosts, state.settings, state.runtime)
         async with state.pool.connection() as conn:
-            rows = await (await conn.execute("""SELECT id, user_id FROM agents WHERE status='running'
-                                                 AND config_sync_status IN ('pending','failed')""")).fetchall()
+            rows = await (await conn.execute("""SELECT a.id, a.user_id, c.host FROM agents a
+                JOIN user_containers c ON c.user_id=a.user_id WHERE a.status='running'
+                AND a.config_sync_status IN ('pending','failed')""")).fetchall()
         failed = applied = 0
         for row in rows:
+            if row["host"] in failed_hosts:
+                failed += 1
+                continue
             try:
                 if await agents_routes.apply_running_profile(state.pool, state.runtime, state.secret_box,
                                                              row["user_id"], row["id"]):
@@ -166,13 +171,16 @@ def configure_console(app: FastAPI) -> None:
                 failed += 1
                 logger.exception("Failed to publish defaults to agent %s", row["id"])
         logger.info("Admin %s synchronized profiles: applied=%d failed=%d", username, applied, failed)
-        return {"applied": applied, "failed": failed}
+        return {"applied": applied, "failed": failed, "failed_hosts": failed_hosts}
 
     @app.post("/api/sync/retry")
     async def retry(username: str = Depends(admin)):
         if publishing.locked():
             raise HTTPException(409, "正在同步配置，请稍后再试")
         async with publishing:
+            async with state.pool.connection() as conn:
+                if not await (await conn.execute("SELECT 1 FROM platform_defaults")).fetchone():
+                    raise HTTPException(409, "尚未发布平台策略")
             return await sync_outstanding(username)
 
     @app.put("/api/defaults")
@@ -198,12 +206,14 @@ def configure_console(app: FastAPI) -> None:
             applied = failed = 0
             for user in users:
                 async with agents_routes._user_guard(state.pool, user["user_id"]) as conn:
-                    row = await (await conn.execute(agents_routes.AGENT_SELECT +
-                        " WHERE a.user_id=%s AND a.status IN ('running','paused') LIMIT 1", (user["user_id"],))).fetchone()
+                    async with conn.cursor(row_factory=psycopg.rows.dict_row) as cursor:
+                        await cursor.execute(agents_routes.AGENT_SELECT +
+                            " WHERE a.user_id=%s AND a.status IN ('running','paused') LIMIT 1", (user["user_id"],))
+                        row = await cursor.fetchone()
                     if not row:
                         continue
                     try:
-                        spec = agents_routes.container_spec(row, state.runtime)
+                        spec = agents_routes.container_spec(row)
                         await asyncio.to_thread(state.runtime.apply_resources, spec)
                         applied += 1
                     except RuntimeUnavailable:

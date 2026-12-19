@@ -186,6 +186,10 @@ async function load() {
 
 const syncLabels = {applied: "已同步", pending: "等待同步", failed: "同步失败"};
 const states = {running: "运行中", paused: "已暂停", creating: "创建中"};
+function syncSummary(result) {
+  const hosts = result.failed_hosts.length ? `全局配置发布失败的主机：${result.failed_hosts.join("、")}。` : "全局配置已发布到所有主机。";
+  return `${hosts}智能体同步成功 ${result.applied}，未完成 ${result.failed}。`;
+}
 async function refreshSync(retry = false) {
   const note = $("#sync-note");
   $("#refresh").disabled = $("#retry").disabled = true;
@@ -216,8 +220,9 @@ async function refreshSync(retry = false) {
       }
       return card;
     }));
-    $("#retry").disabled = !items.some(item => item.status === "running" && item.config_sync_status !== "applied");
-    note.textContent = result ? `重试完成：成功 ${result.applied}，失败 ${result.failed}。` :
+    $("#retry").disabled = !version;
+    if (result && (result.failed_hosts.length || result.failed)) note.className = "error";
+    note.textContent = result ? syncSummary(result) :
       items.length ? "" : "暂无可同步的智能体。";
   } catch (error) {
     note.className = "error";
@@ -291,9 +296,10 @@ form.onsubmit = async event => {
     } catch (error) {
       throw new Error(`配置已保存，但重新加载失败，请刷新页面。${error.message}`);
     }
-    statusLine.className = result.failed ? "error" : "";
-    statusLine.textContent = `配置已保存，已同步 ${result.applied} 个智能体。` +
-      (result.failed ? `${result.failed} 个同步失败，请前往“配置同步”查看并重试。` : "");
+    const incomplete = result.failed_hosts.length || result.failed;
+    statusLine.className = incomplete ? "error" : "";
+    statusLine.textContent = "配置已保存。" + syncSummary(result) +
+      (incomplete ? "请前往“配置同步”重试。" : "");
   });
 };
 $("#deploy").onclick = async () => {

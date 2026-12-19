@@ -1,6 +1,7 @@
 """The installer and console publish the same validated, versioned policy."""
 
 import json
+import logging
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -11,7 +12,8 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import agent_settings
-from agent_runtime import MAX_PROFILE_FILE_MIB, RuntimePolicy
+from agent_runtime import MAX_PROFILE_FILE_MIB, AgentRuntime, RuntimePolicy, RuntimeUnavailable
+from config import Settings
 from schemas import ModelConfigIn
 from secretbox import SecretBox
 
@@ -163,8 +165,13 @@ def alias(model_id: UUID) -> str:
     return f"tanggou-{model_id.hex}"
 
 
-def runtime_policy(row: dict, public_url: str) -> RuntimePolicy:
+def runtime_policy(row: dict) -> RuntimePolicy:
     values = row["policy"] or Policy().model_dump()
+    return RuntimePolicy(memory_mb=values["memory_mb"], cpus=values["cpus"], pids=values["pids"],
+                         timeout=values["timeout"])
+
+
+def managed_files(values: dict, public_url: str) -> tuple[str, str]:
     managed = {
         "model": {"provider": "custom", "base_url": public_url.rstrip("/") + "/api/relay/v1",
                   "api_mode": "chat_completions"},
@@ -173,7 +180,23 @@ def runtime_policy(row: dict, public_url: str) -> RuntimePolicy:
         "mcp": {"auto_reload_on_config_change": False},
     }
     # Catalog aliases only. No provider addresses, provider credentials or user input in dotenv.
-    names = ",".join(alias(item) for item in row["enabled_ids"])
-    env = f"TANGGOU_MODELS={names}\nTANGGOU_POLICY_VERSION={row['config_version']}\n"
-    return RuntimePolicy(memory_mb=values["memory_mb"], cpus=values["cpus"], pids=values["pids"],
-                         timeout=values["timeout"], managed_yaml=json.dumps(managed), managed_env=env)
+    names = ",".join(alias(UUID(item["id"])) for item in values["models"] if item["enabled"])
+    return json.dumps(managed), f"TANGGOU_MODELS={names}\nTANGGOU_POLICY_VERSION={values['config_version']}"
+
+
+def sync_hosts(settings: Settings, runtime: AgentRuntime, *, check: bool = False) -> list[str]:
+    failed = []
+    with psycopg.connect(settings.database_url, row_factory=dict_row) as conn:
+        # Serialize installer, admin saves and retries; never publish an earlier caller's stale snapshot.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('tanggou:policy'))")
+        values = read_policy(conn)
+        if not values["config_version"]:
+            raise ValueError("尚未初始化平台策略")
+        config, dotenv = managed_files(values, settings.public_base_url)
+        for host in settings.hosts():
+            try:
+                runtime.sync_policy(host.name, config, dotenv, check=check)
+            except RuntimeUnavailable:
+                logging.getLogger(__name__).exception("Global policy sync failed on %s", host.name)
+                failed.append(host.name)
+    return failed

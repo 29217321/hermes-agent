@@ -135,9 +135,13 @@ cd ~/hermes-mum/multiusermgmt
 
 “智能体运行环境配置”设置每个**用户容器**共用的 CPU、内存和进程上限。保存后新容器采用新限制；显式应用到已有容器前请核对当前负载，降低内存可能影响运行中的任务。命令超时针对后续单次执行，不是交互式 PTY 的寿命。资源部署与 Profile 同步分别操作。
 
-“智能体全局配置”设置默认时区、审批、轮数上限与禁用工具。容器内 `/etc/hermes/` 是受平台管理的只读挂载，`config.yaml` 固定自定义模型提供商、平台转发地址、审批、终端后端等；`.env` 只记录可用模型别名及版本，不下发真实上游密钥。用户可缩小任务轮数、额外禁用工具；这两项由服务端合并进 Profile，属于 API 和同步约束，不是文件系统强制限制。
+“智能体全局配置”设置默认时区、审批、轮数上限与禁用工具。容器内 `/etc/hermes/managed` 是受平台管理的只读挂载，`config.yaml` 固定自定义模型提供商、平台转发地址、审批、终端后端等；`.env` 只记录可用模型别名及版本，不下发真实上游密钥。用户可缩小任务轮数、额外禁用工具；这两项由服务端合并进 Profile，属于 API 和同步约束，不是文件系统强制限制。
 
-这两个文件不是 `init.sh` 安装到主机 `/etc` 的文件。平台首次准备容器数据目录时生成它们，在启动已停止的容器前和同步 Profile 时重新发布（包括管理端同步、启动新的 Console 进程）。同一容器的 Profile 共用这一层。Hermes 按字段合并，受管的 `model.provider` 优先，但同级的 `model.default` 仍来自各自 Profile；受管 `.env` 中的同名变量也优先。只读挂载保护的是受管文件，不是整个 Profile。
+PostgreSQL 中的版本化策略是唯一配置来源。`./init.sh` 在第 2 阶段把这两个文件发布到每台主机的 `<AGENT_DATA_ROOT>/managed/`，无需先创建用户。重复初始化保留已保存策略并重新生成文件；`--check` 用只读挂载核对文件内容，不写配置。添加从机时先发布当前策略，成功后才登记主机。无需写入宿主机的 `/etc/hermes`。
+
+ManagementConsole 保存后先更新全部主机（包括没有用户的主机），再同步运行中的 Profile。主机失败时页面列出主机名；修复后在“配置同步”重试，无需增加策略版本。用户创建智能体、恢复容器、启动 Console 均不会写入全局配置。所有用户容器共享本机同一目录，`HERMES_MANAGED_DIR=/etc/hermes/managed`。文件替换后现有挂载即可读取新内容，但已运行的 Hermes 进程可能缓存配置，不能视为已热加载。
+
+Hermes 按字段合并，受管的 `model.provider` 优先，但同级的 `model.default` 仍来自各自 Profile；受管 `.env` 中的同名变量也优先。只读挂载保护的是受管文件，不是整个 Profile。
 
 首次发布前为 V0，首次发布为 V1，此后每次保存平台配置版本加一。个人修改不增加平台版本。发布时在同一事务中保存默认值并将创建中、运行中和已暂停的智能体标为等待同步；提交后通过 Podman 和 `hermes -p <profile> config set/unset` 同步运行中的 profile。新建、恢复和重新启动控制台程序也会读取最新值。
 
@@ -307,7 +311,7 @@ df -h /var/lib
 
 脚本挂载到 `/srv/tanggou-agents`，核对 Loop 后端文件和 `prjquota,noexec,nosuid,nodev`，备份并更新 `/etc/fstab` 供开机挂载。验证后设置 `AGENT_DATA_ROOT=/srv/tanggou-agents/data` 和所选额度。原目录 `users/` 非空时拒绝切换，不迁移、不删除已有数据。先完成各节点的存储设置再加入集群。
 
-容器的 `/opt/data` 和只读的 `/etc/hermes` 绑定挂载也显式设置 `noexec,nosuid,nodev`。分别禁止直接执行该挂载上的程序、忽略 setuid/setgid 及文件 capabilities、不把该挂载上的设备节点当作设备使用。原生 Console 的 `protect` 步骤检查容器内实际数据挂载。`noexec` **不能阻止解释器读取脚本**，也不限制其他挂载；不能替代容器、网络和权限隔离。不要把这三个选项施加到系统根目录。
+容器的 `/opt/data` 和只读的 `/etc/hermes/managed` 绑定挂载也显式设置 `noexec,nosuid,nodev`。分别禁止直接执行该挂载上的程序、忽略 setuid/setgid 及文件 capabilities、不把该挂载上的设备节点当作设备使用。原生 Console 的 `protect` 步骤检查容器内实际数据挂载。`noexec` **不能阻止解释器读取脚本**，也不限制其他挂载；不能替代容器、网络和权限隔离。不要把这三个选项施加到系统根目录。
 
 宿主机安装模式的网关和 PTY 通过只读运行环境启动，不在用户数据中创建可执行文件。基础镜像内的 `/usr/local/bin/hermes` 提供交互式 CLI 入口；已有本地基础镜像时，先执行 `./init.sh --build-base-image` 再创建测试容器。
 
@@ -621,7 +625,7 @@ hermes -p <profile> chat -Q --continue=web-console --create-if-missing --query=<
 - **如何交给 Hermes：** 保存时，服务用 `podman exec` 在用户的容器里运行配置脚本（`agent_runtime.PROFILE_SCRIPT`），设置作为环境变量传入（`MUM_CONFIG_SET` 每行一个 `键=值`，`MUM_SOUL` 为身份设定文本）。脚本逐项运行 `hermes -p <profile> config set`，对以前设置过、现在已删除的键运行 `config unset`，并写入该 profile 的 `SOUL.md`（Hermes 原来的 `SOUL.md` 先备份，清除身份设定时恢复）。用户输入只作为数据传递，不会成为脚本的一部分。恢复 Agent 时服务会重新应用一次，所以 Agent 自己改动这些键会被平台的设置覆盖；平台未管理的其他配置保持不变。
 - **何时生效：** 不重启容器，同一用户的其他 Agent 不受影响。Hermes 在一个会话中保持同一份系统提示词（便于提示词缓存），所以新的身份设定和性格要从**下一个会话**开始生效：点击"开始新话题"（`POST /api/agents/{id}/console/new-session`），或保存时带 `"new_session": true`。浏览器中的对话记录保留，之前的会话仍在 Agent 自己的历史中。
 
-**Agent 数据如何持久保存：** 每个用户容器的数据目录 `<AGENT_DATA_ROOT>/users/<用户>/containers/<容器>/hermes-home` 以**读写**方式绑定挂载到容器的 `/opt/data`，它就是 Hermes 的 `HERMES_HOME`（宿主机安装模式下也是 `HOME`）。同级的 `managed` 目录以**只读**方式挂载到 `/etc/hermes`。宿主安装模式还只读挂载 Hermes 安装目录、依赖环境和 Python。容器启动时打开 `gateway.multiplex_profiles`，一个 `hermes gateway run` 同时服务 `/opt/data/profiles/` 下的所有 profile。每个 Agent 的配置、转发凭据、记忆、技能、会话、定时任务和日志写在独立的 `/opt/data/profiles/agent-<ID 前 12 位>/` 中，所以：
+**Agent 数据如何持久保存：** 每个用户容器的数据目录 `<AGENT_DATA_ROOT>/users/<用户>/containers/<容器>/hermes-home` 以**读写**方式绑定挂载到容器的 `/opt/data`，它就是 Hermes 的 `HERMES_HOME`（宿主机安装模式下也是 `HOME`）。主机共享的 `<AGENT_DATA_ROOT>/managed` 目录以**只读**方式挂载到 `/etc/hermes/managed`。宿主安装模式还只读挂载 Hermes 安装目录、依赖环境和 Python。容器启动时打开 `gateway.multiplex_profiles`，一个 `hermes gateway run` 同时服务 `/opt/data/profiles/` 下的所有 profile。每个 Agent 的配置、转发凭据、记忆、技能、会话、定时任务和日志写在独立的 `/opt/data/profiles/agent-<ID 前 12 位>/` 中，所以：
 
 | 操作 | 用户容器 | 该 Agent 的 profile | 容器内其他位置（如 `/tmp`、容器里装的软件） |
 |---|---|---|---|

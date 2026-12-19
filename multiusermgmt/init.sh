@@ -2206,7 +2206,7 @@ cmd_setup_master() {
   step_ports
   step_write_env
   require_setup_ready
-  step_bootstrap policy_setup "模型与运行策略"
+  step_bootstrap policy_setup "模型、运行策略与所有用户共享的 Hermes 受管配置"
   step_slave_key
   require_setup_ready
   configure_unit "$UNIT_NAME"

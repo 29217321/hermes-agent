@@ -63,7 +63,7 @@ def stored(row):
 
 async def transfer(runtime, agent, action, name, data=b""):
     try:
-        return await run_in_threadpool(runtime.profile_file, container_spec(agent, runtime),
+        return await run_in_threadpool(runtime.profile_file, container_spec(agent),
                                        agent["profile"], action, name, data)
     except RuntimeUnavailable as exc:
         logger.warning("Profile file operation %s failed for %s", action, agent["id"], exc_info=True)

@@ -2,7 +2,7 @@
 
 import argparse
 import getpass
-import os
+from contextlib import closing
 import sys
 import warnings
 from uuid import uuid4
@@ -11,8 +11,9 @@ import psycopg
 from psycopg.rows import dict_row
 from pydantic import ValidationError
 
+from agent_runtime import MANAGED_DIR, PodmanRuntime
 from config import load_settings
-from policy import Policy, read_policy, save_policy
+from policy import Policy, read_policy, save_policy, sync_hosts
 from secretbox import SecretBox
 
 
@@ -108,23 +109,28 @@ def setup(check: bool) -> None:
     settings = load_settings()
     if not settings.public_base_url.startswith("https://"):
         sys.exit("模型转发需要容器可访问的 HTTPS 地址，请检查 PUBLIC_BASE_URL。")
-    with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as conn:
+    with psycopg.connect(settings.database_url, row_factory=dict_row) as conn:
         current = read_policy(conn)
         if current["config_version"] != 0:
             current.pop("updated_at", None)
             Policy.model_validate(current)
-            print("已验证现有模型和运行策略，未做更改。")
-            return
-        if check:
+            print("已验证现有模型和运行策略，保留管理端保存的配置。")
+        elif check:
             sys.exit(3)
-        if not sys.stdin.isatty():
-            sys.exit("尚未发布平台策略，请在交互终端运行 ./init.sh。")
-        conn.rollback()  # Do not hold a transaction open during the prompts.
-        box = SecretBox(settings.model_config_key)
-        policy = prompt_policy()
-        save_policy(conn, box, policy)
-        conn.commit()
-        print("模型和运行策略已发布。")
+        else:
+            if not sys.stdin.isatty():
+                sys.exit("尚未发布平台策略，请在交互终端运行 ./init.sh。")
+            conn.rollback()
+            save_policy(conn, SecretBox(settings.model_config_key), prompt_policy())
+            print("模型和运行策略已写入数据库。")
+    action = "只读校验" if check else "发布并校验"
+    for host in settings.hosts():
+        print(f"    {action}全局 config.yaml 和 .env：{host.name}:{settings.data_root(host.name)}/managed"
+              f" → 所有用户容器 {MANAGED_DIR}（只读）")
+    with closing(PodmanRuntime(settings)) as runtime:
+        failed = sync_hosts(settings, runtime, check=check)
+    if failed:
+        sys.exit(f"全局受管配置{action}失败：{'、'.join(failed)}。请检查主机、镜像和数据目录后重新运行 ./init.sh。")
 
 
 def main() -> None:
