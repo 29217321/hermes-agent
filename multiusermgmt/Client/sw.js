@@ -3,7 +3,7 @@
 // Paths are relative to this script, so the app works at the site root or under a prefix such as
 // /AgentService/ (behind BackendService).
 const CACHE_PREFIX = 'hermes-mum-shell-';
-const CACHE = `${CACHE_PREFIX}v32`;
+const CACHE = `${CACHE_PREFIX}v33`;
 const API_PREFIX = new URL('api/', self.location).pathname;
 const SHELL = [
   './',
@@ -16,6 +16,7 @@ const SHELL = [
   'js/pwa.js',
   'js/router.js',
   'js/terminal.js',
+  'js/voice.js',
   'js/attachments.js',
   'js/views/account.js',
   'js/views/agent-config.js',

@@ -26,7 +26,7 @@ const fileTypes = [
 const limitKeys = new Map(fileTypes.flatMap(({ key, accept }) =>
   Object.values(accept).flat().map(ext => [ext.slice(1), key])));
 
-export function attachments(agent, element, toggleKeys, latest, send, notice) {
+export function attachments(agent, element, inputControls, latest, send, notice) {
   const path = `api/agents/${agent.id}/attachments`;
   const tray = h('div', { class: 'file-tray', hidden: true });
   const dialog = document.querySelector('#file-dialog').content.firstElementChild.cloneNode(true);
@@ -262,7 +262,7 @@ export function attachments(agent, element, toggleKeys, latest, send, notice) {
   submit.classList.add('btn-primary');
   submit.hidden = true;
   element.append(h('div', { class: 'file-toolbar', role: 'group', 'aria-label': '智能体文件' },
-    tray, files, toggleKeys, submit, latest), dialog);
+    tray, files, inputControls, submit, latest), dialog);
   function busy(value) {
     pending = tray.inert = value;
     submit.disabled = value || !writable;

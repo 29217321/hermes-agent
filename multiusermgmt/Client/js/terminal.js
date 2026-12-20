@@ -4,6 +4,7 @@ import { Terminal } from '../vendor/xterm/xterm.js';
 import { FitAddon } from '../vendor/xterm/addon-fit.js';
 import { api } from './api.js';
 import { attachments } from './attachments.js';
+import { voiceInput } from './voice.js';
 import { h, isPhone } from './dom.js';
 
 const RETRY_DELAYS = [1000, 2000, 5000, 10000, 20000];
@@ -120,7 +121,13 @@ export function createTerminal(agent, { paused = false } = {}) {
     },
   }, '⌨︎');
   element.append(keys);
-  const files = attachments(agent, element, toggleKeys, latest, sendJson, showNotice);
+  const voice = voiceInput(element, text => {
+    if (!writable || exited || disposed || ws?.readyState !== WebSocket.OPEN) return false;
+    term.paste(text);
+    term.input('\r');
+    return true;
+  });
+  const files = attachments(agent, element, [toggleKeys, voice.button], latest, sendJson, showNotice);
   const fit = new FitAddon();
   term.loadAddon(fit);
   function updateLatest() {
@@ -157,6 +164,7 @@ export function createTerminal(agent, { paused = false } = {}) {
   function setWriter(enabled, connected = false) {
     writable = enabled;
     keys.inert = !enabled;
+    voice.enable(enabled && !exited);
     newChat.hidden = !enabled;
     files.setAccess(connected, enabled);
     term.options.disableStdin = !enabled;
@@ -202,7 +210,11 @@ export function createTerminal(agent, { paused = false } = {}) {
     term.options.fontSize = mobile.matches ? 13 : 14;
     refit();
   };
-  const onVisible = () => { if (document.visibilityState === 'visible') { refit(); if (!ws && !closed) connect(); } };
+  const onVisible = () => {
+    if (document.hidden) return voice.abort();
+    refit();
+    if (!ws && !closed) connect();
+  };
 
   function onMessage(event) {
     if (closed || closeReason) return;
@@ -238,6 +250,8 @@ export function createTerminal(agent, { paused = false } = {}) {
       showNotice('');
     } else if (message.type === 'reset') {
       files.reset();
+      voice.reset();
+      voice.enable(writable);
       term.reset();
       exited = false;
       if (writable) state.textContent = '就绪';
@@ -248,6 +262,7 @@ export function createTerminal(agent, { paused = false } = {}) {
       focus();
     } else if (message.type === 'exited') {
       exited = true;
+      voice.enable(false);
       files.release();
       if (writable) {
         state.textContent = '已退出 · 按回车重新启动';
@@ -356,6 +371,7 @@ export function createTerminal(agent, { paused = false } = {}) {
     window.visualViewport?.addEventListener('resize', refit);
     window.addEventListener('orientationchange', refit);
     document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('pagehide', voice.abort);
     document.fonts?.ready.then(refit);
     if (paused) lock('智能体已暂停，恢复后可以继续对话并查看之前的记录。');
     else connect();
@@ -375,6 +391,7 @@ export function createTerminal(agent, { paused = false } = {}) {
       }
     },
     dispose: () => {
+      voice.enable(false);
       files.reset();
       closed = true;
       disposed = true;
@@ -385,6 +402,7 @@ export function createTerminal(agent, { paused = false } = {}) {
       window.visualViewport?.removeEventListener('resize', refit);
       window.removeEventListener('orientationchange', refit);
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('pagehide', voice.abort);
       ws?.close(1000, 'left');
       ws = null;
       term.dispose();
