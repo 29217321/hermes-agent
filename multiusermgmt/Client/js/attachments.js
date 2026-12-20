@@ -26,7 +26,7 @@ const fileTypes = [
 const limitKeys = new Map(fileTypes.flatMap(({ key, accept }) =>
   Object.values(accept).flat().map(ext => [ext.slice(1), key])));
 
-export function attachments(agent, element, latest, send, notice) {
+export function attachments(agent, element, toggleKeys, latest, send, notice) {
   const path = `api/agents/${agent.id}/attachments`;
   const tray = h('div', { class: 'file-tray', hidden: true });
   const dialog = document.querySelector('#file-dialog').content.firstElementChild.cloneNode(true);
@@ -74,6 +74,7 @@ export function attachments(agent, element, latest, send, notice) {
     uploadInfo = null;
   });
   const drafts = new Set();
+  let connected = false;
   let writable = false;
   let pending = false;
   let epoch = 0;
@@ -96,7 +97,7 @@ export function attachments(agent, element, latest, send, notice) {
   }
   async function remove(item) {
     if (pending) return;
-    if (item.id) await api(`${path}/${item.id}`, { method: 'DELETE' });
+    if (item.id && writable) await api(`${path}/${item.id}`, { method: 'DELETE' });
     forget(item);
   }
   function card(name, bytes) {
@@ -110,7 +111,7 @@ export function attachments(agent, element, latest, send, notice) {
     return item;
   }
   async function add(files) {
-    if (!files.length || pending || !writable) return;
+    if (!files.length || pending || !connected) return;
     const version = epoch;
     try {
       const { limits, vision, extensions } = await (uploadInfo ?? api(path));
@@ -180,8 +181,8 @@ export function attachments(agent, element, latest, send, notice) {
     rows.textContent = '加载中…';
     if (!index) {
       countLabel.textContent = '';
-      pickers.hidden = !writable || pending;
-      hint.textContent = !writable ? '当前窗口只读' : pending ? '正在发送附件…' : '正在读取上传限制…';
+      pickers.hidden = true;
+      hint.textContent = '正在读取上传限制…';
       uploadInfo = api(path);
     }
     try {
@@ -208,15 +209,16 @@ export function attachments(agent, element, latest, send, notice) {
     }
   }
   function showUploads(data, rows) {
-    const canAdd = data.limits.enabled && writable && !pending;
+    const canAdd = data.limits.enabled && connected && !pending;
     picker.accept = data.extensions.map(ext => `.${ext}`).join(',');
     pickers.hidden = !canAdd;
     if (canAdd) {
       const limits = fileTypes.map(({ key, description }) => `${description}小于 ${data.limits[key]} MiB`);
-      hint.textContent = `每次最多 ${data.limits.count} 个附件，${limits.join('，')}。` +
+      hint.textContent = (writable ? '' : '可上传。关闭占用控制台的其他窗口，取得输入权后即可发送。') +
+        `每次最多 ${data.limits.count} 个附件，${limits.join('，')}。` +
         (data.vision ? '单次发送图片合计不超过 30 MiB。' : '当前模型不支持图片，请先切换模型。');
     } else {
-      hint.textContent = !data.limits.enabled ? '平台未开启附件功能' : pending ? '正在发送附件…' : '当前窗口只读';
+      hint.textContent = !data.limits.enabled ? '平台未开启附件功能' : pending ? '正在发送附件…' : '控制台未连接，连接后可上传。';
     }
     countLabel.textContent = `（${data.items.length}）`;
     if (!data.items.length) rows.textContent = '暂无历史附件';
@@ -260,9 +262,11 @@ export function attachments(agent, element, latest, send, notice) {
   submit.classList.add('btn-primary');
   submit.hidden = true;
   element.append(h('div', { class: 'file-toolbar', role: 'group', 'aria-label': '智能体文件' },
-    tray, files, submit, latest), dialog);
+    tray, files, toggleKeys, submit, latest), dialog);
   function busy(value) {
-    pending = tray.inert = submit.disabled = value;
+    pending = tray.inert = value;
+    submit.disabled = value || !writable;
+    submit.textContent = writable ? '发送附件' : '等待输入权';
   }
   function reset() {
     epoch++;
@@ -271,9 +275,15 @@ export function attachments(agent, element, latest, send, notice) {
     drafts.forEach(forget);
   }
   return {
-    setWritable(value) {
-      if (writable !== value) reset();
-      writable = value;
+    setAccess(online, writer) {
+      if (connected === online && writable === writer) return;
+      connected = online;
+      writable = writer;
+      if (!connected) reset();
+      else {
+        busy(pending);
+        if (dialog.open && !panels[0].hidden) select(0);
+      }
     },
     release() { busy(false); },
     reset,

@@ -48,13 +48,13 @@ export function consolePrefs(agent) {
   }
 }
 
-function phoneKeys(term) {
+function terminalKeys(term) {
   const keys = [
     ['Esc', '取消', '\x1b'], ['Tab', '制表或补全', '\t'],
     ['←', '向左', 'D'], ['↑', '向上', 'A'], ['↓', '向下', 'B'], ['→', '向右', 'C'],
     ['确定', '确定（回车）', '\r'],
   ];
-  return h('div', { class: 'term-keys', role: 'group', 'aria-label': '终端快捷键', inert: true },
+  return h('div', { class: 'term-keys', role: 'group', 'aria-label': '终端快捷键', inert: true, hidden: true },
     keys.map(([label, name, code]) => h('button', {
       type: 'button', 'aria-label': name, title: name,
       // Keep the system keyboard open if the terminal already has focus.
@@ -108,9 +108,19 @@ export function createTerminal(agent, { paused = false } = {}) {
     fontSize: mobile.matches ? 13 : 14,
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", "Microsoft YaHei Mono", monospace',
   });
-  const keys = isPhone ? phoneKeys(term) : null;
-  if (keys) element.append(keys);
-  const files = attachments(agent, element, latest, sendJson, showNotice);
+  const keys = terminalKeys(term);
+  const toggleKeys = h('button', {
+    type: 'button', class: 'term-bar-btn term-key-toggle', 'aria-label': '虚拟键盘',
+    'aria-expanded': 'false', title: '显示虚拟键盘',
+    onPointerDown: event => event.preventDefault(),
+    onClick: () => {
+      keys.hidden = !keys.hidden;
+      toggleKeys.setAttribute('aria-expanded', String(!keys.hidden));
+      toggleKeys.title = keys.hidden ? '显示虚拟键盘' : '隐藏虚拟键盘';
+    },
+  }, '⌨︎');
+  element.append(keys);
+  const files = attachments(agent, element, toggleKeys, latest, sendJson, showNotice);
   const fit = new FitAddon();
   term.loadAddon(fit);
   function updateLatest() {
@@ -144,11 +154,11 @@ export function createTerminal(agent, { paused = false } = {}) {
   function focus() {
     if (writable && !isPhone && !mobile.matches) term.focus();
   }
-  function setWriter(enabled) {
+  function setWriter(enabled, connected = false) {
     writable = enabled;
-    if (keys) keys.inert = !enabled;
+    keys.inert = !enabled;
     newChat.hidden = !enabled;
-    files.setWritable(enabled);
+    files.setAccess(connected, enabled);
     term.options.disableStdin = !enabled;
     if (term.textarea) {
       term.textarea.readOnly = !enabled;
@@ -213,7 +223,7 @@ export function createTerminal(agent, { paused = false } = {}) {
     try { message = JSON.parse(event.data); } catch { return; }
     if (message.type === 'readonly') {
       replaying = false;
-      setWriter(message.active === false);
+      setWriter(message.active === false, true);
       state.textContent = writable ? (exited ? '已退出 · 按回车重新启动' : '就绪') : '只读 · 另一窗口正在使用控制台';
       if (writable) focus();
     } else if (message.type === 'attached') {

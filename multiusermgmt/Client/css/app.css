@@ -351,6 +351,7 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .term-notice[data-tone="error"] { color: #ff9f87; }
 .term-notice[data-tone="info"] { color: #ddc3aa; }
 .term-keys {
+  width: min(100%, 34rem); justify-self: center;
   display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)) minmax(3rem, 1.4fr);
   gap: 4px; padding: 4px 6px; user-select: none; -webkit-user-select: none;
 }
@@ -363,6 +364,8 @@ input:focus, textarea:focus { border-color: var(--brand-2); outline: none; box-s
 .terminal .term-keys button:last-child { background: #fcc986; color: #402b20; border-color: #eaa157; }
 .term-keys button:active { filter: brightness(1.25); transform: translateY(1px); }
 .term-keys[inert] { opacity: .5; }
+.term-key-toggle { min-width: 2.6rem; padding: 0 .4rem; font: 22px/1.25 sans-serif; }
+.terminal[data-theme] .term-key-toggle[aria-expanded="true"] { background: #fcc986; border-color: #eaa157; color: #402b20; }
 .short-viewport .term-keys button { min-height: 36px; }
 .tiny-viewport .term-keys button { min-height: 30px; }
 .file-toolbar {
