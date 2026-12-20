@@ -4,7 +4,7 @@ import { Terminal } from '../vendor/xterm/xterm.js';
 import { FitAddon } from '../vendor/xterm/addon-fit.js';
 import { api } from './api.js';
 import { attachments } from './attachments.js';
-import { h } from './dom.js';
+import { h, isPhone } from './dom.js';
 
 const RETRY_DELAYS = [1000, 2000, 5000, 10000, 20000];
 const CLOSE_REASONS = {
@@ -48,6 +48,24 @@ export function consolePrefs(agent) {
   }
 }
 
+function phoneKeys(term) {
+  const keys = [
+    ['Esc', '取消', '\x1b'], ['Tab', '制表或补全', '\t'],
+    ['←', '向左', 'D'], ['↑', '向上', 'A'], ['↓', '向下', 'B'], ['→', '向右', 'C'],
+    ['确定', '确定（回车）', '\r'],
+  ];
+  return h('div', { class: 'term-keys', role: 'group', 'aria-label': '终端快捷键', inert: true },
+    keys.map(([label, name, code]) => h('button', {
+      type: 'button', 'aria-label': name, title: name,
+      // Keep the system keyboard open if the terminal already has focus.
+      onPointerDown: event => event.preventDefault(),
+      onClick: () => {
+        const prefix = term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[';
+        term.input(/[A-D]/.test(code) ? prefix + code : code);
+      },
+    }, label)));
+}
+
 export function createTerminal(agent, { paused = false } = {}) {
   const mobile = window.matchMedia('(max-width: 760px)');
   let prefs = consolePrefs(agent);
@@ -78,7 +96,6 @@ export function createTerminal(agent, { paused = false } = {}) {
       h('span', { class: 'term-dots', 'aria-hidden': 'true' }, h('i', {}), h('i', {}), h('i', {})),
       h('span', { class: 'term-title' }, agent.name), newChat, state),
     screen, notice);
-  const files = attachments(agent, element, latest, sendJson, showNotice);
   function applyFrameTheme() {
     element.dataset.theme = prefs.theme;
     element.style.setProperty('--term-bg', THEMES[prefs.theme].background);
@@ -91,6 +108,9 @@ export function createTerminal(agent, { paused = false } = {}) {
     fontSize: mobile.matches ? 13 : 14,
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", "Microsoft YaHei Mono", monospace',
   });
+  const keys = isPhone ? phoneKeys(term) : null;
+  if (keys) element.append(keys);
+  const files = attachments(agent, element, latest, sendJson, showNotice);
   const fit = new FitAddon();
   term.loadAddon(fit);
   function updateLatest() {
@@ -122,10 +142,11 @@ export function createTerminal(agent, { paused = false } = {}) {
     notice.hidden = !text;
   }
   function focus() {
-    if (writable && !mobile.matches) term.focus();
+    if (writable && !isPhone && !mobile.matches) term.focus();
   }
   function setWriter(enabled) {
     writable = enabled;
+    if (keys) keys.inert = !enabled;
     newChat.hidden = !enabled;
     files.setWritable(enabled);
     term.options.disableStdin = !enabled;

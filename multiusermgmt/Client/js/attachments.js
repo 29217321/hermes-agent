@@ -1,5 +1,5 @@
 import { api } from './api.js';
-import { confirmDialog, h, formatTime } from './dom.js';
+import { confirmDialog, h, formatTime, isPhone } from './dom.js';
 
 const button = (text, onClick) => h('button', { class: 'btn btn-small', type: 'button', onClick }, text);
 const size = bytes => bytes < 1024 ** 2 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1024 ** 2).toFixed(2)} MB`;
@@ -50,7 +50,7 @@ export function attachments(agent, element, latest, send, notice) {
     }
   };
   photo.onclick = () => camera.click();
-  photo.hidden = !(navigator.userAgentData?.mobile ?? /Android.+Mobile|iPhone|iPod/i.test(navigator.userAgent));
+  photo.hidden = !isPhone;
   dialog.querySelector('.dialog-close').onclick = () => dialog.close();
   const hint = content.querySelector('.file-limits');
   const countLabel = content.querySelector('h4 span');

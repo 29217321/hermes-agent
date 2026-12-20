@@ -1,5 +1,7 @@
 // Small DOM and formatting helpers. Text is always inserted as text nodes, never as HTML.
 
+export const isPhone = navigator.userAgentData?.mobile ?? /Android.+Mobile|iPhone|iPod/i.test(navigator.userAgent);
+
 export function h(tag, props = {}, ...children) {
   const el = document.createElement(tag);
   for (const [key, value] of Object.entries(props ?? {})) {
