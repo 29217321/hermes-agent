@@ -130,7 +130,9 @@ cd ~/hermes-mum/multiusermgmt
 
 管理 PWA 位于 `ManagementConsole/`，接口在 `Server/management.py`。与用户端共用 PostgreSQL，但使用独立的 `admin_users`、`admin_sessions` 和 `platform_defaults` 表。登录会话 8 小时有效，连续 5 次密码错误锁定 15 分钟。退出使服务器端会话失效。离线只缓存静态界面，不缓存接口数据。
 
-“后端模型管理”维护 `platform_models` 目录。仅使用可信的 HTTPS Chat Completions 服务；地址填写到 `/v1` 等 API 根路径，不含 `/chat/completions`。同地址留空保留密钥，换地址必须重新输入。启用模型时必须指定一个已启用的默认模型。停用后不再接受新请求；显式选中该模型的智能体需重新选择。仍被引用的模型不能删除。
+“模型管理”按模型独立保存。“保存此项”只发布当前卡片，不提交其他模型或设置页的草稿。“取消”丢弃新增项或还原已有模型。首个启用的模型保存后自动成为默认模型，之后需在顶部选择已保存且启用的模型，点击“保存默认模型”切换。只有已保存的模型可以确认删除；平台默认模型需先切换，仍被智能体引用的模型不能删除。
+
+仅使用可信的 HTTPS Chat Completions 服务；地址填写到 `/v1` 等 API 根路径，不含 `/chat/completions`。同地址留空保留密钥，换地址必须重新输入。停用后不再接受新请求；显式选中该模型的智能体需重新选择。
 
 安装向导和管理台新增模型时预填通义千问 Qwen4-Max（`qwen4-max`）。API 地址填写 OpenAI 兼容根地址（如 `https://api.example.com/v1`），中继自动追加 `/chat/completions`。无需填写上下文窗口，平台不设置 `model.context_length`。Hermes 自行解析窗口；使用中继别名时可能无法识别真实模型，当前 Hermes 最终回退到 256,000 tokens，这不是上游保证的容量。若超限，请缩短输入、减少附件或开始新话题。用 `journalctl --user -u hermes-mum.service --since "10 minutes ago" | grep "Model relay"` 检查转发：`request_bytes` 是请求字节数，不是 token 数；`context_overflow=True` 表示上游明确返回了已识别的上下文错误码。没有转发记录时先核查 Hermes 日志和容器到平台的连接。不要在排障时分享凭据或原始请求。
 

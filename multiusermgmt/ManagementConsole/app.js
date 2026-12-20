@@ -18,7 +18,8 @@ const fields = form.elements;
 const login = $("#login");
 const statusLine = $("#status");
 const catalog = $("#models");
-const defaultModel = fields.default_model_id;
+const defaultModel = $("#model select");
+const saveDefault = $("#save-default");
 const runtimeFields = ["memory_mb", "cpus", "pids", "timeout"];
 const storageFields = ["images_mb", "files_mb", "audio_mb", "video_mb", "agent_mb", "user_mb", "draft_hours", "keep_days"];
 const toolsets = {
@@ -62,8 +63,8 @@ async function api(path, method = "GET", data) {
 }
 
 function showPanel(name) {
-  form.hidden = name === "sync";
-  statusLine.hidden = form.hidden;
+  form.hidden = name === "sync" || name === "model";
+  statusLine.hidden = name === "sync";
   for (const button of document.querySelectorAll("nav button")) {
     const id = button.getAttribute("aria-controls");
     $(`#${id}`).hidden = name !== id;
@@ -77,27 +78,31 @@ for (const button of document.querySelectorAll("nav button")) {
   button.onclick = () => showPanel(button.getAttribute("aria-controls"));
 }
 
-function refreshModels(selected = defaultModel.value) {
-  const options = [new Option("不设置默认模型", "")];
-  for (const card of catalog.children) {
-    const inputs = modelInputs(card);
-    const label = `${inputs.name.value.trim() || "未命名模型"} · ${inputs.version.value.trim() || "未填版本"}`;
-    if (inputs.enabled.checked) options.push(new Option(label, card.dataset.id));
-    card.querySelector("summary").textContent = label + (!inputs.enabled.checked ? " · 已停用" :
-      card.dataset.id === selected ? " · 默认" : "");
-  }
-  defaultModel.replaceChildren(...options);
-  defaultModel.required = options.length > 1;
-  defaultModel.value = options.some(item => item.value === selected) ? selected : "";
+function refreshModels(selected = published.default_model_id) {
+  const options = published.models.filter(model => model.enabled)
+    .map(model => new Option(`${model.name} · ${model.version}`, model.id));
+  defaultModel.disabled = !options.length;
+  defaultModel.replaceChildren(...(options.length ? options : [new Option("暂无启用的模型", "")]));
+  defaultModel.value = options.some(item => item.value === selected) ? selected : published.default_model_id || "";
+  saveDefault.hidden = defaultModel.value === (published.default_model_id || "");
+  for (const card of catalog.children) updateSummary(card);
+}
+
+function updateSummary(card) {
+  const inputs = modelInputs(card);
+  const label = `${inputs.name.value.trim() || "未命名模型"} · ${inputs.version.value.trim() || "未填版本"}`;
+  const state = !inputs.enabled.checked ? " · 已停用" : card.dataset.id === published.default_model_id ? " · 默认" : "";
+  card.querySelector("summary").textContent = label + state + (card.dataset.draft ? " · 未保存" : "");
 }
 
 function modelInputs(card) {
   return Object.fromEntries([...card.querySelectorAll("[data-field]")].map(input => [input.dataset.field, input]));
 }
 
-function addModel(model) {
+function modelCard(model, isNew = false) {
   const card = $("#model-template").content.firstElementChild.cloneNode(true);
   card.dataset.id = model.id;
+  if (isNew) card.dataset.draft = "true";
   const inputs = modelInputs(card);
   for (const [key, input] of Object.entries(inputs)) {
     if (input.type === "checkbox") input.checked = Boolean(model[key]);
@@ -111,21 +116,44 @@ function addModel(model) {
   };
   inputs.base_url.oninput = inputs.api_token.oninput = updateKey;
   updateKey();
-  inputs.name.oninput = inputs.version.oninput = () => refreshModels();
+  card.oninput = () => {
+    card.dataset.draft = "true";
+    updateSummary(card);
+  };
   inputs.enabled.onchange = () => {
-    if (!inputs.enabled.checked && defaultModel.value === model.id) {
+    if (!inputs.enabled.checked && published.default_model_id === model.id) {
       inputs.enabled.checked = true;
-      showMessage("请先更改平台默认模型。");
+      updateSummary(card);
+      showMessage("请先更改并保存平台默认模型。");
     }
-    refreshModels();
   };
-  card.querySelector(".remove").onclick = async () => {
-    if (defaultModel.value === model.id) return showMessage("请先更改平台默认模型。");
-    if (!await showMessage("确认删除此模型？如已被引用，保存会失败，请改为停用。", "删除模型")) return;
-    card.remove();
-    refreshModels();
+  card.querySelector("form").onsubmit = event => {
+    event.preventDefault();
+    const entry = readModel(card);
+    const models = isNew ? [...published.models, entry] :
+      published.models.map(item => item.id === model.id ? entry : item);
+    const default_model_id = published.default_model_id || (entry.enabled ? entry.id : null);
+    publish({models, default_model_id}, "模型已保存。", card);
   };
-  catalog.append(card);
+  card.querySelector(".secondary").onclick = () => {
+    if (isNew) {
+      card.remove();
+      $("#add-model").focus();
+    } else {
+      const restored = modelCard(model);
+      card.replaceWith(restored);
+      restored.querySelector("summary").focus();
+    }
+    statusLine.textContent = "";
+  };
+  const remove = card.querySelector(".remove");
+  remove.hidden = isNew;
+  remove.onclick = async () => {
+    if (published.default_model_id === model.id) return showMessage("请先更改并保存平台默认模型。");
+    if (!await showMessage(`确认删除「${model.name} · ${model.version}」？仍被引用的模型不能删除。`, "删除模型")) return;
+    await publish({models: published.models.filter(item => item.id !== model.id)}, "模型已删除。", card);
+  };
+  updateSummary(card);
   return card;
 }
 
@@ -139,18 +167,17 @@ function readModel(card) {
   return model;
 }
 
-defaultModel.onchange = () => refreshModels();
+defaultModel.onchange = () => { saveDefault.hidden = defaultModel.value === published.default_model_id; };
+saveDefault.onclick = () => publish({default_model_id: defaultModel.value}, "默认模型已保存。");
 $("#add-model").onclick = () => {
-  const card = addModel({id: crypto.randomUUID(), enabled: true, supports_tools: true,
-    name: "通义千问", version: "Qwen4-Max", model: "qwen4-max"});
+  const card = modelCard({id: crypto.randomUUID(), enabled: true, supports_tools: true,
+    name: "通义千问", version: "Qwen4-Max", model: "qwen4-max"}, true);
+  catalog.append(card);
   card.open = true;
-  refreshModels();
   modelInputs(card).name.focus();
 };
 form.addEventListener("invalid", event => {
   showPanel(event.target.closest("section").id);
-  const card = event.target.closest("details");
-  if (card) card.open = true;
 }, true);
 
 function renderTools(disabled) {
@@ -171,17 +198,24 @@ async function load() {
   $("#user").textContent = username;
   form.reset();
   published = data;
-  catalog.replaceChildren();
-  data.models.forEach(addModel);
-  refreshModels(data.default_model_id);
+  catalog.replaceChildren(...data.models.map(model => modelCard(model)));
+  refreshModels();
+  renderSettings(data);
+  $("#welcome").hidden = true;
+  $("#console").hidden = false;
+}
+
+function renderSettings(data) {
   for (const key of [...runtimeFields, "timezone", "approvals", "max_turns"]) fields[key].value = data[key];
   renderTools(data.disabled_toolsets);
   fields.uploads.checked = data.storage.enabled;
   fields.file_count.value = data.storage.count;
   for (const key of storageFields) fields[key].value = data.storage[key];
-  $("#updated").textContent = data.updated_at ? `V${data.config_version} · ${new Date(data.updated_at).toLocaleString()}` : "尚未发布";
-  $("#welcome").hidden = true;
-  $("#console").hidden = false;
+  updateVersion();
+}
+
+function updateVersion() {
+  $("#updated").textContent = published.updated_at ? `V${published.config_version} · ${new Date(published.updated_at).toLocaleString()}` : "尚未发布";
 }
 
 const syncLabels = {applied: "已同步", pending: "等待同步", failed: "同步失败"};
@@ -257,7 +291,7 @@ $("#logout").onclick = async () => {
   }
 };
 async function runChange(message, action) {
-  form.inert = true;
+  form.inert = $("#model").inert = true;
   $("#logout").disabled = true;
   $("nav").inert = true;
   statusLine.className = "";
@@ -269,7 +303,7 @@ async function runChange(message, action) {
     statusLine.className = "error";
     statusLine.textContent = error.message;
   } finally {
-    form.inert = false;
+    form.inert = $("#model").inert = false;
     $("#logout").disabled = false;
     $("nav").inert = false;
     statusLine.scrollIntoView({block: "nearest"});
@@ -278,9 +312,6 @@ async function runChange(message, action) {
 form.onsubmit = async event => {
   event.preventDefault();
   const data = {
-    config_version: published.config_version,
-    models: [...catalog.children].map(readModel),
-    default_model_id: defaultModel.value || null,
     timezone: fields.timezone.value.trim(), approvals: fields.approvals.value,
     max_turns: fields.max_turns.valueAsNumber,
     disabled_toolsets: [...document.querySelectorAll("#tools input:checked")].map(input => input.value),
@@ -288,23 +319,43 @@ form.onsubmit = async event => {
   for (const key of runtimeFields) data[key] = fields[key].valueAsNumber;
   data.storage = {enabled: fields.uploads.checked, count: fields.file_count.valueAsNumber};
   for (const key of storageFields) data.storage[key] = fields[key].valueAsNumber;
-  await runChange("正在保存并同步到智能体…", async () => {
+  await publish(data, "配置已保存。");
+};
+
+function publish(changes, message, card) {
+  // The API publishes one versioned policy. Never include drafts from another editor.
+  const data = {...published, ...changes};
+  delete data.updated_at;
+  return runChange("正在保存并同步到智能体…", async () => {
     const result = await api("defaults", "PUT", data);
-    for (const input of catalog.querySelectorAll("[data-field=api_token]")) input.value = "";
+    if (card) modelInputs(card).api_token.value = "";
+    let saved;
     try {
-      await load();
+      saved = (await api("defaults")).defaults;
     } catch (error) {
       throw new Error(`配置已保存，但重新加载失败，请刷新页面。${error.message}`);
     }
+    if (saved.config_version !== data.config_version + 1) {
+      throw new Error("配置已保存，随后又被其他管理员更新。请刷新页面后再编辑。");
+    }
+    published = saved;
+    if (card) {
+      const entry = saved.models.find(item => item.id === card.dataset.id);
+      if (entry) card.replaceWith(modelCard(entry));
+      else card.remove();
+    }
+    refreshModels(defaultModel.value);
+    if (changes.storage) renderSettings(saved);
+    else updateVersion();
     const incomplete = result.failed_hosts.length || result.failed;
     statusLine.className = incomplete ? "error" : "";
-    statusLine.textContent = "配置已保存。" + syncSummary(result) +
+    statusLine.textContent = message + syncSummary(result) +
       (incomplete ? "请前往“配置同步”重试。" : "");
   });
-};
+}
 $("#deploy").onclick = async () => {
   if (runtimeFields.some(key => fields[key].valueAsNumber !== published[key])) {
-    return showMessage("运行环境配置尚未保存，请先保存全部配置。");
+    return showMessage("运行环境配置尚未保存，请先保存运行、存储和全局配置。");
   }
   if (!await showMessage("将已保存的资源限制部署到已有容器，可能中断任务和对话。确定继续吗？", "确认部署")) return;
   await runChange("正在部署资源限制…", async () => {

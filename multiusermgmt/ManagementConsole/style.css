@@ -32,14 +32,15 @@ fieldset { min-width:0; border:0; padding:0; margin:0 }
 legend { font-weight:600 }
 .grid,.checks { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr)); column-gap:16px }
 .checks { grid-template-columns:repeat(auto-fit,minmax(125px,1fr)); row-gap:12px }
-.checks label,.model-card footer label { margin:0 }
+.checks label { margin:0 }
+.model-card footer label { margin:0 auto 0 0 }
 .model-card { padding:16px 20px; background:var(--card); border:1px solid var(--line); border-radius:14px; margin:12px 0; overflow-wrap:anywhere }
 .model-card[open] summary { margin-bottom:20px }
-.remove { margin-left:auto; color:var(--danger); background:#fce4de }
+.remove { color:var(--danger); background:#fce4de }
 #add-model { margin-top:12px; background:var(--tint); color:var(--rust) }
 #deploy { background:var(--warning) }
 #deploy:hover:not(:disabled), #refresh:hover:not(:disabled) { background:#603d25 }
-#add-model:hover:not(:disabled), dialog .secondary:hover:not(:disabled) { background:#fdd094 }
+#add-model:hover:not(:disabled), .secondary:hover:not(:disabled) { background:#fdd094 }
 .remove:hover:not(:disabled) { background:#f8cfc4 }
 #welcome { min-height:100vh; min-height:100dvh; display:grid; place-items:center; padding:20px; background:radial-gradient(ellipse at center,var(--tint),transparent 70%),var(--paper) }
 #login,article { background:var(--card); border-radius:16px; padding:clamp(20px,4vw,36px); border:1px solid var(--line); box-shadow:0 5px 22px #7f553415 }
@@ -75,7 +76,7 @@ dialog::backdrop { background:#3020167a }
 .dialog-head h2 { margin:0; font-size:18px }
 .dialog-head button { padding:0; width:44px; font-size:24px }
 dialog p { margin:20px; font-size:15px }
-dialog .secondary { color:var(--muted); background:var(--paper) }
+.secondary { color:var(--muted); background:var(--paper) }
 .dialog-actions { justify-content:flex-end; border-top:1px solid var(--line) }
 #status:not(:empty) { padding:14px; background:var(--card); border-left:4px solid currentColor }
 .counts { display:grid; grid-template-columns:repeat(3,1fr); gap:8px }
@@ -100,5 +101,7 @@ summary { cursor:pointer; font-weight:600 }
   nav button { text-align:center; margin:0; padding:8px 2px }
   .counts div { padding:10px; font-size:14px }
   footer button { width:100% }
+  .model-card footer label { width:100% }
+  .model-card footer button { flex:1 1 auto; width:auto }
   main { padding-bottom:calc(20px + env(safe-area-inset-bottom)) }
 }

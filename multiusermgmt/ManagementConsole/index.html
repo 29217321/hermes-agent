@@ -40,19 +40,20 @@
       </nav>
       <main>
         <small>平台配置 / TangGou Cloud Agent</small>
-        <form id="defaults" autocomplete="off">
           <section id="model">
             <h1>模型管理</h1>
             <p>用户可以指定已启用的模型，或跟随平台默认模型。名称、版本、简介和能力会展示给用户。</p>
             <article>
               <label>平台默认模型<select name="default_model_id"></select></label>
-              <p>有启用的模型时必须指定默认模型。只可删除未被引用的模型；已被选用的模型请改为停用。</p>
+              <p>首个启用的模型保存后自动成为默认模型。只可删除未被引用的模型；已被选用的模型请改为停用。</p>
+              <button type="button" id="save-default" hidden>保存默认模型</button>
             </article>
             <div id="models"></div>
             <button type="button" id="add-model">＋ 添加模型</button>
             <template id="model-template">
               <details class="model-card">
                 <summary></summary>
+                <form autocomplete="off">
                 <div class="grid">
                   <label>显示名称<input data-field="name" required maxlength="80"></label>
                   <label>版本<input data-field="version" required maxlength="64" placeholder="如 2026-01"></label>
@@ -69,11 +70,15 @@
                 </div>
                 <footer>
                   <label class="check"><input data-field="enabled" type="checkbox">启用模型</label>
-                  <button class="remove" type="button">删除模型</button>
+                  <button type="submit">保存此项</button>
+                  <button class="secondary" type="button">取消</button>
+                  <button class="remove" type="button" hidden>删除模型</button>
                 </footer>
+                </form>
               </details>
             </template>
           </section>
+        <form id="defaults" autocomplete="off" hidden>
           <section id="runtime" hidden>
             <h1>智能体运行环境配置</h1>
             <p>同一用户的智能体共享容器。保存后资源限制只用于新建容器，执行超时从下次执行起生效。</p>
@@ -127,7 +132,7 @@
               </fieldset>
             </article>
           </section>
-          <footer class="save-actions"><span id="updated"></span><button>保存全部配置</button></footer>
+          <footer class="save-actions"><span id="updated"></span><button>保存运行、存储和全局配置</button></footer>
           <p>保存后先发布各主机的全局配置，再同步运行中的智能体。暂停的智能体恢复时同步。已有容器的资源限制需单独部署。</p>
         </form>
         <section id="sync" hidden>
