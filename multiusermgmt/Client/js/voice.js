@@ -1,7 +1,7 @@
 import { dialogHeader, h } from './dom.js';
 
 const LANGUAGE = { langs: ['zh-CN'], processLocally: true, quality: 'dictation' };
-const UNAVAILABLE = '此设备或浏览器暂不支持本地中文听写。不会切换到云端识别，请使用键盘输入。';
+const UNAVAILABLE = '此设备浏览器暂不支持本地中文听写，请使用键盘输入。';
 const ERRORS = {
   'not-allowed': '请在浏览器和系统设置中允许本站使用麦克风，再重新长按。',
   'service-not-allowed': '浏览器不允许使用本地语音识别，请检查站点权限。',
