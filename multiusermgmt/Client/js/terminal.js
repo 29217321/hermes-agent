@@ -50,20 +50,25 @@ export function consolePrefs(agent) {
 }
 
 function terminalKeys(term) {
+  const cursor = code => () => (term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + code;
   const keys = [
-    ['Esc', '取消', '\x1b'], ['Tab', '制表或补全', '\t'],
-    ['←', '向左', 'D'], ['↑', '向上', 'A'], ['↓', '向下', 'B'], ['→', '向右', 'C'],
-    ['确定', '确定（回车）', '\r'],
+    ['Esc', 'Esc（退出当前选择）', '\x1b'],
+    ['Home', 'Home（行首）', cursor('H')],
+    ['↑', '向上', cursor('A'), 'term-arrow'],
+    ['End', 'End（行尾）', cursor('F')],
+    ['⌫ 退格', '退格（Backspace）', '\x7f'],
+    ['Tab', 'Tab（制表或补全）', '\t'],
+    ['←', '向左', cursor('D'), 'term-arrow'],
+    ['↓', '向下', cursor('B'), 'term-arrow'],
+    ['→', '向右', cursor('C'), 'term-arrow'],
+    ['↵ 回车', '回车（Enter）', '\r', 'term-enter'],
   ];
   return h('div', { class: 'term-keys', role: 'group', 'aria-label': '终端快捷键', inert: true, hidden: true },
-    keys.map(([label, name, code]) => h('button', {
-      type: 'button', 'aria-label': name, title: name,
+    keys.map(([label, name, code, style]) => h('button', {
+      type: 'button', class: style, 'aria-label': name, title: name,
       // Keep the system keyboard open if the terminal already has focus.
       onPointerDown: event => event.preventDefault(),
-      onClick: () => {
-        const prefix = term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[';
-        term.input(/[A-D]/.test(code) ? prefix + code : code);
-      },
+      onClick: () => term.input(typeof code === 'function' ? code() : code),
     }, label)));
 }
 
