@@ -37,10 +37,10 @@
         <button aria-controls="runtime">智能体运行环境配置</button>
         <button aria-controls="storage">附件与存储管理</button>
         <button aria-controls="global">智能体全局配置</button>
-        <button aria-controls="sync">配置同步</button>
-        <button aria-controls="nodes">服务器运行节点配置</button>
-        <button aria-controls="inventory">运行节点及智能体</button>
+        <button aria-controls="nodes">服务器运行主机配置</button>
+        <button aria-controls="inventory">运行服务器主机及智能体</button>
         <div id="node-tree" hidden></div>
+        <button aria-controls="sync">配置同步及状态</button>
       </nav>
       <main>
         <small>平台配置 / TangGou Cloud Agent</small>
@@ -150,7 +150,8 @@
           <p>保存后先发布各主机的全局配置，再同步运行中的智能体。暂停的智能体恢复时同步。已有安全运行环境的资源限制需单独部署。</p>
         </form>
         <section id="sync" hidden>
-          <h1>配置同步 <span id="version"></span></h1>
+          <h1>配置同步及状态 <span id="version"></span></h1>
+          <p>本页跟踪模型与智能体配置（时区、审批、轮数、禁用工具集和 Skills 等）的同步状态。“刷新状态”只查询进度，不下发配置。主机清单和调度设置请在“服务器运行主机配置”中单独应用。</p>
           <p>按最新平台版本统计。已同步表示配置脚本执行成功，不代表运行中的对话已重新加载。</p>
           <div class="counts">
             <div>已同步<strong id="applied">—</strong></div>
@@ -158,10 +159,10 @@
             <div>同步失败<strong id="failed">—</strong></div>
           </div>
           <footer>
-            <button id="retry" disabled>重新发布主机配置并重试未同步项</button>
+            <button id="retry" disabled>重新发布平台策略并重试未同步项</button>
             <button id="refresh">刷新状态</button>
           </footer>
-          <p>重试会将当前版本重新下发到所有主机，再同步未完成的运行中智能体，不增加版本号。</p>
+          <p>重试会将当前平台策略重新下发到已加载的主机，再同步未完成的运行中智能体，不增加版本号。附件限额和已有安全运行环境的资源部署不在本页统计。</p>
           <details open>
             <summary>同步详情</summary>
             <div id="records"></div>
@@ -169,7 +170,7 @@
           <p id="sync-note" role="status"></p>
         </section>
         <section id="nodes" hidden>
-          <h1>服务器运行节点配置</h1>
+          <h1>服务器运行主机配置</h1>
           <p>每位用户占用一个安全运行环境。上限按创建中或运行中的用户数计算。暂停分配不影响原用户恢复运行。</p>
           <p id="node-state"></p>
           <footer><button id="activate">应用配置并重启服务</button><button class="secondary" id="reload-nodes">刷新清单</button></footer>
@@ -205,8 +206,8 @@
           <p>移除前请先暂停分配并应用，确保没有任何关联用户或托管的安全运行环境。移除仅修改清单，不清理磁盘。</p>
         </section>
         <section id="inventory" hidden>
-          <h1>运行节点及智能体</h1>
-          <p>仅显示管理服务已加载的节点。点击节点查看资源，展开后选择 Podman ID 查看用户和智能体。</p>
+          <h1>运行服务器主机及智能体</h1>
+          <p>仅显示管理服务已加载的主机。点击主机查看资源，展开后选择 Podman ID 查看用户和智能体。</p>
           <button class="secondary" id="refresh-tree">刷新运行信息</button>
           <div id="node-detail" aria-live="polite"></div>
         </section>

@@ -117,6 +117,30 @@ function nodeElement(tag, text) {
   return el;
 }
 
+function detailTable(title, rows, columns) {
+  const table = document.createElement("table");
+  table.createCaption().textContent = title;
+  if (columns) {
+    const header = table.createTHead().insertRow();
+    for (const column of columns) {
+      const th = nodeElement("th", column);
+      th.scope = "col";
+      header.append(th);
+    }
+  }
+  const body = table.createTBody();
+  for (const values of rows) {
+    const row = body.insertRow();
+    values.forEach((value, index) => {
+      const label = !columns && index === 0;
+      const cell = nodeElement(label ? "th" : "td", value ?? "—");
+      if (label) cell.scope = "row";
+      row.append(cell);
+    });
+  }
+  return table;
+}
+
 function renderTree(data) {
   const tree = $("#node-tree");
   for (const host of data.active) {
@@ -137,16 +161,25 @@ function renderTree(data) {
       list.replaceChildren(...info.items.map(item => {
         const leaf = nodeElement("button", item.id.slice(0, 12));
         leaf.title = item.id;
-        leaf.onclick = () => inspectNode(leaf, `${host.name}/${item.id}`, environmentRows);
+        leaf.onclick = () => inspectNode(leaf, `${host.name}/${item.id}`, environmentTables);
         return leaf;
       }));
       if (!info.items.length) list.textContent = "暂无安全运行环境";
-      return [["节点", `${select.textContent} · ${host.name === "local" ? "Master" : "Slave"} · 在线`],
-        ["IP / 地址", host.public_ip || host.address || "未配置"], ["主机名", info.hostname],
-        ["调度", host.draining ? "暂停新用户分配" : "接受新用户"], ["活跃 / 上限", `${info.count} / ${host.max_agents ?? "不限"}`],
-        ["CPU", `${info.cpus ?? "—"} 核 · ${info.arch || "—"}`], ["内存 / 空闲", `${size(info.memory)} / ${size(info.free)}`],
-        ["Podman 存储分区 / 已用", `${size(info.disk)} / ${size(info.used)}`], ["Podman 版本", info.podman],
-        ["数据目录", info.root], ["每用户数据配额", data.quota ? `${data.quota} GiB` : "未配置"]];
+      return [
+        detailTable("主机概览", [
+          ["显示名称", select.textContent], ["主机角色", host.name === "local" ? "主节点 · Master" : "从节点 · Slave"],
+          ["连接状态", "在线"], ["IP / 地址", host.public_ip || host.address || "未配置"],
+          ["主机名", info.hostname], ["Podman 版本", info.podman],
+          ["调度策略", host.draining ? "暂停新用户分配" : "接受新用户"],
+          ["活跃环境 / 上限", `${info.count} / ${host.max_agents ?? "不限"}`],
+        ]),
+        detailTable("计算与存储资源", [
+          ["CPU", `${info.cpus ?? "—"} 核 · ${info.arch || "—"}`],
+          ["内存", `总计 ${size(info.memory)} · 空闲 ${size(info.free)}`],
+          ["Podman 存储分区", `总计 ${size(info.disk)} · 已用 ${size(info.used)}`],
+          ["数据目录", info.root], ["每用户数据配额", data.quota ? `${data.quota} GiB` : "未配置"],
+        ]),
+      ];
     });
     row.append(toggle, select, list);
     tree.append(row);
@@ -158,18 +191,26 @@ function size(bytes) {
   return bytes == null ? "未报告" : `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 }
 
-function environmentRows(info) {
+function environmentTables(info) {
   const date = value => value && !value.startsWith("0001") ? new Date(value).toLocaleString() : "—";
   const states = {running: "运行中", paused: "已暂停", exited: "已退出", stopped: "已停止", creating: "创建中", failed: "失败"};
-  return [["Podman ID", info.id], ["名称", info.name], ["状态", states[info.state] || info.state],
-    ["所属用户 ID", info.owner], ["镜像", info.image], ["创建时间", date(info.created)],
-    ["启动时间", date(info.started)], ["结束时间", date(info.finished)],
-    ["最近活动（环境或智能体更新、终端输入每 15 秒采样）", date(info.activity)],
-    ["关联智能体", info.agents.map(a => `${a.name} · ${states[a.status] || a.status}`).join("、") || "未找到关联记录"],
-    ...info.mounts.map(m => [`${m.Type} · ${m.RW ? "读写" : "只读"}`, `${m.Source} → ${m.Destination}`])];
+  return [
+    detailTable("安全运行环境", [
+      ["名称", info.name], ["状态", states[info.state] || info.state], ["Podman ID", info.id],
+      ["所属用户 ID", info.owner], ["镜像", info.image], ["创建时间", date(info.created)],
+      ["启动时间", date(info.started)], ["结束时间", date(info.finished)], ["最近活动", date(info.activity)],
+    ]),
+    nodeElement("p", "最近活动包括环境或智能体更新、终端输入（每 15 秒采样）。"),
+    info.agents.length ? detailTable("关联智能体",
+      info.agents.map(a => [a.name, states[a.status] || a.status]), ["智能体名称", "运行状态"]) :
+      nodeElement("p", "未找到关联智能体。"),
+    info.mounts.length ? detailTable("目录挂载",
+      info.mounts.map(m => [m.Source, m.Destination, `${m.Type} · ${m.RW ? "读写" : "只读"}`]),
+      ["主机目录", "环境内目录", "类型与权限"]) : nodeElement("p", "暂无目录挂载。"),
+  ];
 }
 
-async function inspectNode(button, path, rows) {
+async function inspectNode(button, path, tables) {
   const request = ++nodeRequest;
   const detail = $("#node-detail");
   $("#node-tree [aria-current]")?.removeAttribute("aria-current");
@@ -178,9 +219,7 @@ async function inspectNode(button, path, rows) {
   try {
     const info = await api(`nodes/${path}`);
     if (request !== nodeRequest) return;
-    const dl = document.createElement("dl");
-    for (const [label, value] of rows(info)) dl.append(nodeElement("dt", label), nodeElement("dd", value ?? "—"));
-    detail.replaceChildren(dl);
+    detail.replaceChildren(...tables(info));
   } catch (error) {
     if (request === nodeRequest) detail.textContent = error.message;
   }
