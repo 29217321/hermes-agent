@@ -235,11 +235,14 @@ def configure_console(app: FastAPI) -> None:
             return await sync_outstanding(username)
 
     @app.post("/api/runtime/apply")
-    async def apply_runtime(username: str = Depends(admin)):
+    async def apply_runtime(config_version: int, username: str = Depends(admin)):
         if publishing.locked():
             raise HTTPException(409, "正在同步配置，请稍后再试")
         async with publishing:
             async with state.pool.connection() as conn:
+                current = await (await conn.execute("SELECT config_version FROM platform_defaults")).fetchone()
+                if not current or current["config_version"] != config_version:
+                    raise HTTPException(409, "配置版本已变更，未部署资源上限。请刷新后重新确认")
                 users = await (await conn.execute("SELECT user_id FROM user_containers WHERE container_id IS NOT NULL")).fetchall()
             applied = failed = 0
             for user in users:

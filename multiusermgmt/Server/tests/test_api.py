@@ -1196,6 +1196,17 @@ def test_management_nodes_stage_apply_and_protect_removal(admin_client, monkeypa
     assert calls[-1] == "restart"
 
 
+def test_inventory_uses_podman_name_and_preserves_detail_id(env, admin_client, monkeypatch):
+    import nodes
+    admin_login(admin_client)
+    monkeypatch.setattr(nodes, "master_identity", lambda: ("master", "192.0.2.1"))
+    monkeypatch.setattr(env.runtime, "node_stats", lambda host: {}, raising=False)
+    item = SimpleNamespace(id="a" * 64, name="tanggou-user-1", state="running")
+    monkeypatch.setattr(env.runtime, "list_managed_containers", lambda host: [item])
+    response = admin_client.get(ADMIN + "nodes/local")
+    assert response.json()["items"] == [{"name": "tanggou-user-1", "id": item.id, "state": "running"}]
+
+
 def test_remove_slave_requires_empty_records_and_runtime(env, monkeypatch, tmp_path):
     import hosts
     from config import HostConfig
@@ -1308,7 +1319,8 @@ def test_new_agents_start_with_the_platform_defaults_and_their_own_choices_win(e
     assert profiles[second["profile"]]["MUM_MODEL_NAME"] == profiles[agent["profile"]]["MUM_MODEL_NAME"]
     assert c.put(url.replace("/model", "/settings"), headers=auth,
                  json={"settings": {"agent.max_turns": 26}}).status_code == 422
-    assert c.post(ADMIN + "runtime/apply", headers=ADMIN_HEADERS).json() == {"applied": 1, "failed": 0}
+    assert c.post(ADMIN + "runtime/apply?config_version=1", headers=ADMIN_HEADERS).status_code == 409
+    assert c.post(ADMIN + "runtime/apply?config_version=2", headers=ADMIN_HEADERS).json() == {"applied": 1, "failed": 0}
     assert env.runtime.resources.memory_mb == 3072
     cleared = {**updated, "config_version": 2, "disabled_skills": []}
     assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=cleared).status_code == 200

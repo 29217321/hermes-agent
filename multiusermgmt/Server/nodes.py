@@ -176,7 +176,7 @@ def register(app, admin, publishing):
         master = await asyncio.to_thread(master_identity) if name == LOCAL_HOST else None
         return {**describe(active[name], master), **stats, "count": counts.get(name, 0),
                 "root": state.settings.data_root(name),
-                "items": [{"id": item.id, "state": item.state} for item in items]}
+                "items": [{"id": item.id, "name": item.name, "state": item.state} for item in items]}
 
     @router.get("/{name}/{identifier}")
     async def details(name: str, identifier: str):

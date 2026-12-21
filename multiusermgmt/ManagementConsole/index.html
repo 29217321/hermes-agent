@@ -35,8 +35,8 @@
         <small>TangGou Cloud Agent</small>
         <button aria-controls="model" aria-current="page">模型管理</button>
         <button aria-controls="runtime">智能体运行环境配置</button>
-        <button aria-controls="storage">附件与存储管理</button>
         <button aria-controls="global">智能体全局配置</button>
+        <button aria-controls="storage">智能体附件与存储管理</button>
         <button aria-controls="sync">智能体配置同步及状态</button>
         <button aria-controls="nodes">服务器运行主机配置</button>
         <button aria-controls="inventory">运行服务器主机及智能体</button>
@@ -85,7 +85,7 @@
         <form id="defaults" autocomplete="off" hidden>
           <section id="runtime" hidden>
             <h1>智能体运行环境配置</h1>
-            <p>同一用户的智能体共享安全运行环境。保存后资源限制只用于新建安全运行环境，执行超时从下次执行起生效。</p>
+            <p>同一用户的智能体共享安全运行环境。默认只为新建环境设置资源上限，执行超时从下次执行起生效。</p>
             <p>CPU、内存和进程上限由非特权 Podman 设置。每台主机的 root 服务 tanggou-isolation.service 核验这三项限制，并负责磁盘配额和网络隔离。修改或部署本页参数不需要重启该服务。执行超时由应用控制。</p>
             <article>
               <div class="grid">
@@ -94,12 +94,12 @@
                 <label>进程数上限<input type="number" name="pids" required min="16" max="65536"></label>
                 <label>执行超时（秒）<input type="number" name="timeout" required min="10" max="86400"></label>
               </div>
-              <p>下方操作将已保存的资源限制部署到已有安全运行环境，可能中断正在运行的任务和对话。请先保存更改，并在低峰期操作。</p>
-              <button type="button" id="deploy">部署到已有安全运行环境</button>
+              <label class="check"><input type="checkbox" id="deploy">同时部署到已有安全运行环境</label>
+              <p>勾选后，保存并同步成功时还会更新已有环境的 CPU、内存和进程上限。降低上限可能中断任务和对话，请在低峰期操作。</p>
             </article>
           </section>
           <section id="storage" hidden>
-            <h1>附件与存储管理</h1>
+            <h1>智能体附件与存储管理</h1>
             <article>
               <label class="check"><input type="checkbox" name="uploads">允许上传、发送附件和导入生成文件</label>
               <p>关闭后仍可下载或删除历史文件。图片需要模型支持图像理解，每次发送图片合计最多 30 MiB。</p>
@@ -146,8 +146,8 @@
               </fieldset>
             </article>
           </section>
-          <footer class="save-actions"><span id="updated"></span><button>保存运行、存储和全局配置</button></footer>
-          <p>保存后先发布各主机的全局配置，再同步运行中的智能体。暂停的智能体恢复时同步。已有安全运行环境的资源限制需单独部署。</p>
+          <footer class="save-actions"><span id="updated"></span><button id="save-settings">保存运行、存储和全局配置</button></footer>
+          <p>保存后先向各主机发布全局配置，再同步运行中的智能体。暂停的智能体恢复时同步。只有在“智能体运行环境配置”中勾选同时部署并确认，才会更新已有环境的资源上限。</p>
         </form>
         <section id="sync" hidden>
           <h1>智能体配置同步及状态 <span id="version"></span></h1>
@@ -206,8 +206,8 @@
           <p>移除前请先暂停分配并应用，确保没有任何关联用户或托管的安全运行环境。移除仅修改清单，不清理磁盘。</p>
         </section>
         <section id="inventory" hidden>
-          <h1>运行服务器主机及智能体</h1>
-          <p>仅显示管理服务已加载的主机。点击主机查看资源，展开后选择 Podman ID 查看用户和智能体。</p>
+          <h1>主节点（Master）主机信息</h1>
+          <p id="inventory-note">查看主节点的调度状态、计算和存储资源。</p>
           <button class="secondary" id="refresh-tree">刷新运行信息</button>
           <div id="node-detail" aria-live="polite"></div>
         </section>

@@ -42,8 +42,7 @@ legend { font-weight:600 }
 .model-card[open] summary { margin-bottom:20px }
 .remove { color:var(--danger); background:#fce4de }
 #add-model { margin-top:12px; background:var(--tint); color:var(--rust) }
-#deploy { background:var(--warning) }
-#deploy:hover:not(:disabled), #refresh:hover:not(:disabled) { background:#603d25 }
+#refresh:hover:not(:disabled) { background:#603d25 }
 #add-model:hover:not(:disabled), .secondary:hover:not(:disabled) { background:#fdd094 }
 .remove:hover:not(:disabled) { background:#f8cfc4 }
 #welcome { min-height:100vh; min-height:100dvh; display:grid; place-items:center; padding:20px; background:radial-gradient(ellipse at center,var(--tint),transparent 70%),var(--paper) }
@@ -72,6 +71,9 @@ nav [aria-current], nav [aria-current]:hover:not(:disabled) { color:var(--rust);
 #node-tree button { padding:9px; text-align:left; overflow-wrap:anywhere }
 #node-tree > div > div { grid-column:2; color:var(--muted); font:14px/1.6 monospace; border-left:1px solid var(--line) }
 #node-tree > div > div button { font:inherit }
+#refresh-tree { border:1px solid var(--brand); background:var(--card); color:var(--brand); box-shadow:0 2px 4px #7f55341a }
+#refresh-tree:hover { background:var(--tint) }
+#refresh-tree:active { background:var(--line); box-shadow:none }
 #node-detail { margin-top:18px; overflow-wrap:anywhere }
 #node-list output { display:block; padding:10px 12px; background:var(--paper); color:var(--muted); border-radius:9px; overflow-wrap:anywhere }
 #node-detail table { width:100%; table-layout:fixed; border-spacing:0; margin-top:20px; text-align:left; background:var(--card); border:1px solid var(--line); border-radius:0 0 12px 12px; overflow:hidden; font-variant-numeric:tabular-nums }

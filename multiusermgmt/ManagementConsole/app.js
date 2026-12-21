@@ -68,7 +68,17 @@ async function api(path, method = "GET", data) {
   return result;
 }
 
+function resetDeployment() {
+  $("#deploy").checked = false;
+  $("#save-settings").textContent = "保存运行、存储和全局配置";
+}
+$("#deploy").onchange = () => {
+  if ($("#deploy").checked) $("#save-settings").textContent = "保存配置并部署资源上限";
+  else resetDeployment();
+};
+
 function showPanel(name) {
+  if (name !== "runtime") resetDeployment();
   form.hidden = !["runtime", "storage", "global"].includes(name);
   $("#node-tree").hidden = name !== "inventory";
   statusLine.hidden = name === "sync";
@@ -381,15 +391,20 @@ form.onsubmit = async event => {
   for (const key of runtimeFields) data[key] = fields[key].valueAsNumber;
   data.storage = {enabled: fields.uploads.checked, count: fields.file_count.valueAsNumber};
   for (const key of storageFields) data.storage[key] = fields[key].valueAsNumber;
-  await publish(data, "配置已保存。");
+  const deploy = !$("#runtime").hidden && $("#deploy").checked;
+  if (deploy && !await showMessage(
+    `将保存运行、存储和全局配置，并把 CPU ${data.cpus} 核、内存 ${data.memory_mb} MB、进程数 ${data.pids} 的上限部署到已有安全运行环境。可能中断任务和对话。`,
+    "确认保存并部署")) return;
+  await publish(data, "配置已保存。", null, deploy);
 };
 
-function publish(changes, message, card) {
+function publish(changes, message, card, deploy = false) {
   // The API publishes one versioned policy. Never include drafts from another editor.
   const data = {...published, ...changes};
   delete data.updated_at;
   return runChange("正在保存并同步到智能体…", async () => {
     const result = await api("defaults", "PUT", data);
+    if (deploy) resetDeployment();
     if (card) modelInputs(card).api_token.value = "";
     let saved;
     try {
@@ -413,19 +428,23 @@ function publish(changes, message, card) {
     statusLine.className = incomplete ? "error" : "";
     statusLine.textContent = message + syncSummary(result) +
       (incomplete ? "请前往“智能体配置同步及状态”重试。" : "");
+    if (!deploy) return;
+    if (incomplete) {
+      statusLine.textContent += "本次未部署资源上限，同步成功后请重新勾选并部署。";
+      return;
+    }
+    statusLine.textContent = "配置已保存，正在部署资源上限…";
+    let deployment;
+    try {
+      deployment = await api(`runtime/apply?config_version=${saved.config_version}`, "POST");
+    } catch (error) {
+      throw new Error(`配置已保存，但未能确认资源部署结果。${error.message}`);
+    }
+    statusLine.className = deployment.failed ? "error" : "";
+    statusLine.textContent = message + syncSummary(result) +
+      `已有安全运行环境部署完成：成功 ${deployment.applied}，失败 ${deployment.failed}。`;
   });
 }
-$("#deploy").onclick = async () => {
-  if (runtimeFields.some(key => fields[key].valueAsNumber !== published[key])) {
-    return showMessage("运行环境配置尚未保存，请先保存运行、存储和全局配置。");
-  }
-  if (!await showMessage("将已保存的资源限制部署到已有安全运行环境，可能中断任务和对话。确定继续吗？", "确认部署")) return;
-  await runChange("正在部署资源限制…", async () => {
-    const result = await api("runtime/apply", "POST");
-    statusLine.className = result.failed ? "error" : "";
-    statusLine.textContent = `已有安全运行环境部署完成：成功 ${result.applied}，失败 ${result.failed}。`;
-  });
-};
 load().catch(error => {
   if (error.message !== "请先登录管理后台") $("#error").textContent = error.message;
 });

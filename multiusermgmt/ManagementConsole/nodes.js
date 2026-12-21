@@ -18,7 +18,10 @@ async function loadNodes(panel) {
   if (panel === "nodes") {
     $("#node-list").replaceChildren();
     $("#activate").disabled = true;
-  } else $("#node-tree").replaceChildren();
+  } else {
+    $("#node-tree").replaceChildren();
+    inventoryHeading("master");
+  }
   try {
     const data = await api("nodes");
     if (request !== nodeRequest) return;
@@ -140,6 +143,16 @@ function detailTable(title, rows, columns) {
   return table;
 }
 
+function inventoryHeading(view) {
+  const [title, note] = {
+    master: ["主节点（Master）主机信息", "查看主节点的调度状态、计算和存储资源。"],
+    host: ["运行服务器主机", "查看主机的调度状态、计算和存储资源。展开主机，按名称选择安全运行环境。"],
+    environment: ["部署的智能体", "查看所选安全运行环境的状态、目录挂载和关联智能体。同一用户的多个智能体共享此环境。"],
+  }[view];
+  $("#inventory h1").textContent = title;
+  $("#inventory-note").textContent = note;
+}
+
 function renderTree(data) {
   const tree = $("#node-tree");
   for (const host of data.active) {
@@ -156,11 +169,11 @@ function renderTree(data) {
       toggle.setAttribute("aria-expanded", String(!list.hidden));
       if (!list.hidden) select.click();
     };
-    select.onclick = () => inspectNode(select, host.name, info => {
+    const showHost = view => inspectNode(select, host.name, view, info => {
       list.replaceChildren(...info.items.map(item => {
-        const leaf = nodeElement("button", item.id.slice(0, 12));
+        const leaf = nodeElement("button", item.name);
         leaf.title = item.id;
-        leaf.onclick = () => inspectNode(leaf, `${host.name}/${item.id}`, environmentTables);
+        leaf.onclick = () => inspectNode(leaf, `${host.name}/${item.id}`, "environment", environmentTables);
         return leaf;
       }));
       if (!info.items.length) list.textContent = "暂无安全运行环境";
@@ -180,10 +193,12 @@ function renderTree(data) {
         ]),
       ];
     });
+    select.onclick = () => showHost(host.name === "local" ? "master" : "host");
     row.append(toggle, select, list);
     tree.append(row);
+    if (host.name === "local") select.click();
   }
-  tree.firstElementChild?.children[1].click();
+  if (!data.active.some(host => host.name === "local")) $("#node-detail").textContent = "管理服务尚未加载主节点。";
 }
 
 function size(bytes) {
@@ -200,17 +215,18 @@ function environmentTables(info) {
       ["启动时间", date(info.started)], ["结束时间", date(info.finished)], ["最近活动", date(info.activity)],
     ]),
     nodeElement("p", "最近活动包括环境或智能体更新、终端输入（每 15 秒采样）。"),
-    info.agents.length ? detailTable("关联智能体",
-      info.agents.map(a => [a.name, states[a.status] || a.status]), ["智能体名称", "运行状态"]) :
-      nodeElement("p", "未找到关联智能体。"),
     info.mounts.length ? detailTable("目录挂载",
       info.mounts.map(m => [m.Source, m.Destination, `${m.Type} · ${m.RW ? "读写" : "只读"}`]),
       ["主机目录", "环境内目录", "类型与权限"]) : nodeElement("p", "暂无目录挂载。"),
+    info.agents.length ? detailTable("关联智能体",
+      info.agents.map(a => [a.name, states[a.status] || a.status]), ["智能体名称", "运行状态"]) :
+      nodeElement("p", "未找到关联智能体。"),
   ];
 }
 
-async function inspectNode(button, path, tables) {
+async function inspectNode(button, path, view, tables) {
   const request = ++nodeRequest;
+  inventoryHeading(view);
   const detail = $("#node-detail");
   $("#node-tree [aria-current]")?.removeAttribute("aria-current");
   button.setAttribute("aria-current", "true");
