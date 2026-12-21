@@ -162,6 +162,10 @@ class FakeRuntime:
         self._reach(host)
         return [c for name, c in self.containers.items() if c.owner_id == owner_id and self.hosts[name] == host]
 
+    def catalog(self, host):
+        self._reach(host)
+        return {"web": True, "stt": False}, {"hermes-agent": "general", "codex": "coding"}
+
     def list_managed_containers(self, host):
         self._reach(host)
         return [c for name, c in self.containers.items() if self.hosts[name] == host]

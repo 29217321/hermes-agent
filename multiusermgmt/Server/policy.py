@@ -2,7 +2,7 @@
 
 import json
 import logging
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -61,6 +61,10 @@ class Storage(BaseModel):
     keep_days: int = Field(30, ge=1, le=365)
 
 
+CatalogName = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[^\s,\x00-\x1f\x7f]+$")]
+ESSENTIAL_SKILLS = {"hermes-agent"}
+
+
 class Policy(BaseModel):
     storage: Storage = Field(default_factory=Storage)
     model_config = ConfigDict(extra="forbid")
@@ -70,7 +74,8 @@ class Policy(BaseModel):
     timezone: str = "Asia/Shanghai"
     approvals: Literal["manual", "smart", "off"] = "manual"
     max_turns: int = Field(default=60, ge=1, le=500)
-    disabled_toolsets: list[str] = Field(default_factory=list)
+    disabled_toolsets: list[CatalogName] = Field(default_factory=list, max_length=512)
+    disabled_skills: list[CatalogName] = Field(default_factory=list, max_length=1024)
     memory_mb: int = Field(default=2048, ge=256, le=1048576)
     cpus: float = Field(default=1, ge=0.1, le=256)
     pids: int = Field(default=512, ge=16, le=65536)
@@ -78,7 +83,11 @@ class Policy(BaseModel):
 
     @model_validator(mode="after")
     def check(self):
-        agent_settings.validate({"timezone": self.timezone, "agent.disabled_toolsets": self.disabled_toolsets}, None)
+        agent_settings.validate({"timezone": self.timezone}, None)
+        if ESSENTIAL_SKILLS.intersection(self.disabled_skills):
+            raise ValueError("Hermes 必需技能不可单独禁用")
+        if any(len(items) != len(set(items)) for items in (self.disabled_toolsets, self.disabled_skills)):
+            raise ValueError("工具集或 Skills 重复")
         enabled = {m.id for m in self.models if m.enabled}
         if len({m.id for m in self.models}) != len(self.models):
             raise ValueError("模型 ID 重复")

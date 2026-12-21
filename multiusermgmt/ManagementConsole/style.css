@@ -33,6 +33,10 @@ legend { font-weight:600 }
 .grid,.checks { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr)); column-gap:16px }
 .checks { grid-template-columns:repeat(auto-fit,minmax(125px,1fr)); row-gap:12px }
 .checks label { margin:0 }
+#global .checks { grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr)); gap:12px; overflow-wrap:anywhere }
+#global .checks input { flex-shrink:0 }
+#global fieldset + fieldset { margin-top:26px }
+#skills p { color:var(--rust); font-weight:600 }
 .model-card footer label { margin:0 auto 0 0 }
 .model-card { padding:16px 20px; background:var(--card); border:1px solid var(--line); border-radius:14px; margin:12px 0; overflow-wrap:anywhere }
 .model-card[open] summary { margin-bottom:20px }

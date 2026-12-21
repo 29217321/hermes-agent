@@ -5,6 +5,7 @@ import getpass
 import logging
 import os
 import sys
+import time
 import warnings
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -58,6 +59,9 @@ def configure_console(app: FastAPI) -> None:
     public = urlsplit(state.settings.public_base_url)
     origin = f"{public.scheme}://{public.netloc}"
     publishing = asyncio.Lock()
+    scanning = asyncio.Lock()
+    catalog_cache = None
+    expires = 0.0
 
     @app.middleware("http")
     async def headers(request: Request, call_next):
@@ -127,6 +131,31 @@ def configure_console(app: FastAPI) -> None:
         response.delete_cookie(COOKIE, path=COOKIE_PATH, secure=True, httponly=True, samesite="strict")
         return {"logged_out": True}
 
+    async def catalog():
+        nonlocal catalog_cache, expires
+        async with scanning:
+            if catalog_cache is not None and time.monotonic() < expires:
+                return catalog_cache
+            tools = {}
+            skills = {}
+            for host in state.settings.hosts():
+                try:
+                    available, installed = await asyncio.to_thread(state.runtime.catalog, host.name)
+                except RuntimeUnavailable:
+                    logger.warning("Hermes catalog failed on %s", host.name, exc_info=True)
+                    raise HTTPException(503, f"无法读取节点 {host.name} 的 Hermes 清单，请检查节点后重试") from None
+                for key, enabled in available.items():
+                    tools[key] = enabled or tools.get(key, False)
+                skills.update(installed)
+            skills["tanggou-connectors"] = "tanggou"
+            catalog_cache = {"toolsets": tools, "skills": skills, "essential": sorted(policy.ESSENTIAL_SKILLS)}
+            expires = time.monotonic() + 60
+            return catalog_cache
+
+    @app.get("/api/catalog")
+    async def read_catalog(_: str = Depends(admin)):
+        return await catalog()
+
     @app.get("/api/defaults")
     async def read(username: str = Depends(admin)):
         async with state.pool.connection() as conn:
@@ -193,6 +222,12 @@ def configure_console(app: FastAPI) -> None:
         async with publishing:
             if nodes.saved_hosts(state.settings) != state.settings.hosts():
                 raise HTTPException(409, "请先应用待生效的节点配置，再发布全局配置")
+            previous = (await read(username))["defaults"]
+            for key in ("toolsets", "skills"):
+                field = f"disabled_{key}"
+                added = set(getattr(data, field)) - set(previous.get(field, []))
+                if added and not added.issubset((await catalog())[key]):
+                    raise HTTPException(422, "工具集或 Skills 不在当前节点清单中，请刷新后重试")
             try:
                 await asyncio.to_thread(policy.publish, state.settings.database_url, state.secret_box, data)
             except ValueError as exc:

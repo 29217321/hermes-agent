@@ -22,14 +22,16 @@ const defaultModel = $("#model select");
 const saveDefault = $("#save-default");
 const runtimeFields = ["memory_mb", "cpus", "pids", "timeout"];
 const storageFields = ["images_mb", "files_mb", "audio_mb", "video_mb", "agent_mb", "user_mb", "draft_hours", "keep_days"];
-const toolsets = {
+const toolsetLabels = {
   web: "网页搜索与提取", browser: "浏览器", terminal: "终端", file: "文件", code_execution: "代码执行",
   vision: "图像理解", video: "视频分析", image_gen: "图像生成", video_gen: "视频生成", x_search: "X 平台搜索",
   tts: "语音合成", skills: "技能", todo: "待办事项", kanban: "任务看板", memory: "记忆",
   session_search: "会话搜索", connections: "远程连接", clarify: "澄清提问", delegation: "任务委派",
-  cronjob: "定时任务", computer_use: "电脑操作"
+  cronjob: "定时任务", computer_use: "电脑操作", stt: "语音转文字"
 };
 let published;
+let capabilities;
+let catalogRequest = 0;
 
 function signOut() {
   resetNodes();
@@ -38,6 +40,9 @@ function signOut() {
   catalog.replaceChildren();
   defaultModel.replaceChildren();
   $("#tools").replaceChildren();
+  $("#skills").replaceChildren();
+  capabilities = null;
+  ++catalogRequest;
   login.reset();
   $("#records").replaceChildren();
   showPanel("model");
@@ -74,6 +79,7 @@ function showPanel(name) {
     else button.removeAttribute("aria-current");
   }
   if (name === "sync") refreshSync();
+  if (name === "global" && !capabilities) loadCatalog();
   if (name === "nodes" || name === "inventory") loadNodes(name);
 }
 
@@ -183,18 +189,70 @@ form.addEventListener("invalid", event => {
   showPanel(event.target.closest("section").id);
 }, true);
 
-function renderTools(disabled) {
-  $("#tools").replaceChildren(...[...new Set([...Object.keys(toolsets), ...disabled])].map(key => {
+function checked(selector) {
+  return [...document.querySelectorAll(`${selector} input:checked`)].map(input => input.value);
+}
+
+function renderCatalog(disabledTools, disabledSkills) {
+  const {toolsets, skills, essential} = capabilities;
+  function checkbox(key, text, disabled, required = false) {
     const label = document.createElement("label");
     label.className = "check";
     const input = document.createElement("input");
     input.type = "checkbox";
     input.value = key;
     input.checked = disabled.includes(key);
-    label.append(input, toolsets[key] || key);
+    input.disabled = required;
+    label.append(input, text);
     return label;
+  }
+  const keys = new Set([...Object.keys(toolsets), ...disabledTools]);
+  $("#tools").replaceChildren(...[...keys].map(key => {
+    const name = Object.hasOwn(toolsetLabels, key) ? `${toolsetLabels[key]} · ${key}` : key;
+    const state = !Object.hasOwn(toolsets, key) ? "（未检出）" : toolsets[key] ? "" : "（默认关闭）";
+    return checkbox(key, name + state, disabledTools);
+  }));
+  const groups = new Map();
+  for (const key of new Set([...Object.keys(skills), ...disabledSkills])) {
+    const category = Object.hasOwn(skills, key) ? skills[key] : "未检出";
+    if (!groups.has(category)) groups.set(category, []);
+    groups.get(category).push(key);
+  }
+  $("#skills").replaceChildren(...[...groups].sort(([a], [b]) => a.localeCompare(b)).map(([category, names]) => {
+    const group = document.createElement("div");
+    const title = document.createElement("p");
+    title.textContent = `${category} · ${names.length}`;
+    const list = document.createElement("div");
+    list.className = "checks";
+    for (const key of names.sort()) {
+      const required = essential.includes(key);
+      list.append(checkbox(key, required ? `${key}（必需）` : key, disabledSkills, required));
+    }
+    group.append(title, list);
+    return group;
   }));
 }
+
+async function loadCatalog() {
+  const request = ++catalogRequest;
+  const note = $("#catalog-note");
+  note.textContent = "正在查询各运行节点的 Hermes 清单…";
+  $("#reload-catalog").disabled = true;
+  try {
+    const result = await api("catalog");
+    if (request !== catalogRequest || !published) return;
+    const tools = capabilities ? checked("#tools") : published.disabled_toolsets;
+    const skills = capabilities ? checked("#skills") : published.disabled_skills || [];
+    capabilities = result;
+    renderCatalog(tools, skills);
+    note.textContent = `${Object.keys(result.toolsets).length} 个工具集 · ${Object.keys(result.skills).length} 个 Skills（含按需加载的唐狗连接技能）`;
+  } catch (error) {
+    if (request === catalogRequest) note.textContent = `${error.message}。已保留原禁用项。`;
+  } finally {
+    if (request === catalogRequest) $("#reload-catalog").disabled = false;
+  }
+}
+$("#reload-catalog").onclick = loadCatalog;
 
 async function load() {
   const {username, defaults: data} = await api("defaults");
@@ -210,7 +268,7 @@ async function load() {
 
 function renderSettings(data) {
   for (const key of [...runtimeFields, "timezone", "approvals", "max_turns"]) fields[key].value = data[key];
-  renderTools(data.disabled_toolsets);
+  if (capabilities) renderCatalog(data.disabled_toolsets, data.disabled_skills || []);
   fields.uploads.checked = data.storage.enabled;
   fields.file_count.value = data.storage.count;
   for (const key of storageFields) fields[key].value = data.storage[key];
@@ -317,7 +375,8 @@ form.onsubmit = async event => {
   const data = {
     timezone: fields.timezone.value.trim(), approvals: fields.approvals.value,
     max_turns: fields.max_turns.valueAsNumber,
-    disabled_toolsets: [...document.querySelectorAll("#tools input:checked")].map(input => input.value),
+    disabled_toolsets: capabilities ? checked("#tools") : published.disabled_toolsets,
+    disabled_skills: capabilities ? checked("#skills") : published.disabled_skills || [],
   };
   for (const key of runtimeFields) data[key] = fields[key].valueAsNumber;
   data.storage = {enabled: fields.uploads.checked, count: fields.file_count.valueAsNumber};

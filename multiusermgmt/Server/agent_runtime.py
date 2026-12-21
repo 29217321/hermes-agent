@@ -361,6 +361,36 @@ if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$dir/hermes-home"; 
 """
 # ``hermes --version`` through the host-install launcher (which execs with "$@").
 PROBE_HERMES_SCRIPT = "set -- --version\n" + host_install.LAUNCHER
+CATALOG_SCRIPT = """\
+set -eu
+mkdir -p "$HOME"
+if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
+  hermes() { sh -c "$MUM_HERMES_LAUNCHER" hermes "$@"; }
+fi
+hermes profile create catalog --no-alias --no-credentials </dev/null >/dev/null
+hermes -p catalog tools list --platform cli
+hermes -p catalog skills list
+"""
+
+
+def parse_catalog(output: str) -> tuple[dict[str, bool], dict[str, str]]:
+    # These two CLI commands print tables, not JSON. Reject truncated or changed output.
+    text = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    tools = {key: status == "enabled" for status, key in re.findall(
+        r"^[ \t]*[✓✗]\s+(enabled|disabled)\s+(\S+)", text, re.MULTILINE)}
+    skills = {}
+    for line in text.splitlines():
+        cells = [cell.strip() for cell in line.strip().split("│")]
+        if len(cells) == 7 and cells[5] in ("enabled", "disabled"):
+            if not cells[1] or "…" in line:
+                raise RuntimeUnavailable("Hermes Skills 列表不完整")
+            skills[cells[1]] = cells[2] or "general"
+    total = re.search(r"(\d+) enabled, (\d+) disabled", text)
+    if not tools or not total or len(skills) != sum(map(int, total.groups())):
+        raise RuntimeUnavailable("无法核对 Hermes 工具集或 Skills 清单")
+    return tools, skills
+
+
 # Libpod API version used for the raw exec attach; Podman >= 4.4 (init.sh's minimum) serves it.
 LIBPOD_API = "/v4.0.0/libpod"
 REMOVE_SCRIPT = """\
@@ -432,6 +462,7 @@ class AgentRuntime(Protocol):
     def resize_terminal(self, host: str, exec_id: str, cols: int, rows: int) -> None: ...
     def ping(self, host: str) -> None: ...
     def probe(self, host: str) -> dict: ...
+    def catalog(self, host: str) -> tuple[dict[str, bool], dict[str, str]]: ...
     def node_stats(self, host: str) -> dict: ...
     def environment_details(self, host: str, identifier: str) -> dict: ...
     def close(self) -> None: ...
@@ -873,6 +904,16 @@ class PodmanRuntime:
     def list_managed_containers(self, host: str) -> list[ContainerInfo]:
         """Every container this platform created on ``host``, across all users."""
         return self._list(host, [f"{LABEL_MANAGED}=true"])
+
+    def catalog(self, host: str) -> tuple[dict[str, bool], dict[str, str]]:
+        install = self._settings.hermes_install
+        env = install.container_env() if install else {}
+        env.update(HOME="/tmp/catalog", HERMES_HOME="/tmp/catalog", HERMES_INSTALL_STATE_DIR="/tmp/catalog/.state",
+                   NO_COLOR="1", COLUMNS="512")
+        with self._client(host) as client:
+            output = self._run_helper(client, self._settings.container_image(), None, CATALOG_SCRIPT, env,
+                                      mounts=install.mounts() if install else None, keep_id=bool(install))
+        return parse_catalog(output)
 
     def node_stats(self, host: str) -> dict:
         with self._client(host) as client:

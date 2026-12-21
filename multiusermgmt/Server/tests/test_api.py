@@ -1246,6 +1246,29 @@ def admin_login(c):
     assert "HttpOnly" in result.headers["set-cookie"] and "Secure" in result.headers["set-cookie"]
 
 
+def test_catalog_parses_native_tables_and_rejects_partial_output():
+    from agent_runtime import parse_catalog
+    output = """Built-in toolsets (cli):
+  ✓ enabled  web  Web
+  ✗ disabled  stt  Transcription
+│ codex  │ coding │ builtin │ builtin │ enabled │
+0 hub-installed, 1 builtin, 0 local — 1 enabled, 0 disabled"""
+    assert parse_catalog(output) == ({"web": True, "stt": False}, {"codex": "coding"})
+    with pytest.raises(RuntimeUnavailable):
+        parse_catalog(output.replace("1 enabled", "2 enabled"))
+
+
+def test_global_catalog_protects_essential_skills_and_rejects_unknown_items(admin_client):
+    c = admin_client
+    assert c.get(ADMIN + "catalog").status_code == 401
+    admin_login(c)
+    data = c.get(ADMIN + "catalog").json()
+    assert data["skills"]["codex"] == "coding" and data["toolsets"]["stt"] is False
+    for change in ({"disabled_skills": ["hermes-agent"]}, {"disabled_skills": ["not-installed"]},
+                   {"disabled_toolsets": ["unknown"]}):
+        assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json={**DEFAULTS, **change}).status_code == 422
+
+
 def test_new_agents_start_with_the_platform_defaults_and_their_own_choices_win(env, admin_client):
     c = admin_client
     auth = register_and_verify(env)
@@ -1263,13 +1286,16 @@ def test_new_agents_start_with_the_platform_defaults_and_their_own_choices_win(e
     assert c.put(url, json={"selected_model_id": FIRST["id"]}, headers=auth).json()["applied"]
     second = c.post("/api/agents", json={"name": "b"}, headers=auth).json()
     updated = {**DEFAULTS, "config_version": 1, "default_model_id": SECOND["id"], "max_turns": 25,
-               "disabled_toolsets": ["web"], "approvals": "smart", "memory_mb": 3072}
+               "disabled_toolsets": ["web", "stt"], "disabled_skills": ["codex"],
+               "approvals": "smart", "memory_mb": 3072}
     result = c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=updated)
     assert result.json() == {"applied": 2, "failed": 0, "failed_hosts": []}
     profiles = env.runtime.profiles[agent["container_name"]]
     assert profiles[second["profile"]]["MUM_MODEL_NAME"] != profiles[agent["profile"]]["MUM_MODEL_NAME"]
     config = profiles[agent["profile"]]["MUM_CONFIG_SET"]
     assert "timezone=Europe/Berlin" in config and "agent.max_turns=25" in config and "web" in config
+    assert 'skills.disabled=["codex"]' in config and '"stt"' in config
+    assert c.get(ADMIN + "defaults").json()["defaults"]["disabled_skills"] == ["codex"]
     assert json.loads(env.runtime.policies["local"][0])["approvals"]["mode"] == "smart"
     assert c.put(url, json={"selected_model_id": None}, headers=auth).json()["applied"]
     assert profiles[second["profile"]]["MUM_MODEL_NAME"] == profiles[agent["profile"]]["MUM_MODEL_NAME"]
@@ -1277,6 +1303,9 @@ def test_new_agents_start_with_the_platform_defaults_and_their_own_choices_win(e
                  json={"settings": {"agent.max_turns": 26}}).status_code == 422
     assert c.post(ADMIN + "runtime/apply", headers=ADMIN_HEADERS).json() == {"applied": 1, "failed": 0}
     assert env.runtime.resources.memory_mb == 3072
+    cleared = {**updated, "config_version": 2, "disabled_skills": []}
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=cleared).status_code == 200
+    assert "skills.disabled=" not in profiles[agent["profile"]]["MUM_CONFIG_SET"]
 
 
 def test_global_policy_reaches_empty_hosts_and_retries_without_a_new_version(env, admin_client):

@@ -131,6 +131,9 @@ async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, box: Secr
     # Hermes checks the raw profile (not Managed Scope) for an explicit, current answer.
     settings = ["telemetry.shared_metrics.enabled=false", "telemetry.shared_metrics.send=false",
                 "telemetry.shared_metrics.offer_version=2"]
+    # Hermes discovers skills from the raw profile, without the managed overlay.
+    if defaults and defaults.get("disabled_skills"):
+        settings.append("skills.disabled=" + json.dumps(defaults["disabled_skills"]))
     if selected:
         settings.append("model.supports_vision=" + str(agent["capabilities"]["supports_vision"]).lower())
     if env.get("MUM_CONFIG_SET"):
