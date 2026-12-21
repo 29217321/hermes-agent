@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import json
 import os
 import re
@@ -64,6 +65,8 @@ class HostConfig:
     draining: bool = False
     # Where this host keeps agent data (absolute path on that host); None = Settings.agent_data_root.
     data_root: str | None = None
+    display_name: str | None = None
+    public_ip: str | None = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,7 @@ class Settings:
     agent_project_quota_gib: int = 0
     # From AGENT_HOSTS_FILE; empty means one unlimited host "local" at podman_url (see hosts()).
     agent_hosts: tuple[HostConfig, ...] = ()
+    agent_hosts_file: Path | None = None
     agent_image: str = "docker.io/nousresearch/hermes-agent:latest"
     # Set: containers run the host's Hermes install (host_install.py) on agent_base_image instead of agent_image.
     hermes_install: HostInstall | None = None
@@ -198,8 +202,10 @@ def load_hosts_file(path: Path) -> tuple[HostConfig, ...]:
     hosts: list[HostConfig] = []
     for entry in entries:
         where = f"AGENT_HOSTS_FILE host {entry.get('name') if isinstance(entry, dict) else entry!r}"
-        if not isinstance(entry, dict) or set(entry) - {"name", "podman_url", "max_agents", "identity", "draining", "data_root"}:
-            raise ConfigError(f"{where}: allowed keys are name, podman_url, max_agents, identity, draining, data_root")
+        if not isinstance(entry, dict) or set(entry) - {
+            "name", "podman_url", "max_agents", "identity", "draining", "data_root", "display_name", "public_ip"
+        }:
+            raise ConfigError(f"{where}: invalid host entry or unknown field")
         name, url = entry.get("name"), entry.get("podman_url")
         if not isinstance(name, str) or not _HOST_NAME.match(name):
             raise ConfigError(f"{where}: name must be 1-32 lowercase letters, digits or '-'")
@@ -223,8 +229,19 @@ def load_hosts_file(path: Path) -> tuple[HostConfig, ...]:
         data_root = entry.get("data_root")
         if data_root is not None and not (isinstance(data_root, str) and data_root.startswith("/")):
             raise ConfigError(f"{where}: data_root must be an absolute path on that host")
+        if not isinstance(entry.get("draining", False), bool):
+            raise ConfigError(f"{where}: draining must be a boolean")
+        label, address = entry.get("display_name"), entry.get("public_ip")
+        if label is not None and (not isinstance(label, str) or not 1 <= len(label.strip()) <= 64):
+            raise ConfigError(f"{where}: invalid display_name")
+        if address is not None:
+            try:
+                address = str(ipaddress.ip_address(str(address)))
+            except ValueError:
+                raise ConfigError(f"{where}: invalid public_ip") from None
         hosts.append(HostConfig(name=name, podman_url=url, max_agents=max_agents, identity=identity,
-                                draining=bool(entry.get("draining", False)), data_root=data_root))
+                                draining=bool(entry.get("draining", False)), data_root=data_root,
+                                display_name=label, public_ip=address))
     names = [host.name for host in hosts]
     if len(set(names)) != len(names):
         raise ConfigError(f"AGENT_HOSTS_FILE {path}: host names must be unique")
@@ -336,6 +353,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         qq_app_key=text("QQ_APP_KEY"),
         podman_url=text("PODMAN_URL", _default_podman_url()),
         agent_hosts=agent_hosts,
+        agent_hosts_file=_path(hosts_file) if hosts_file else None,
         agent_data_root=agent_data_root,
         agent_project_quota_gib=_int(env, "AGENT_PROJECT_QUOTA_GIB", 5 if hermes_install else 0,
                                      minimum=1 if hermes_install else 0),

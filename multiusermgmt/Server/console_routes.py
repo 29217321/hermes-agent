@@ -26,7 +26,9 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+import psycopg
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from psycopg_pool import PoolTimeout
 from pydantic import BaseModel
 
 import attachments
@@ -201,6 +203,7 @@ async def _to_browser(websocket: WebSocket, viewer: Viewer) -> None:
 
 async def _from_browser(websocket: WebSocket, viewer: Viewer, terminals: TerminalManager,
                         agent_id: uuid.UUID, user_id: uuid.UUID) -> None:
+    next_update = 0.0
     while True:
         text = await websocket.receive_text()
         if len(text.encode()) > MAX_MESSAGE_BYTES:
@@ -226,6 +229,14 @@ async def _from_browser(websocket: WebSocket, viewer: Viewer, terminals: Termina
                 viewer.send({"type": "submitted", "attachment_ids": message["attachment_ids"]})
             else:
                 raise InputRejected("不支持的终端消息。")
+            if kind in ("input", "attachments") and time.monotonic() >= next_update:
+                next_update = time.monotonic() + 15
+                try:
+                    async with websocket.app.state.pool.connection(timeout=1) as conn:
+                        await conn.execute("UPDATE user_containers SET updated_at=now() WHERE user_id=%s",
+                                           (user_id,))
+                except (psycopg.Error, PoolTimeout):
+                    logger.warning("Failed to record console activity for %s", agent_id, exc_info=True)
         except (ValueError, InputRejected) as exc:
             viewer.send({"type": "rejected", "message": str(exc) if isinstance(exc, InputRejected) else "消息格式不正确"})
         except AgentNotRunning:

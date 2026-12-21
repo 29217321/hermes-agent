@@ -489,7 +489,13 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 
 **SSH 隧道是什么时候建立的：** 不是 `init.sh` 建立的。`init.sh` 只准备好两端：Slave 上的 `podman.socket`、Master 的公钥（只允许端口转发），以及 Master 的 `known_hosts` 和 `hosts.json`。隧道由**运行中的后端**按需建立：第一次访问某台 Slave 时（服务启动后第一次健康检查就会触发），`agent_runtime.SshTunnel` 启动 `ssh -N -L <本地 socket>:<Slave 的 podman.sock> 用户@Slave`。本地 socket 位于 `$TMPDIR/hermes-mum-<uid>/<主机名>.sock`（目录权限 700）。每台 Slave 一个长期运行的 `ssh` 进程，断开后在下一次访问时自动重连；服务停止时关闭。
 
-**主机信息记录在哪里：** 没有数据库表。主机清单在 `AGENT_HOSTS_FILE`（默认 `Server/hosts.json`）中，服务启动时读取；数据库只在 `agents.host` 中记录每个 Agent 所在主机的名字。健康状态只保存在内存中：`placement.watch_hosts` 随服务启动（`server.py` 的 lifespan），每 30 秒通过各主机的 API 调用 `/_ping`，结果写入 `placement.HostHealth`，选择主机时跳过不可达的主机。`python hosts.py` 可以随时查看各主机的连通性、Agent 数和上限；`python hosts.py --probe-hosts` 像加入主机时那样完整检查每台主机，Slave 的 Hermes 版本与 Master 不同时报错（在 Master 上 `hermes update` 后，记得在每台 Slave 上升级到同一版本）。
+**主机信息记录在哪里：** 主机清单在 `AGENT_HOSTS_FILE`（默认 `Server/hosts.json`）中，服务启动时加载；数据库在 `user_containers.host` 中记录每位用户的节点。`placement.watch_hosts` 每 30 秒检查 Podman 连通性；分配时跳过不可达、已移除、暂停分配或已满的节点。`python hosts.py` 查看状态，`python hosts.py --probe-hosts` 完整检查各节点和 Hermes 版本。
+
+**管理控制台 → 服务器运行节点配置：** Master 的 `display_name` 和 `public_ip` 只用于展示，不改变 `local` 标识、路径、监听或 TLS。按下文准备 Slave 和 SSH 信任后在网页登记，网页不接收密码或私钥。首次添加从机时，未设上限的 Master 按内存估算容量。网页通过 `init.sh --configure-node`、`--add-slave`、`--remove-slave` 配合 `--defer-restart` 保存；非交互模式拒绝未知的 SSH 主机指纹。保存后请先确认应用，再发布模型或全局策略。应用通过用户级 systemd 重启 `hermes-mum.service` 和 `management-console.service`，会断开 Console；页面通过管理进程实例和 PostgreSQL 用户服务连接的配置标记核对加载结果。移除前必须先暂停分配、应用、确认没有用户记录（含暂停用户）和托管环境。移除只改清单，不删除从机文件。
+
+**运行节点及智能体：** 展开已加载节点，按 Podman ID 查看同一用户共享的安全运行环境及其智能体。磁盘数字是 Podman 存储所在分区，不等同于用户数据盘。最近活动取环境和智能体记录的最近更新时间，包含成功的 Console 输入和附件提交（每个连接最多每 15 秒记录一次），不是精确的最后按键时间或后台任务心跳。
+
+**隔离服务：** 普通服务用户执行 `init.sh`，安装系统组件时由脚本按需调用 sudo。系统级 `tanggou-isolation.service` 通过仅服务用户可访问的 Unix 套接字接收受限请求，按 root 策略实施 ext4 用户项目配额和网络限制，核验 Podman 设置的 CPU、内存和进程上限。管理页更改资源或附件限制无需重启它；已有安全运行环境单独部署资源。主机配额、数据目录和内网中继由安装器管理，不是附件限额。
 
 **没有自动扩容：** 加入主机是运维操作，按下面三步进行；加入之后，新 Agent 自动分配到负载最低的可用主机。
 
@@ -572,8 +578,6 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 浏览器直接显示 Hermes 原生输入区、提示和状态栏。键盘输入由 xterm.js 通过 WebSocket 的 `input` 消息发送到 PTY。
 
 手机和桌面端均可点击“上传与下载”右侧的键盘图标，展开或收起默认隐藏的终端快捷键。左侧为 `Esc` 和 `Tab`，中间为倒 T 形方向键及 `Home`（行首）、`End`（行尾），右侧为 `⌫ 退格` 和 `↵ 回车`。宽而矮的窗口改用单排，留出更多终端空间。回车与实体键盘 Enter 相同，由终端当前程序决定是提交输入、选择选项还是执行其他操作。只读或断线时快捷键不可用。
-
-**本地中文听写（试用）：** 在有输入权的窗口长按键盘图标右侧的“长按语音输入”（也可聚焦按钮后按住空格），允许麦克风权限，看到“松开编辑”再说话。松开后在本地修改文字，上滑取消，单次最长 60 秒。按 Enter 或点“发送”才会将文字作为单行追加到终端当前输入并回车；请先检查终端已有内容。取消不会发送。仅使用安全上下文下浏览器的 `SpeechRecognition` 本机中文听写能力，不上传录音，不回退到云端识别。浏览器若提供可下载的中文语言包，首次使用需要确认联网安装。设备、浏览器或站点权限不支持时请使用键盘。
 
 **历史记录与配额。** Hermes 在剩余空间不足 2 GiB 时会询问是否自动清理历史。2 GiB 配额下少量写入即可触发，显示值可能仍为 2.0 GB。新建 Profile 时通过 Hermes CLI 设置 `sessions.auto_prune=false`，保留历史、不再询问，后续同步不覆盖用户选择。已有 Profile 在提示处输入 `n` 即可。此设置不会增加可用空间，真正接近配额时仍需清理文件。
 

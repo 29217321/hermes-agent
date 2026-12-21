@@ -432,6 +432,8 @@ class AgentRuntime(Protocol):
     def resize_terminal(self, host: str, exec_id: str, cols: int, rows: int) -> None: ...
     def ping(self, host: str) -> None: ...
     def probe(self, host: str) -> dict: ...
+    def node_stats(self, host: str) -> dict: ...
+    def environment_details(self, host: str, identifier: str) -> dict: ...
     def close(self) -> None: ...
 
 
@@ -488,7 +490,8 @@ def _read_http_head(sock: socket.socket, limit: int = 16 * 1024) -> bytes:
 
 def _tunnel_dir() -> Path:
     # Short, private and per-user: a Unix socket path must stay under ~104 bytes.
-    path = Path(tempfile.gettempdir()) / f"hermes-mum-{os.getuid()}"
+    # The user service, management service and installer own independent SSH forwards.
+    path = Path(tempfile.gettempdir()) / f"hermes-mum-{os.getuid()}-{os.getpid()}"
     path.mkdir(mode=0o700, exist_ok=True)
     if path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
         raise RuntimeUnavailable(f"{path} must be owned by this user and private (mode 700)")
@@ -870,6 +873,29 @@ class PodmanRuntime:
     def list_managed_containers(self, host: str) -> list[ContainerInfo]:
         """Every container this platform created on ``host``, across all users."""
         return self._list(host, [f"{LABEL_MANAGED}=true"])
+
+    def node_stats(self, host: str) -> dict:
+        with self._client(host) as client:
+            info = client.info()
+        machine, store = info["host"], info.get("store", {})
+        return {"podman": info["version"].get("Version"), "cpus": machine.get("cpus"),
+                "memory": machine.get("memTotal"), "free": machine.get("memFree"),
+                "disk": store.get("graphRootAllocated"), "used": store.get("graphRootUsed"),
+                "hostname": machine.get("hostname"), "arch": machine.get("arch")}
+
+    def environment_details(self, host: str, identifier: str) -> dict:
+        with self._client(host) as client:
+            item = client.containers.get(identifier)
+            if item.id != identifier or item.labels.get(LABEL_MANAGED) != "true":
+                raise RuntimeUnavailable("非平台托管的安全运行环境")
+            data = item.attrs
+            state = data.get("State") or {}
+            return {"id": item.id, "name": item.name, "owner": item.labels.get(LABEL_OWNER),
+                    "record": item.labels.get(LABEL_CONTAINER), "image": data.get("ImageName"),
+                    "created": data.get("Created"), "state": _listed_state(data),
+                    "started": state.get("StartedAt"), "finished": state.get("FinishedAt"),
+                    "mounts": [{k: mount.get(k) for k in ("Source", "Destination", "Type", "RW")}
+                               for mount in data.get("Mounts") or []]}
 
     def probe(self, host: str) -> dict:
         """Everything an agent on ``host`` needs, checked through that host's Podman API (and tunnel):

@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import agents_routes
+import nodes
 import policy
 import security
 from agent_runtime import ProfileError, RuntimeUnavailable
@@ -190,6 +191,8 @@ def configure_console(app: FastAPI) -> None:
         if publishing.locked():
             raise HTTPException(409, "正在同步配置，请稍后再试")
         async with publishing:
+            if nodes.saved_hosts(state.settings) != state.settings.hosts():
+                raise HTTPException(409, "请先应用待生效的节点配置，再发布全局配置")
             try:
                 await asyncio.to_thread(policy.publish, state.settings.database_url, state.secret_box, data)
             except ValueError as exc:
@@ -222,6 +225,7 @@ def configure_console(app: FastAPI) -> None:
             logger.info("Admin %s applied container resources: applied=%d failed=%d", username, applied, failed)
             return {"applied": applied, "failed": failed}
 
+    nodes.register(app, admin, publishing)
     app.mount("/icons", StaticFiles(directory=ROOT / "Client" / "icons"))
     app.mount("/", StaticFiles(directory=ROOT / "ManagementConsole", html=True))
 

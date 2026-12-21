@@ -144,7 +144,7 @@ async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, box: Secr
 
 async def _sync_failed(conn: AsyncConnection, agent_id: uuid.UUID, exc: Exception) -> None:
     # Podman stderr may contain user-supplied data. Only persist a safe category.
-    reason = "智能体配置写入失败" if isinstance(exc, ProfileError) else "容器运行环境不可用"
+    reason = "智能体配置写入失败" if isinstance(exc, ProfileError) else "安全运行环境不可用"
     if isinstance(exc, ValueError):
         reason = "配置读取或解密失败"
     await conn.execute("""UPDATE agents SET config_sync_status='failed', config_sync_at=clock_timestamp(),

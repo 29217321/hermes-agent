@@ -32,6 +32,7 @@ const toolsets = {
 let published;
 
 function signOut() {
+  resetNodes();
   form.reset();
   published = null;
   catalog.replaceChildren();
@@ -63,18 +64,20 @@ async function api(path, method = "GET", data) {
 }
 
 function showPanel(name) {
-  form.hidden = name === "sync" || name === "model";
+  form.hidden = !["runtime", "storage", "global"].includes(name);
+  $("#node-tree").hidden = name !== "inventory";
   statusLine.hidden = name === "sync";
-  for (const button of document.querySelectorAll("nav button")) {
+  for (const button of document.querySelectorAll("nav > button")) {
     const id = button.getAttribute("aria-controls");
     $(`#${id}`).hidden = name !== id;
     if (name === id) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
   if (name === "sync") refreshSync();
+  if (name === "nodes" || name === "inventory") loadNodes(name);
 }
 
-for (const button of document.querySelectorAll("nav button")) {
+for (const button of document.querySelectorAll("nav > button")) {
   button.onclick = () => showPanel(button.getAttribute("aria-controls"));
 }
 
@@ -291,7 +294,7 @@ $("#logout").onclick = async () => {
   }
 };
 async function runChange(message, action) {
-  form.inert = $("#model").inert = true;
+  form.inert = $("#model").inert = $("#nodes").inert = true;
   $("#logout").disabled = true;
   $("nav").inert = true;
   statusLine.className = "";
@@ -303,7 +306,7 @@ async function runChange(message, action) {
     statusLine.className = "error";
     statusLine.textContent = error.message;
   } finally {
-    form.inert = $("#model").inert = false;
+    form.inert = $("#model").inert = $("#nodes").inert = false;
     $("#logout").disabled = false;
     $("nav").inert = false;
     statusLine.scrollIntoView({block: "nearest"});
@@ -357,11 +360,11 @@ $("#deploy").onclick = async () => {
   if (runtimeFields.some(key => fields[key].valueAsNumber !== published[key])) {
     return showMessage("运行环境配置尚未保存，请先保存运行、存储和全局配置。");
   }
-  if (!await showMessage("将已保存的资源限制部署到已有容器，可能中断任务和对话。确定继续吗？", "确认部署")) return;
+  if (!await showMessage("将已保存的资源限制部署到已有安全运行环境，可能中断任务和对话。确定继续吗？", "确认部署")) return;
   await runChange("正在部署资源限制…", async () => {
     const result = await api("runtime/apply", "POST");
     statusLine.className = result.failed ? "error" : "";
-    statusLine.textContent = `已有容器部署完成：成功 ${result.applied}，失败 ${result.failed}。`;
+    statusLine.textContent = `已有安全运行环境部署完成：成功 ${result.applied}，失败 ${result.failed}。`;
   });
 };
 load().catch(error => {

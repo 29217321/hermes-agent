@@ -10,6 +10,7 @@ see each other's placements and cannot overfill a host.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import uuid
 
@@ -17,12 +18,16 @@ from psycopg import AsyncConnection
 from starlette.concurrency import run_in_threadpool
 
 from agent_runtime import AgentRuntime, RuntimeUnavailable
-from config import Settings
+from config import HostConfig, Settings, load_hosts_file
 
 logger = logging.getLogger(__name__)
 
 HEALTH_CHECK_SECONDS = 30
 ACTIVE_STATUSES = ("creating", "running")
+
+
+def worker_tag(hosts: tuple[HostConfig, ...]) -> str:
+    return "mum-worker-" + hashlib.sha256(repr(hosts).encode()).hexdigest()[:32]
 
 
 class NoCapacity(Exception):
@@ -61,8 +66,13 @@ async def choose_host(conn: AsyncConnection, settings: Settings, health: HostHea
     """For a user's new container; call inside the transaction that inserts it (the lock is held until commit)."""
     await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('agent-placement', 0))")
     used = await active_containers_per_host(conn)
+    # A removed slave must not receive a user from a worker awaiting restart.
+    registered = ({h.name: h.podman_url for h in load_hosts_file(settings.agent_hosts_file)}
+                  if settings.agent_hosts_file else None)
     best: tuple[float, str] | None = None
     for host in settings.hosts():
+        if registered is not None and registered.get(host.name) != host.podman_url:
+            continue
         count = used.get(host.name, 0)
         if host.draining or not health.is_up(host.name):
             continue

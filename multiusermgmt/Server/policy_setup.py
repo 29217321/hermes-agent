@@ -95,9 +95,9 @@ def prompt_policy() -> Policy:
         "approvals": ask("操作审批（manual 人工确认，smart 智能判断，off 不审批）",
                          "manual", ("manual", "smart", "off")),
         "max_turns": number("单次任务最大轮数（越高可执行越多步骤，费用也可能增加）", 60, 1, 500),
-        "memory_mb": number("容器内存上限（MB，过低可能导致任务被终止）", 2048, 256, 1048576),
-        "cpus": number("容器 CPU 核数上限（越低计算越慢）", 1.0, 0.1, 256),
-        "pids": number("容器进程数上限（过低可能无法启动新进程）", 512, 16, 65536),
+        "memory_mb": number("安全运行环境内存上限（MB，过低可能导致任务被终止）", 2048, 256, 1048576),
+        "cpus": number("安全运行环境 CPU 核数上限（越低计算越慢）", 1.0, 0.1, 256),
+        "pids": number("安全运行环境进程数上限（过低可能无法启动新进程）", 512, 16, 65536),
         "timeout": number("执行超时（秒，超时终止任务）", 900, 10, 86400),
     }
     disabled = ask("禁用工具集（逗号分隔，所列工具集不可用，回车不禁用）", "")
@@ -108,7 +108,7 @@ def prompt_policy() -> Policy:
 def setup(check: bool) -> None:
     settings = load_settings()
     if not settings.public_base_url.startswith("https://"):
-        sys.exit("模型转发需要容器可访问的 HTTPS 地址，请检查 PUBLIC_BASE_URL。")
+        sys.exit("模型转发需要安全运行环境可访问的 HTTPS 地址，请检查 PUBLIC_BASE_URL。")
     with psycopg.connect(settings.database_url, row_factory=dict_row) as conn:
         current = read_policy(conn)
         if current["config_version"] != 0:
@@ -128,7 +128,7 @@ def setup(check: bool) -> None:
         print("    自签名证书仅发布公开证书 relay.crt，供 Hermes 校验中继 HTTPS；不发布私钥。")
     for host in settings.hosts():
         print(f"    {action}全局 config.yaml 和 .env：{host.name}:{settings.data_root(host.name)}/managed"
-              f" → 所有用户容器 {MANAGED_DIR}（只读）")
+              f" → 所有用户的安全运行环境 {MANAGED_DIR}（只读）")
     with closing(PodmanRuntime(settings)) as runtime:
         failed = sync_hosts(settings, runtime, check=check)
     if failed:

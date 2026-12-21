@@ -79,8 +79,9 @@ async def _check_schema(pool: AsyncConnectionPool) -> None:
 @asynccontextmanager
 async def _resources(app: FastAPI) -> AsyncIterator[None]:
     settings = app.state.settings
+    tag = placement.worker_tag(settings.hosts()) if hasattr(app.state, "host_health") else "mum-management"
     pool = AsyncConnectionPool(settings.database_url, min_size=1, max_size=10, open=False,
-                               kwargs={"row_factory": dict_row}, name=app.title)
+                               kwargs={"row_factory": dict_row, "application_name": tag}, name=app.title)
     try:
         await pool.open(wait=True, timeout=15)
         await _check_schema(pool)

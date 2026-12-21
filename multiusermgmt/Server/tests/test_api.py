@@ -1161,6 +1161,74 @@ def admin_client(env, monkeypatch):
         yield c
 
 
+def test_management_nodes_stage_apply_and_protect_removal(admin_client, monkeypatch, tmp_path):
+    import nodes
+    c = admin_client
+    url = ADMIN + "nodes"
+    assert c.get(url).status_code == 401
+    admin_login(c)
+    monkeypatch.setenv("AGENT_HOSTS_FILE", str(tmp_path / "hosts.json"))
+    from hosts import write_hosts_file
+    path = tmp_path / "hosts.json"
+    local = {"name": "local", "podman_url": "unix:///run/test/podman.sock"}
+    write_hosts_file(path, {"hosts": [local]})
+    assert c.get(url).json()["pending"] is False
+    calls = []
+    monkeypatch.setattr(nodes, "schedule_restart", lambda: calls.append("restart"))
+    def stage(args, data):
+        calls.append(args)
+        write_hosts_file(path, {"hosts": [{**local, **json.loads(data)}]})
+    monkeypatch.setattr(nodes, "run_init", stage)
+    opts = dict(display_name="主机", public_ip="192.0.2.1", max_agents=5, draining=True)
+    assert c.put(url + "/local", json=opts).status_code == 403
+    result = c.put(url + "/local", json=opts, headers=ADMIN_HEADERS).json()
+    assert result["pending"] and not result["active"][0]["draining"] and result["saved"][0]["draining"]
+    assert c.delete(url + "/local", headers=ADMIN_HEADERS).status_code == 409
+    assert calls == [["--configure-node", "local"]]
+    assert c.post(url + "/apply", headers=ADMIN_HEADERS).status_code == 200
+    assert calls[-1] == "restart"
+
+
+def test_remove_slave_requires_empty_records_and_runtime(env, monkeypatch, tmp_path):
+    import hosts
+    from config import HostConfig
+    path = tmp_path / "hosts.json"
+    monkeypatch.setenv("AGENT_HOSTS_FILE", str(path))
+    slave = HostConfig("slave", "ssh://user@node/run/podman.sock", 2, draining=True)
+    settings = dataclasses.replace(env.settings, agent_hosts=(
+        dataclasses.replace(env.settings.hosts()[0], max_agents=2), slave))
+    hosts.write_hosts_file(path, {"hosts": list(map(hosts.host_entry, settings.hosts()))})
+    monkeypatch.setattr(hosts, "PodmanRuntime", lambda settings: env.runtime)
+    register_and_verify(env)
+    with psycopg.connect(env.database_url, autocommit=True) as conn:
+        conn.execute("""INSERT INTO user_containers(user_id,host,container_name,data_dir,image)
+                        SELECT id,'slave','pending','/data','image' FROM users""")
+        with pytest.raises(ConfigError, match="关联用户"):
+            hosts.change_host(settings, "slave", None)
+        conn.execute("DELETE FROM user_containers WHERE host='slave'")
+    monkeypatch.setattr(env.runtime, "list_managed_containers", lambda host: [object()])
+    with pytest.raises(ConfigError, match="托管"):
+        hosts.change_host(settings, "slave", None)
+    assert hosts.load_hosts_file(path) == settings.hosts()
+    monkeypatch.setattr(env.runtime, "list_managed_containers", lambda host: [])
+    hosts.change_host(settings, "slave", None)
+    assert hosts.load_hosts_file(path) == settings.hosts()[:1]
+
+
+def test_node_details_exclude_environment_and_reject_unmanaged(env):
+    from agent_runtime import LABEL_MANAGED
+    item = SimpleNamespace(id="a" * 64, name="test", labels={LABEL_MANAGED: "true"},
+                           attrs={"Config": {"Env": ["private"]}, "Mounts": [
+                               {"Source": "/data", "Destination": "/opt/data", "RW": False, "Other": "private"}]})
+    client = SimpleNamespace(containers=SimpleNamespace(get=lambda key: item), close=lambda: None)
+    runtime = PodmanRuntime(env.settings, lambda host: client)
+    info = runtime.environment_details("local", item.id)
+    assert info["mounts"][0]["RW"] is False and "private" not in json.dumps(info)
+    item.labels.clear()
+    with pytest.raises(RuntimeUnavailable):
+        runtime.environment_details("local", item.id)
+
+
 def test_management_shutdown_leaves_user_service_running(env):
     c = env.client
     console = create_management_app(env.settings, runtime=env.runtime)
@@ -1862,7 +1930,7 @@ def wait_running(c, headers, agent):
 
 
 def test_user_containers_are_placed_on_the_least_loaded_host_and_nothing_is_charged_when_all_are_full(env):
-    with TestClient(two_host_app(env)) as c:
+    with TestClient(two_host_app(env), backend_options={"loop_factory": asyncio.SelectorEventLoop}) as c:
         env.client = c
         users = [register_and_verify(env, f"u{n}@example.com") for n in range(4)]
         placed = []
@@ -1896,7 +1964,7 @@ def test_draining_and_unreachable_hosts_receive_no_new_containers(env):
     from config import HostConfig
 
     app = two_host_app(env, extra_hosts=(HostConfig("node-c", "unix:///run/c.sock", max_agents=5, draining=True),))
-    with TestClient(app) as c:
+    with TestClient(app, backend_options={"loop_factory": asyncio.SelectorEventLoop}) as c:
         env.client = c
         x, y, z = (register_and_verify(env, f"{n}@example.com") for n in "xyz")
         app.state.host_health.record("node-a", False)
@@ -1908,7 +1976,7 @@ def test_draining_and_unreachable_hosts_receive_no_new_containers(env):
 
 
 def test_an_unreachable_host_only_affects_its_own_users(env):
-    with TestClient(two_host_app(env)) as c:
+    with TestClient(two_host_app(env), backend_options={"loop_factory": asyncio.SelectorEventLoop}) as c:
         env.client = c
         on_a_user, on_b_user = register_and_verify(env, "a@example.com"), register_and_verify(env, "b@example.com")
         on_a, on_b = create(c, on_a_user, "on-a").json(), create(c, on_b_user, "on-b").json()

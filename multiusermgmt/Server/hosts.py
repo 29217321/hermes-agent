@@ -29,12 +29,14 @@ import dataclasses
 import json
 import os
 import re
+import sys
 import tempfile
 from contextlib import closing
 from pathlib import Path
 
 import psycopg
 from psycopg.rows import dict_row
+from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, ValidationError
 
 from agent_runtime import PodmanRuntime, RuntimeUnavailable
 from config import LOCAL_HOST, SERVER_DIR, ConfigError, HostConfig, Settings, load_hosts_file, load_settings, parse_env_file
@@ -69,12 +71,48 @@ def hosts_file_path(env_file: Path = SERVER_DIR / ".env") -> tuple[Path, bool]:
 
 def host_entry(host: HostConfig) -> dict:
     entry = {"name": host.name, "podman_url": host.podman_url, "max_agents": host.max_agents}
-    for key in ("identity", "data_root"):
+    for key in ("identity", "data_root", "display_name", "public_ip"):
         if getattr(host, key):
             entry[key] = getattr(host, key)
     if host.draining:
         entry["draining"] = True
     return entry
+
+
+class NodeOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    display_name: str | None = Field(default=None, min_length=1, max_length=64)
+    public_ip: IPvAnyAddress | None = None
+    max_agents: int | None = Field(ge=1, le=1000000, strict=True)
+    draining: bool = Field(strict=True)
+
+
+def change_host(settings: Settings, name: str, options: NodeOptions | None) -> None:
+    path, configured = hosts_file_path()
+    if not configured and path.exists():
+        raise ConfigError("已有未启用的 hosts.json，请先在 Server/.env 核对 AGENT_HOSTS_FILE")
+    current = list(settings.hosts())
+    host = next((h for h in current if h.name == name), None)
+    if not host:
+        raise ConfigError("节点不存在，请刷新")
+    if options is not None:
+        if len(current) > 1 and options.max_agents is None:
+            raise ConfigError("多节点必须填写活跃安全运行环境上限")
+        if name != LOCAL_HOST and (options.display_name or options.public_ip):
+            raise ConfigError("从节点的名称和地址由 SSH 连接配置确定")
+        current[current.index(host)] = dataclasses.replace(host, **options.model_dump(mode="json"))
+        write_hosts_file(path, {"hosts": [host_entry(h) for h in current]})
+        return
+    if name == LOCAL_HOST or not host.podman_url.startswith("ssh://") or not host.draining:
+        raise ConfigError("只能移除已暂停新用户分配的从节点")
+    with closing(PodmanRuntime(settings)) as runtime:
+        if runtime.list_managed_containers(name):
+            raise ConfigError("节点仍有托管的安全运行环境，不能移除")
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('agent-placement', 0))")
+        if conn.execute("SELECT 1 FROM user_containers WHERE host=%s LIMIT 1", (name,)).fetchone():
+            raise ConfigError("节点仍有关联用户数据，不能移除")
+        write_hosts_file(path, {"hosts": [host_entry(h) for h in current if h.name != name]})
 
 
 def updated_hosts(document: dict | None, local: dict | None, new: dict) -> dict:
@@ -117,12 +155,16 @@ def add_host(settings: Settings, name: str, url: str, *, max_agents: int | None,
     memory_limit = f"{defaults['policy']['memory_mb']}m" if defaults else "2048m"
     document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
     local = None
-    if document is None:
-        local_host = HostConfig(LOCAL_HOST, settings.podman_url)
+    if document is not None and not configured:
+        raise ConfigError("已有未启用的 hosts.json，请先核对 AGENT_HOSTS_FILE")
+    if document is None or (len(document["hosts"]) == 1 and document["hosts"][0].get("max_agents") is None
+                            and document["hosts"][0]["name"] == LOCAL_HOST):
+        local_host = settings.hosts()[0]
         print(f"正在检查本机（{LOCAL_HOST}，{settings.podman_url}）…")
         facts = probe_host(settings, local_host)
         local_max = local_max_agents or suggest_max_agents(facts["mem_total"], memory_limit)
-        local = {"name": LOCAL_HOST, "podman_url": settings.podman_url, "max_agents": local_max}
+        local = host_entry(dataclasses.replace(local_host, max_agents=local_max))
+        document = None
         print(f"  ✓ Podman {facts['podman']}，{facts['cpus']} 个 CPU，{facts['mem_total'] / 1024**3:.1f} GiB"
               f"，智能体上限 {local_max}")
     identity = str(Path(identity).expanduser()) if identity else None
@@ -131,6 +173,13 @@ def add_host(settings: Settings, name: str, url: str, *, max_agents: int | None,
     write_hosts_file(path, updated_hosts(document, local, host_entry(new)), dry_run=True)
     print(f"正在通过 {url} 检查从机 {name}…")
     facts = probe_host(settings, new)
+    if settings.hermes_install:
+        master = next((h for h in settings.hosts() if h.name == LOCAL_HOST), None)
+        if not master:
+            raise ConfigError("缺少 local 主节点")
+        expected = probe_host(settings, master)["hermes"]
+        if not expected or facts["hermes"] != expected:
+            raise ConfigError("主从节点的 Hermes 版本不一致或无法确认版本")
     new = dataclasses.replace(new, max_agents=max_agents or suggest_max_agents(facts["mem_total"], memory_limit))
     print(f"  ✓ Podman {facts['podman']}（非特权模式，cgroup 管理器：{facts['cgroup_manager']}），"
           f"{facts['cpus']} 个 CPU，{facts['mem_total'] / 1024**3:.1f} GiB，智能体上限 {new.max_agents}")
@@ -223,6 +272,8 @@ def main() -> None:
     parser.add_argument("--user", metavar="EMAIL", help="with --list-agents: only this user's agents")
     parser.add_argument("--add-host", nargs=2, metavar=("NAME", "SSH_URL"),
                         help="probe a slave host and add it to AGENT_HOSTS_FILE")
+    parser.add_argument("--configure-host", metavar="NAME", help="read node settings as JSON on stdin")
+    parser.add_argument("--remove-host", metavar="NAME", help="remove an empty draining slave")
     parser.add_argument("--max-agents", type=int, help="with --add-host (default: from the host's memory)")
     parser.add_argument("--data-root", help="with --add-host: the data root's absolute path on that host")
     parser.add_argument("--identity", help="with --add-host: SSH private key (default: ~/.ssh defaults)")
@@ -230,6 +281,15 @@ def main() -> None:
                         help="with --add-host, when the hosts file is created: limit for this machine")
     options = parser.parse_args()
     settings = load_settings()
+    if options.configure_host or options.remove_host:
+        try:
+            update = NodeOptions.model_validate_json(sys.stdin.read()) if options.configure_host else None
+            change_host(settings, options.configure_host or options.remove_host, update)
+            return
+        except ValidationError:
+            raise SystemExit("节点配置参数不正确") from None
+        except (ConfigError, RuntimeUnavailable, ValueError) as exc:
+            raise SystemExit(f"未更新节点：{exc}") from None
     if options.add_host:
         try:
             raise SystemExit(add_host(settings, *options.add_host, max_agents=options.max_agents,

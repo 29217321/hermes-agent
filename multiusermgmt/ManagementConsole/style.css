@@ -63,6 +63,15 @@ nav small { display:block; margin:0 16px 18px }
 nav button { display:block; width:100%; background:none; color:var(--muted); text-align:left; margin-bottom:6px }
 nav button:hover:not(:disabled) { color:var(--rust); background:var(--paper) }
 nav [aria-current], nav [aria-current]:hover:not(:disabled) { color:var(--rust); background:var(--tint) }
+#node-tree { grid-column:1/-1; min-width:0; overflow-wrap:anywhere }
+#node-tree > div { display:grid; grid-template-columns:40px minmax(0,1fr); align-items:start }
+#node-tree button { padding:9px; text-align:left; overflow-wrap:anywhere }
+#node-tree > div > div { grid-column:2; color:var(--muted); font:14px/1.6 monospace; border-left:1px solid var(--line) }
+#node-tree > div > div button { font:inherit }
+#node-detail { margin-top:18px; overflow-wrap:anywhere }
+#node-detail dl { padding:16px; background:var(--card); border:1px solid var(--line); border-radius:14px }
+#node-detail dt { color:var(--muted); font-size:14px }
+#node-detail dd { margin:4px 0 14px }
 main { width:min(100%,840px); padding:clamp(20px,4vw,54px); min-width:0 }
 article > :last-child { margin-bottom:0 }
 footer { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin:24px 0 14px }

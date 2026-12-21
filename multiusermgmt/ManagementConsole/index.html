@@ -9,6 +9,7 @@
   <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
   <link rel="icon" href="./icons/favicon-32.png">
   <link rel="stylesheet" href="./style.css">
+  <script src="./nodes.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body>
@@ -37,6 +38,9 @@
         <button aria-controls="storage">附件与存储管理</button>
         <button aria-controls="global">智能体全局配置</button>
         <button aria-controls="sync">配置同步</button>
+        <button aria-controls="nodes">服务器运行节点配置</button>
+        <button aria-controls="inventory">运行节点及智能体</button>
+        <div id="node-tree" hidden></div>
       </nav>
       <main>
         <small>平台配置 / TangGou Cloud Agent</small>
@@ -81,7 +85,8 @@
         <form id="defaults" autocomplete="off" hidden>
           <section id="runtime" hidden>
             <h1>智能体运行环境配置</h1>
-            <p>同一用户的智能体共享容器。保存后资源限制只用于新建容器，执行超时从下次执行起生效。</p>
+            <p>同一用户的智能体共享安全运行环境。保存后资源限制只用于新建安全运行环境，执行超时从下次执行起生效。</p>
+            <p>CPU、内存和进程上限由非特权 Podman 设置。每台主机的 root 服务 tanggou-isolation.service 核验这三项限制，并负责磁盘配额和网络隔离。修改或部署本页参数不需要重启该服务。执行超时由应用控制。</p>
             <article>
               <div class="grid">
                 <label>内存上限（MB）<input type="number" name="memory_mb" required min="256" max="1048576"></label>
@@ -89,8 +94,8 @@
                 <label>进程数上限<input type="number" name="pids" required min="16" max="65536"></label>
                 <label>执行超时（秒）<input type="number" name="timeout" required min="10" max="86400"></label>
               </div>
-              <p>下方操作将已保存的资源限制部署到已有容器，可能中断正在运行的任务和对话。请先保存更改，并在低峰期操作。</p>
-              <button type="button" id="deploy">部署到已有容器</button>
+              <p>下方操作将已保存的资源限制部署到已有安全运行环境，可能中断正在运行的任务和对话。请先保存更改，并在低峰期操作。</p>
+              <button type="button" id="deploy">部署到已有安全运行环境</button>
             </article>
           </section>
           <section id="storage" hidden>
@@ -109,12 +114,13 @@
                 <label>未发送保留（小时）<input name="draft_hours" type="number" min="1" max="720" required></label>
                 <label>已发送及已导入保留（天）<input name="keep_days" type="number" min="1" max="365" required></label>
               </div>
-              <p>保存后新附件使用新的期限，不改变历史文件的过期时间。配额仅统计平台管理的附件，不限制整个容器磁盘。</p>
+              <p>保存后新附件使用新的期限，不改变历史文件的过期时间。配额仅统计平台管理的附件，不限制整个安全运行环境磁盘。</p>
+              <p>每用户数据目录的总配额由 root 隔离服务通过 ext4 项目配额实施，与附件限额分开。更改主机总配额或内网中继策略请在对应主机运行 init.sh 的配额或初始化命令，由脚本按需重启隔离服务。修改附件设置无需重启。</p>
             </article>
           </section>
           <section id="global" hidden>
             <h1>智能体全局配置</h1>
-            <p>审批模式和可用模型目录发布到每台主机，所有用户容器只读共享。上游密钥不写入共享文件。</p>
+            <p>审批模式和可用模型目录发布到每台主机，所有用户安全运行环境只读共享。上游密钥不写入共享文件。</p>
             <p>时区、任务轮数和禁用工具集按智能体合并。用户可自定义时区、减少轮数或额外禁用工具集。</p>
             <article>
               <label>默认时区<input name="timezone" required placeholder="Asia/Shanghai" maxlength="100"></label>
@@ -133,7 +139,7 @@
             </article>
           </section>
           <footer class="save-actions"><span id="updated"></span><button>保存运行、存储和全局配置</button></footer>
-          <p>保存后先发布各主机的全局配置，再同步运行中的智能体。暂停的智能体恢复时同步。已有容器的资源限制需单独部署。</p>
+          <p>保存后先发布各主机的全局配置，再同步运行中的智能体。暂停的智能体恢复时同步。已有安全运行环境的资源限制需单独部署。</p>
         </form>
         <section id="sync" hidden>
           <h1>配置同步 <span id="version"></span></h1>
@@ -153,6 +159,48 @@
             <div id="records"></div>
           </details>
           <p id="sync-note" role="status"></p>
+        </section>
+        <section id="nodes" hidden>
+          <h1>服务器运行节点配置</h1>
+          <p>每位用户占用一个安全运行环境。上限按创建中或运行中的用户数计算。暂停分配不影响原用户恢复运行。</p>
+          <p id="node-state"></p>
+          <footer><button id="activate">应用配置并重启服务</button><button class="secondary" id="reload-nodes">刷新清单</button></footer>
+          <div id="node-list"></div>
+          <template id="node-card">
+            <form class="model-card">
+              <h2></h2><p></p>
+              <div class="grid">
+                <label>显示名称<input name="display_name" maxlength="64" placeholder="local"></label>
+                <label>对外 IP（仅展示）<input name="public_ip" placeholder="未配置"></label>
+                <label>活跃安全运行环境上限<input name="max_agents" type="number" min="1" max="1000000" placeholder="单机可不限"></label>
+                <label class="check"><input type="checkbox" name="draining">暂停新用户分配</label>
+              </div>
+              <footer><button>保存此项</button><button type="button" class="remove">移除从节点</button></footer>
+            </form>
+          </template>
+          <details class="model-card" id="new-slave">
+            <summary>＋ 添加从节点（Slave）</summary>
+            <p>先在从机执行 ./init.sh --role slave --master-key '主机公钥'，在主机以服务用户核对从机指纹并加入 known_hosts。使用已有 hermes_nodes 密钥，不在网页填写密钥或密码。</p>
+            <form id="slave">
+              <div class="grid">
+                <label>节点名称<input name="name" required maxlength="32" placeholder="node-2"></label>
+                <label>IP 或主机名<input name="address" required placeholder="192.0.2.10"></label>
+                <label>SSH 用户<input name="user" required autocomplete="off"></label>
+                <label>SSH 端口<input name="port" type="number" min="1" max="65535" required value="22"></label>
+                <label>从机服务用户 UID<input name="uid" type="number" min="1" required placeholder="从机 id -u"></label>
+                <label>活跃安全运行环境上限<input name="max_agents" type="number" min="1" max="1000000" required></label>
+                <label>数据目录<input name="data_root" placeholder="留空沿用主机路径"></label>
+              </div>
+              <footer><button>检查并登记</button><button type="reset" class="secondary">取消</button></footer>
+            </form>
+          </details>
+          <p>移除前请先暂停分配并应用，确保没有任何关联用户或托管的安全运行环境。移除仅修改清单，不清理磁盘。</p>
+        </section>
+        <section id="inventory" hidden>
+          <h1>运行节点及智能体</h1>
+          <p>仅显示管理服务已加载的节点。点击节点查看资源，展开后选择 Podman ID 查看用户和智能体。</p>
+          <button class="secondary" id="refresh-tree">刷新运行信息</button>
+          <div id="node-detail" aria-live="polite"></div>
         </section>
         <p role="status" id="status"></p>
       </main>

@@ -13,12 +13,12 @@ usage() {
   ./init.sh [--role master]     先准备公共依赖和数据库，再分别配置用户端、管理端和前置服务。
                                 保存 Server/.env，配置 systemd，最后统一启动并验证。
   --check [--role master|slave] 只检查，不写入配置或重启服务。从机可指定 --data-root DIR。
-                                可能使用 sudo、测试 SMTP 登录并运行临时容器。
+                                可能使用 sudo、测试 SMTP 登录并运行临时安全运行环境。
   --restart-service NAME        只重启并验证一个服务（未运行则启动），可使用 systemd 单元名。
                                 可选：Multiusermgmt、ManagementConsole、BackendService（需 sudo）。
   --set-hermes-dir DIR          设置 Hermes 安装目录并重启正在运行的用户端和管理端。
-                                已有容器仍使用原目录。
-  --build-base-image            重建并测试本机 Podman 镜像，按需安装 debootstrap，不替换已有容器。
+                                已有安全运行环境仍使用原目录。
+  --build-base-image            重建并测试本机 Podman 镜像，按需安装 debootstrap，不替换已有安全运行环境。
   -h, --help                    显示帮助，不修改配置。
 
 存储与隔离（每台主机分别配置）
@@ -37,6 +37,9 @@ usage() {
       在从机上配置 Podman、存储和 SSH。首次配置需提供主机公钥。不安装网站服务和数据库。
   --add-slave NAME SSH_URL [--data-root DIR] [--max-agents N]
       在主机登记从机，更新 SSH 信任和主机配置，重启正在运行的用户端和管理端。N 必须为正整数。
+  --configure-node NAME         从标准输入读取 JSON 节点配置。
+  --remove-slave NAME           移除已暂停新用户分配且无关联数据的从机，不删除主机文件。
+  --defer-restart               节点命令只更新清单，不重启服务；仅允许已信任的 SSH 主机。
   --data-root DIR               从机智能体数据目录的绝对路径。
 
 退出码：0 成功，1 失败，2 参数错误，3 待配置（仅 --check）。
@@ -98,6 +101,7 @@ MASTER_KEY_FILE=""
 DATA_ROOT_ARG=""
 ADD_SLAVE_NAME=""
 ADD_SLAVE_URL=""
+DEFER_RESTART=0
 MAX_AGENTS_ARG=""
 HERMES_DIR_ARG=""
 QUOTA_GIB=""
@@ -118,7 +122,7 @@ valid_gib() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65536 )); }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --role|--master-key|--master-key-file|--data-root|--max-agents|--set-hermes-dir|--add-slave)
+    --role|--master-key|--master-key-file|--data-root|--max-agents|--set-hermes-dir|--add-slave|--remove-slave|--configure-node)
       require_value "$1" "${2:-}" ;;
   esac
   case "$1" in
@@ -138,6 +142,11 @@ while [ $# -gt 0 ]; do
       require_value "--add-slave NAME" "${3:-}"
       [[ "$2" =~ ^[a-z0-9][a-z0-9-]{0,31}$ && "$2" != local ]] || usage_error "从机名称无效"
       ADD_SLAVE_NAME="$2"; ADD_SLAVE_URL="$3"; shift 2 ;;
+    --configure-node|--remove-slave)
+      set_command "${1#--}"
+      [[ "$2" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || usage_error "节点名称无效"
+      NODE_NAME="$2"; shift ;;
+    --defer-restart) DEFER_RESTART=1 ;;
     --set-hermes-dir)
       set_command set-hermes-dir
       HERMES_DIR_ARG="$2"; shift ;;
@@ -170,6 +179,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 COMMAND="${COMMAND:-setup}"
+if [ "$DEFER_RESTART" = 1 ] && [[ ! "$COMMAND" =~ ^(add-slave|configure-node|remove-slave)$ ]]; then
+  usage_error "--defer-restart 仅限节点命令"
+fi
 if [ -n "$ROLE" ] && [[ "$COMMAND" != setup && "$COMMAND" != check && "$COMMAND" != enable-*quota ]]; then
   usage_error "--role 只能用于安装、--check 或配额配置"
 fi
@@ -296,7 +308,7 @@ version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ];
 
 # sudo: "yes" (works without a password now), "ask" (member of sudo/admin: will prompt), "no".
 SUDO_STATE=no
-if [ "$COMMAND" != restart-service ] && command -v sudo >/dev/null; then
+if [[ ! "$COMMAND" =~ ^(restart-service|add-slave|remove-slave|configure-node)$ ]] && command -v sudo >/dev/null; then
   if sudo -n true 2>/dev/null; then SUDO_STATE=yes
   elif grep -qxE 'sudo|admin|wheel' <<<"$(id -nG | tr ' ' '\n')"; then SUDO_STATE=ask; fi
 fi
@@ -421,7 +433,7 @@ step_user() {
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
   if [ "$COMMAND" = restart-service ]; then return 0; fi
   section "运行用户与权限"
-  ok "当前用户：$ME（UID $MY_UID），容器和服务将以此身份运行"
+  ok "当前用户：$ME（UID $MY_UID），安全运行环境和服务将以此身份运行"
   [ -f "$SERVER_DIR/server.py" ] || die "在 $APP_DIR 下找不到 Server/server.py"
   case "$SUDO_STATE" in
     yes) ok "sudo 可用，当前无需密码";;
@@ -446,7 +458,7 @@ step_os() {
   if [ "${SYSTEMD_VERSION:-0}" -ge "$MIN_SYSTEMD" ]; then ok "systemd $SYSTEMD_VERSION"; else
     bad "systemd $SYSTEMD_VERSION 低于最低版本 $MIN_SYSTEMD"; todo "请管理员将系统升级至 Ubuntu 24.04 或更新版本"; fi
   if [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]; then ok "cgroup v2（统一层级）"; else
-    bad "当前使用 cgroup v1，非特权容器资源限制需要 cgroup v2"
+    bad "当前使用 cgroup v1，非特权安全运行环境资源限制需要 cgroup v2"
     todo "请管理员从 GRUB 内核参数中移除 systemd.unified_cgroup_hierarchy=0 后重启"
   fi
 }
@@ -459,7 +471,7 @@ podman_probe_failed() {
   case "$2" in
     124|137)
       bad "podman $1 超过 10 秒未响应，已停止后续 Podman 操作"
-      todo "请以 $ME 身份运行 timeout -k 2s 10s podman --log-level=debug info，并检查容器清理进程是否阻塞"
+      todo "请以 $ME 身份运行 timeout -k 2s 10s podman --log-level=debug info，并检查安全运行环境清理进程是否阻塞"
       finish "Podman 不可用" ;;
     *) bad "podman $1 失败（退出码 $2）${3:+：$3}" ;;
   esac
@@ -543,7 +555,7 @@ has_required_controllers() {
 }
 
 step_rootless() {
-  section "非特权容器用户配置"
+  section "非特权安全运行环境用户配置"
   subid_ok() { awk -F: -v u="$ME" -v id="$MY_UID" -v n="$SUBID_COUNT" '($1==u || $1==id) && $3>=n {f=1} END{exit !f}' "$1"; }
   if subid_ok /etc/subuid && subid_ok /etc/subgid; then
     ok "subuid/subgid: $(grep -h "^$ME:" /etc/subuid | head -n1) / $(grep -h "^$ME:" /etc/subgid | head -n1)"
@@ -560,7 +572,7 @@ step_rootless() {
   fi
 
   if [ "$(loginctl show-user "$ME" -p Linger --value 2>/dev/null)" = yes ]; then
-    ok "已启用 linger，用户服务和容器可开机启动并在退出登录后继续运行"
+    ok "已启用 linger，用户服务和安全运行环境可开机启动并在退出登录后继续运行"
   else
     enable_linger() { need_sudo || return 1; sudo loginctl enable-linger "$ME"; }
     fix --root "loginctl enable-linger $ME" enable_linger && ok "已启用 linger" || true
@@ -623,9 +635,9 @@ step_podman() {
       todo "请以 $ME 身份直接运行此命令，不要使用 sudo"
     fi
     if [ "$manager" = systemd ]; then
-      ok "cgroup 管理器为 systemd，每个容器使用独立的用户级作用域"
+      ok "cgroup 管理器为 systemd，每个安全运行环境使用独立的用户级作用域"
     else
-      bad "cgroup 管理器为 ${manager:-未知}，不是 systemd，用户级管理器无法跟踪容器"
+      bad "cgroup 管理器为 ${manager:-未知}，不是 systemd，用户级管理器无法跟踪安全运行环境"
       todo "请检查 dbus-user-session 和用户级 systemd；若刚安装会话总线，请在维护窗口重启主机再运行 $SETUP_CMD"
     fi
   else
@@ -643,7 +655,7 @@ step_podman() {
     SOCKET_PENDING=1
   fi
   if systemctl --user is-enabled podman-restart.service >/dev/null 2>&1; then
-    ok "已启用 podman-restart.service，开机自动启动 restart=always 的容器"
+    ok "已启用 podman-restart.service，开机自动启动 restart=always 的安全运行环境"
   else
     fix "systemctl --user enable podman-restart.service" systemctl --user enable podman-restart.service && ok "已启用 podman-restart.service" || true
   fi
@@ -662,7 +674,7 @@ step_podman() {
 check_hermes_install() {
   local dir="$1" key facts
   if [ ! -f "$dir/hermes_bootstrap.py" ]; then bad "$dir 不是有效的 Hermes 安装目录（缺少 hermes_bootstrap.py）"; return 1; fi
-  ok "Hermes 安装目录：$dir（只读挂载到每个智能体容器）"
+  ok "Hermes 安装目录：$dir（只读挂载到每个智能体安全运行环境）"
   # pm.environments.install_key: the first 16 hex digits of sha256(resolved checkout path).
   key="$(python3 -c 'import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:16])' "$dir")"
   facts="$(dirname "$dir")/installs/$key/facts.json"
@@ -716,14 +728,14 @@ test_base_image() {
            --memory=64m --cpus=0.5 --pids-limit=64 "$BASE_IMAGE" id -u 2>&1)" || {
     podman_probe_failed run "$?" "$got"
     if [[ "$got" == *"create directory"*"/sys/fs/cgroup/"*"libpod-"*".scope/"*"No such file or directory"* ]]; then
-      info "容器运行时无法创建 systemd scope 下的 cgroup 目录，尚未执行镜像内的 id 命令。"
+      info "Podman / crun无法创建 systemd scope 下的 cgroup 目录，尚未执行镜像内的 id 命令。"
       todo "以 $ME 身份测试用户级资源委派：systemd-run --user --scope --slice=user.slice -p Delegate=yes -p MemoryMax=64M -p CPUQuota=50% -p TasksMax=64 cat /proc/self/cgroup"
       todo "检查用户级日志：journalctl --user -b --since '10 minutes ago' --no-pager；核对版本：podman --version；crun --version"
     fi
     return 0
   }
-  if [ "$got" = "$MY_UID" ]; then ok "测试容器以 UID $MY_UID 运行，已应用 keep-id 和资源限制"; else
-    bad "测试容器运行失败：$got"
+  if [ "$got" = "$MY_UID" ]; then ok "测试安全运行环境以 UID $MY_UID 运行，已应用 keep-id 和资源限制"; else
+    bad "测试安全运行环境运行失败：$got"
     todo "请先解决上方 Podman 问题；启用 linger 时退出会话不会重启用户管理器"
   fi
 }
@@ -767,8 +779,8 @@ step_data_root() {
   if [ -d "$DATA_ROOT" ]; then
     if [ "$(stat -c %a "$DATA_ROOT")" = 700 ]; then ok "仅 $ME 可访问（700）"; else
       fix "chmod 700 $DATA_ROOT" chmod 700 "$DATA_ROOT" && ok "已设置权限为 700" || true; fi
-    info "目录结构：$DATA_ROOT/users/<用户ID>/containers/<容器ID>/{container.json, hermes-home/profiles/agent-*}"
-    info "hermes-home 是智能体的 HERMES_HOME，挂载至容器内的 /opt/data。"
+    info "目录结构：$DATA_ROOT/users/<用户ID>/containers/<安全运行环境ID>/{container.json, hermes-home/profiles/agent-*}"
+    info "hermes-home 是智能体的 HERMES_HOME，挂载至安全运行环境内的 /opt/data。"
   fi
 }
 
@@ -776,7 +788,7 @@ step_data_root() {
 # Master-only steps
 # ---------------------------------------------------------------------------------------------------
 step_hermes() {
-  section "智能体容器使用的 Hermes 安装"
+  section "智能体安全运行环境使用的 Hermes 安装"
   EXISTING_INSTALL="$(env_get HERMES_INSTALL_DIR)"
   HERMES_DIR="${EXISTING_INSTALL:-$HERMES_DIR_DEFAULT}"
   if [ -z "$EXISTING_INSTALL" ] && [ -n "$(env_get JWT_SECRET)" ]; then
@@ -807,7 +819,7 @@ step_postgres_server() {
     fi
     LISTEN="$(psql_su -c 'SHOW listen_addresses' 2>/dev/null || true)"
     if [ "$LISTEN" = localhost ] || [ "$LISTEN" = 127.0.0.1 ]; then
-      ok "PostgreSQL 仅监听本机回环地址，智能体容器无法直接访问"
+      ok "PostgreSQL 仅监听本机回环地址，智能体安全运行环境无法直接访问"
     else
       warn "PostgreSQL 的 listen_addresses='$LISTEN'，如无必要请限制为 localhost，避免智能体访问数据库"
     fi
@@ -821,7 +833,7 @@ remove_agent_containers() {
   local old root
   if command -v podman >/dev/null; then
     mapfile -t old < <(podman ps -aq --filter label=io.hermes.multiusermgmt.managed=true 2>/dev/null)
-    if [ "${#old[@]}" -gt 0 ]; then podman rm -f -t 5 "${old[@]}" >/dev/null && info "已移除本机的 ${#old[@]} 个智能体容器"; fi
+    if [ "${#old[@]}" -gt 0 ]; then podman rm -f -t 5 "${old[@]}" >/dev/null && info "已移除本机的 ${#old[@]} 个智能体安全运行环境"; fi
   fi
   root="$(env_value AGENT_DATA_ROOT)"; root="${root:-$LOOP_ROOT}"
   info "$root/users/ 下的原数据不再使用。确认已备份后可手动清理：podman unshare rm -rf ${root/#\~/$HOME}/users"
@@ -1363,7 +1375,7 @@ step_database() {
   DB_READY=0
   local prompted_db="" reset_db=""
   confirm_reset() {
-    if [[ "$(ask "确认清空数据库 '$1' 的全部数据（含用户、智能体和账单）并移除本机托管的智能体容器？选 n 仅重新配置 (y/n)" n)" =~ ^[Yy]$ ]]; then
+    if [[ "$(ask "确认清空数据库 '$1' 的全部数据（含用户、智能体和账单）并移除本机托管的智能体安全运行环境？选 n 仅重新配置 (y/n)" n)" =~ ^[Yy]$ ]]; then
       reset_db="$1"
     fi
   }
@@ -2068,7 +2080,7 @@ isolation_files() {
 }
 
 step_quota() {
-  section "主机隔离：存储、容器资源和网络"
+  section "主机隔离：存储、安全运行环境资源和网络"
   isolation_files
   local relay
   relay="$(relay_endpoint)" || die "PUBLIC_BASE_URL 中的模型中继地址无效"
@@ -2114,7 +2126,7 @@ step_quota() {
     need_sudo || die "需要管理员权限"
     install_quota
   fi
-  ok "tanggou-isolation.service 正在运行：每用户磁盘配额 $QUOTA_GIB GiB（ext4），每容器上下行各限速 10 Mbps（nftables 固定策略）"
+  ok "tanggou-isolation.service 正在运行：每用户磁盘配额 $QUOTA_GIB GiB（ext4），每安全运行环境上下行各限速 10 Mbps（nftables 固定策略）"
 }
 
 quota_settings() {
@@ -2286,7 +2298,7 @@ require_setup_ready() {
 cmd_setup_master() {
   info "主机：检查公共依赖、各服务配置和运行状态。"
   if [ "$SUDO_STATE" != no ]; then
-    warn "$ME 具有 sudo 权限。容器逃逸可能获得该用户的权限，生产环境建议使用无 sudo 权限的专用账号。"
+    warn "$ME 具有 sudo 权限。安全运行环境逃逸可能获得该用户的权限，生产环境建议使用无 sudo 权限的专用账号。"
   fi
   phase "1/5 公共依赖与数据库"
   step_os
@@ -2384,6 +2396,17 @@ cmd_setup_slave() {
     "  ./init.sh --add-slave ${NAME:-node} ssh://$ME@$ADDR$PORT_PART$XDG_RUNTIME_DIR/podman/podman.sock --data-root $(printf '%q' "$DATA_ROOT")"
 }
 
+save_nodes() {
+  local message="$1"
+  shift
+  (cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py "$@") || die "节点配置未保存，请检查上方提示"
+  if [ -z "${AGENT_HOSTS_FILE:-}" ] && [ -z "$(env_get AGENT_HOSTS_FILE)" ]; then
+    env_set AGENT_HOSTS_FILE hosts.json
+  fi
+  if [ "$DEFER_RESTART" = 0 ]; then restart_service_if_running "$message"; fi
+  finish "$message"
+}
+
 cmd_add_slave() {
   section "添加从机 '$ADD_SLAVE_NAME'"
   [ -x "$VENV/bin/python" ] && [ -f "$ENV_FILE" ] || die "请先运行 ./init.sh 配置主机"
@@ -2394,17 +2417,15 @@ cmd_add_slave() {
   # The tunnel insists on a known host key (StrictHostKeyChecking=yes); trust it once, after a fingerprint check.
   if ssh-keygen -F "$SL_SPEC" >/dev/null 2>&1; then
     ok "~/.ssh/known_hosts 中已存在 $SL_SPEC 的主机密钥"
+  elif [ "$DEFER_RESTART" = 1 ] || [ "$INTERACTIVE" != 1 ]; then
+    die "尚未信任该从机，请先在主机上以服务用户核对 SSH 主机指纹并加入 known_hosts"
   else
     keys="$(ssh-keyscan -T 10 -p "$SL_PORT" -t ed25519,ecdsa,rsa "$SL_HOST" 2>/dev/null || true)"
     [ -n "$keys" ] || die "无法连接 $SL_HOST:$SL_PORT 的 SSH 服务"
     info "$SL_HOST 提供的主机密钥指纹："
     while read -r line; do info "  $line"; done < <(ssh-keygen -lf - <<<"$keys")
     info "请在从机执行以下命令核对指纹：for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf \$k; done"
-    if [ "$INTERACTIVE" = 1 ]; then
-      [[ "$(ask "指纹是否与从机上的一致？(y/n)" n)" =~ ^[Yy] ]] || die "未信任该主机，未做任何更改"
-    else
-      warn "非交互模式：未核对指纹，直接信任该主机密钥"
-    fi
+    [[ "$(ask "指纹是否与从机上的一致？(y/n)" n)" =~ ^[Yy] ]] || die "未信任该主机，未做任何更改"
     mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
     printf '%s\n' "$keys" >> "$HOME/.ssh/known_hosts"; chmod 600 "$HOME/.ssh/known_hosts"
     ok "已将 $SL_SPEC 的主机密钥添加到 ~/.ssh/known_hosts"
@@ -2414,15 +2435,7 @@ cmd_add_slave() {
   [ -z "$DATA_ROOT_ARG" ] || args+=(--data-root "$DATA_ROOT_ARG")
   [ -z "$MAX_AGENTS_ARG" ] || args+=(--max-agents "$MAX_AGENTS_ARG")
   info "→ 通过 SSH 隧道检查并添加从机（Server/hosts.py ${args[*]}）"
-  if (cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py "${args[@]}"); then
-    ok "已添加从机 '$ADD_SLAVE_NAME'"
-    [ -n "$(env_get AGENT_HOSTS_FILE)" ] || env_set AGENT_HOSTS_FILE hosts.json
-    restart_service_if_running "可将新智能体分配到从机 '$ADD_SLAVE_NAME'"
-    (cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py) || true
-  else
-    bad "未能添加从机 '$ADD_SLAVE_NAME'，请根据上方提示在从机修复后重试"
-  fi
-  finish "已添加从机" "查看所有主机状态：(cd Server && .venv/bin/python hosts.py)"
+  save_nodes "已添加从机 '$ADD_SLAVE_NAME'" "${args[@]}"
 }
 
 cmd_set_hermes_dir() {
@@ -2439,7 +2452,7 @@ cmd_set_hermes_dir() {
     env_set HERMES_INSTALL_DIR "$dir"
     ok "HERMES_INSTALL_DIR=$dir（原值：${old:-未设置}）"
     if [ -n "$old" ]; then
-      info "已有智能体容器在重建前仍使用 $old，请暂时保留该目录"
+      info "已有智能体安全运行环境在重建前仍使用 $old，请暂时保留该目录"
     fi
     restart_service_if_running "新智能体将使用 $dir"
   fi
@@ -2454,14 +2467,21 @@ cmd_build_base_image() {
   fix "在本机构建 $BASE_IMAGE（debootstrap + podman import）" build_base_image && ok "已构建 $BASE_IMAGE" || true
   test_base_image
   finish "已重建基础镜像" \
-    "已有智能体容器在重建前仍使用旧镜像。"
+    "已有智能体安全运行环境在重建前仍使用旧镜像。"
 }
 
 step_user
+if [[ "$COMMAND" =~ ^(add-slave|configure-node|remove-slave)$ ]]; then
+  [ -x "$VENV/bin/python" ] && [ -f "$ENV_FILE" ] || die "请先运行 ./init.sh 配置主机"
+  exec 9<"$SERVER_DIR"
+  flock -n 9 || die "正在更新节点配置，请稍后再试"
+fi
 case "$COMMAND" in
   setup|check)      if [ "$ROLE" = slave ]; then cmd_setup_slave; else cmd_setup_master; fi ;;
   restart-service)  cmd_restart_service ;;
   add-slave)        cmd_add_slave ;;
+  configure-node)   save_nodes "已保存节点 '$NODE_NAME'" --configure-host "$NODE_NAME" ;;
+  remove-slave)     save_nodes "已移除从机 '$NODE_NAME'" --remove-host "$NODE_NAME" ;;
   set-hermes-dir)   cmd_set_hermes_dir ;;
   build-base-image) cmd_build_base_image ;;
   enable-quota)     cmd_enable_quota ;;
