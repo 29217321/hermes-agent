@@ -68,6 +68,11 @@ SETTINGS: tuple[SettingSpec, ...] = (
 SPECS = {spec.key: spec for spec in SETTINGS}
 
 
+def timezone_choices() -> list[str]:
+    return sorted(name for name in zoneinfo.available_timezones()
+                  if _TIMEZONE.fullmatch(name) and name not in {"localtime", "posixrules"})
+
+
 class SettingsError(ValueError):
     """``field`` is the offending key (or "soul")."""
 

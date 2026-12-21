@@ -123,7 +123,7 @@
             <p>审批模式和可用模型目录发布到每台主机，所有用户安全运行环境只读共享。上游密钥不写入共享文件。</p>
             <p>时区、任务轮数和禁用工具集按智能体合并。用户可自定义时区、减少轮数或额外禁用工具集。</p>
             <article>
-              <label>默认时区<input name="timezone" required placeholder="Asia/Shanghai" maxlength="100"></label>
+              <label>默认时区<select name="timezone" required></select></label>
               <label>危险命令审批<select name="approvals">
                 <option value="manual">手动审批 · 询问用户</option>
                 <option value="smart">智能审批 · 由模型判断</option>

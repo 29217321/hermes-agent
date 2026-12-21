@@ -138,7 +138,7 @@ cd ~/hermes-mum/multiusermgmt
 
 “智能体运行环境配置”设置同一用户的智能体共用的 CPU、内存和进程上限。默认保存只让新建安全运行环境采用这些上限。勾选“同时部署到已有安全运行环境”并确认后，保存和同步成功才会部署该版本的资源限制。降低上限可能中断任务；同步失败时先修复并重试，再重新勾选部署。命令超时针对后续单次执行，不是交互式 PTY 的寿命。
 
-“智能体全局配置”设置默认时区、审批、轮数上限、禁用工具集和 Skills。安全运行环境内 `/etc/hermes/managed` 是受平台管理的只读挂载，`config.yaml` 固定自定义模型提供商、平台转发地址、审批、终端后端等；`.env` 只记录可用模型别名及版本，不下发真实上游密钥。用户可缩小任务轮数、额外禁用工具；这两项由服务端合并进 Profile，属于 API 和同步约束，不是文件系统强制限制。
+“智能体全局配置”设置默认时区、审批、轮数上限、禁用工具集和 Skills。默认时区从管理服务的 IANA 时区库中选择，常用时区置顶，其余按地区分组。北京时间请选择 `Asia/Shanghai`。安全运行环境内 `/etc/hermes/managed` 是受平台管理的只读挂载，`config.yaml` 固定自定义模型提供商、平台转发地址、审批、终端后端等；`.env` 只记录可用模型别名及版本，不下发真实上游密钥。用户可缩小任务轮数、额外禁用工具；这两项由服务端合并进 Profile，属于 API 和同步约束，不是文件系统强制限制。
 
 管理页在每个已加载节点的无网络临时环境中创建标准 Profile，先用 `hermes tools list --platform cli` 记录默认状态，再仅在临时 Profile 中启用 `kanban`，用 `hermes skills list` 一并发现 `devops` 下的 `sdlc-review` 等条件技能。结果合并后缓存 60 秒。显示欢迎页英文名，例如 `browser-use` 保存为 Hermes 配置键 `browser`。另列出启用连接后才安装的 `tanggou-connectors`。不读取用户私有技能。Console 横幅会根据当前 Profile、依赖和可用空间筛选或截短清单。勾选 `skills` 禁用整个工具集；单项禁用通过 `hermes config set skills.disabled` 同步到各 Profile（Hermes 技能发现读取原始 Profile，不读取受管覆盖层）。`hermes-agent` 为必需技能。保存后请启动新的 Hermes 进程查看效果，现有会话不强制中断。
 

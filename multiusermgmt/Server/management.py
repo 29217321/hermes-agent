@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import agent_settings
 import agents_routes
 import nodes
 import policy
@@ -60,6 +61,7 @@ def configure_console(app: FastAPI) -> None:
     origin = f"{public.scheme}://{public.netloc}"
     publishing = asyncio.Lock()
     scanning = asyncio.Lock()
+    timezones = agent_settings.timezone_choices()
     catalog_cache = None
     expires = 0.0
 
@@ -160,7 +162,7 @@ def configure_console(app: FastAPI) -> None:
     async def read(username: str = Depends(admin)):
         async with state.pool.connection() as conn:
             row = await (await conn.execute(policy.READ_POLICY)).fetchone()
-        return {"username": username, "defaults": policy.unpack(row)}
+        return {"username": username, "defaults": policy.unpack(row), "timezones": timezones}
 
     @app.get("/api/sync")
     async def sync_status(_: str = Depends(admin)):

@@ -260,13 +260,38 @@ async function loadCatalog() {
 }
 $("#reload-catalog").onclick = loadCatalog;
 
+function renderTimezones(timezones) {
+  const common = new Map([
+    ["Asia/Shanghai", "北京时间"], ["Asia/Hong_Kong", "香港"], ["Asia/Taipei", "台北"],
+    ["Asia/Singapore", "新加坡"], ["Asia/Tokyo", "东京"], ["UTC", "协调世界时"]
+  ]);
+  const remaining = new Set(timezones);
+  const groups = new Map();
+  function add(group, zone, label) {
+    if (!groups.has(group)) {
+      const section = document.createElement("optgroup");
+      section.label = group;
+      groups.set(group, section);
+    }
+    groups.get(group).append(new Option(label, zone));
+  }
+  for (const [zone, name] of common) {
+    if (remaining.delete(zone)) add("常用时区", zone, `${name} · ${zone}`);
+  }
+  for (const zone of remaining) {
+    add(zone.includes("/") ? zone.split("/")[0] : "其他", zone, zone);
+  }
+  fields.timezone.replaceChildren(...groups.values());
+}
+
 async function load() {
-  const {username, defaults: data} = await api("defaults");
+  const {username, defaults: data, timezones} = await api("defaults");
   $("#user").textContent = username;
   form.reset();
   published = data;
   catalog.replaceChildren(...data.models.map(model => modelCard(model)));
   refreshModels();
+  renderTimezones(timezones);
   renderSettings(data);
   $("#welcome").hidden = true;
   $("#console").hidden = false;

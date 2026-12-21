@@ -1301,6 +1301,17 @@ def test_global_catalog_protects_essential_skills_and_rejects_unknown_items(admi
         assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json={**DEFAULTS, **change}).status_code == 422
 
 
+def test_admin_timezone_choices_round_trip(admin_client):
+    c = admin_client
+    admin_login(c)
+    data = c.get(ADMIN + "defaults").json()
+    assert {data["defaults"]["timezone"], "UTC", "America/New_York"} <= set(data["timezones"])
+    assert "localtime" not in data["timezones"]
+    config = {**DEFAULTS, "timezone": "America/New_York"}
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=config).status_code == 200
+    assert c.get(ADMIN + "defaults").json()["defaults"]["timezone"] == config["timezone"]
+
+
 def test_new_agents_start_with_the_platform_defaults_and_their_own_choices_win(env, admin_client):
     c = admin_client
     auth = register_and_verify(env)
