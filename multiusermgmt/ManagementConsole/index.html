@@ -131,16 +131,16 @@
               </select></label>
               <label>单次任务最多轮数<input type="number" name="max_turns" required min="1" max="500"></label>
               <p>限制每条指令可调用工具的轮数，减少过长任务的消耗。</p>
-              <p>以下清单来自各节点的 Hermes CLI 标准配置。Console 启动时只显示当前智能体可见的部分内容，个人安装的 Skills 不在此列。修改后请重新启动智能体会话。</p>
+              <p>清单汇总各主机的 Hermes CLI 配置项，包括默认关闭的工具集和需要 kanban 的 Skills，不含用户私装的 Skills。欢迎页只显示当前会话可见的部分内容。修改后请重新启动智能体会话。</p>
               <button type="button" class="secondary" id="reload-catalog">重新查询清单</button>
               <p id="catalog-note" role="status"></p>
               <fieldset>
-                <legend>全局禁用工具集</legend>
-                <p>勾选即禁用整个工具集。禁用 skills 会关闭整个技能工具集；取消勾选不会自动开启默认关闭的工具集。</p>
+                <legend>全局禁用工具集（Available Tools）</legend>
+                <p>勾选禁用欢迎页冒号左侧的整个工具集，例如 browser-use 对应 browser_exec。禁用 skills 会关闭整个技能工具集；取消勾选不会自动开启默认关闭的工具集。</p>
                 <div id="tools" class="checks"></div>
               </fieldset>
               <fieldset>
-                <legend>全局禁用 Skills</legend>
+                <legend>全局禁用 Skills（Available Skills）</legend>
                 <p>勾选后所有智能体在加载技能时排除该项。Hermes 必需技能不能单独禁用。</p>
                 <div id="skills"></div>
               </fieldset>

@@ -22,13 +22,6 @@ const defaultModel = $("#model select");
 const saveDefault = $("#save-default");
 const runtimeFields = ["memory_mb", "cpus", "pids", "timeout"];
 const storageFields = ["images_mb", "files_mb", "audio_mb", "video_mb", "agent_mb", "user_mb", "draft_hours", "keep_days"];
-const toolsetLabels = {
-  web: "网页搜索与提取", browser: "浏览器", terminal: "终端", file: "文件", code_execution: "代码执行",
-  vision: "图像理解", video: "视频分析", image_gen: "图像生成", video_gen: "视频生成", x_search: "X 平台搜索",
-  tts: "语音合成", skills: "技能", todo: "待办事项", kanban: "任务看板", memory: "记忆",
-  session_search: "会话搜索", connections: "远程连接", clarify: "澄清提问", delegation: "任务委派",
-  cronjob: "定时任务", computer_use: "电脑操作", stt: "语音转文字"
-};
 let published;
 let capabilities;
 let catalogRequest = 0;
@@ -217,8 +210,9 @@ function renderCatalog(disabledTools, disabledSkills) {
     return label;
   }
   const keys = new Set([...Object.keys(toolsets), ...disabledTools]);
-  $("#tools").replaceChildren(...[...keys].map(key => {
-    const name = Object.hasOwn(toolsetLabels, key) ? `${toolsetLabels[key]} · ${key}` : key;
+  $("#tools").replaceChildren(...[...keys].sort().map(key => {
+    // Hermes registers browser_exec under browser-use but configures it as browser.
+    const name = key === "browser" ? "browser-use" : key;
     const state = !Object.hasOwn(toolsets, key) ? "（未检出）" : toolsets[key] ? "" : "（默认关闭）";
     return checkbox(key, name + state, disabledTools);
   }));
@@ -255,7 +249,9 @@ async function loadCatalog() {
     const skills = capabilities ? checked("#skills") : published.disabled_skills || [];
     capabilities = result;
     renderCatalog(tools, skills);
-    note.textContent = `${Object.keys(result.toolsets).length} 个工具集 · ${Object.keys(result.skills).length} 个 Skills（含按需加载的唐狗连接技能）`;
+    const nativeSkills = Object.keys(result.skills).filter(key => key !== "tanggou-connectors");
+    note.textContent = `${Object.keys(result.toolsets).length} 个工具集 · ${nativeSkills.length} 个 Hermes Skills` +
+      (result.skills["tanggou-connectors"] ? " · 平台按需安装：tanggou-connectors" : "");
   } catch (error) {
     if (request === catalogRequest) note.textContent = `${error.message}。已保留原禁用项。`;
   } finally {

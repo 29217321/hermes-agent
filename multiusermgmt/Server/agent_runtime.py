@@ -369,6 +369,8 @@ if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
 fi
 hermes profile create catalog --no-alias --no-credentials </dev/null >/dev/null
 hermes -p catalog tools list --platform cli
+# Include Kanban-only skills after recording the unmodified CLI defaults.
+hermes -p catalog config set toolsets '["hermes-cli", "kanban"]' </dev/null >/dev/null
 hermes -p catalog skills list
 """
 

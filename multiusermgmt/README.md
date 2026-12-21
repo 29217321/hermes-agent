@@ -140,7 +140,7 @@ cd ~/hermes-mum/multiusermgmt
 
 “智能体全局配置”设置默认时区、审批、轮数上限、禁用工具集和 Skills。安全运行环境内 `/etc/hermes/managed` 是受平台管理的只读挂载，`config.yaml` 固定自定义模型提供商、平台转发地址、审批、终端后端等；`.env` 只记录可用模型别名及版本，不下发真实上游密钥。用户可缩小任务轮数、额外禁用工具；这两项由服务端合并进 Profile，属于 API 和同步约束，不是文件系统强制限制。
 
-管理页在每个已加载节点的无网络临时环境中创建标准 Profile，查询 `hermes tools list --platform cli` 与 `hermes skills list`，合并结果并缓存 60 秒。另列出启用连接后才安装的 `tanggou-connectors`。不读取用户私有技能。Console 横幅会根据当前 Profile、依赖和可用空间筛选或截短清单。勾选 `skills` 禁用整个工具集；单项禁用通过 `hermes config set skills.disabled` 同步到各 Profile（Hermes 技能发现读取原始 Profile，不读取受管覆盖层）。`hermes-agent` 为必需技能。保存后请启动新的 Hermes 进程查看效果，现有会话不强制中断。
+管理页在每个已加载节点的无网络临时环境中创建标准 Profile，先用 `hermes tools list --platform cli` 记录默认状态，再仅在临时 Profile 中启用 `kanban`，用 `hermes skills list` 一并发现 `devops` 下的 `sdlc-review` 等条件技能。结果合并后缓存 60 秒。显示欢迎页英文名，例如 `browser-use` 保存为 Hermes 配置键 `browser`。另列出启用连接后才安装的 `tanggou-connectors`。不读取用户私有技能。Console 横幅会根据当前 Profile、依赖和可用空间筛选或截短清单。勾选 `skills` 禁用整个工具集；单项禁用通过 `hermes config set skills.disabled` 同步到各 Profile（Hermes 技能发现读取原始 Profile，不读取受管覆盖层）。`hermes-agent` 为必需技能。保存后请启动新的 Hermes 进程查看效果，现有会话不强制中断。
 
 PostgreSQL 中的版本化策略是唯一配置来源。`./init.sh` 在第 2 阶段把这两个文件发布到每台主机的 `<AGENT_DATA_ROOT>/managed/`，无需先创建用户。重复初始化保留已保存策略并重新生成文件；`--check` 用只读挂载核对文件内容，不写配置。添加从机时先发布当前策略，成功后才登记主机。无需写入宿主机的 `/etc/hermes`。
 
