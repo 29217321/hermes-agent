@@ -145,9 +145,9 @@ function detailTable(title, rows, columns) {
 
 function inventoryHeading(view) {
   const [title, note] = {
-    overview: ["运行服务器主机 - 主节点（Master）主机信息", "查看主节点的调度状态、计算和存储资源。"],
-    master: ["运行服务器主机 - 主机（Master）信息", "查看主机的调度状态、计算和存储资源。展开主机，按名称选择安全运行环境。"],
-    slave: ["运行服务器主机 - 从机（Slave）信息", "查看从机的调度状态、计算和存储资源。展开从机，按名称选择安全运行环境。"],
+    overview: ["服务器主机 - 主节点（Master）主机信息", "查看主节点的调度状态、计算和存储资源。"],
+    master: ["服务器主机 - 主机（Master）信息", "查看主机的调度状态、计算和存储资源。展开主机，按名称选择安全运行环境。"],
+    slave: ["服务器主机 - 从机（Slave）信息", "查看从机的调度状态、计算和存储资源。展开从机，按名称选择安全运行环境。"],
     environment: ["部署的安全运行环境及智能体", "查看所选安全运行环境的状态、目录挂载和关联智能体。同一用户的多个智能体共享此环境。"],
   }[view];
   $("#inventory h1").textContent = title;
