@@ -38,20 +38,19 @@ function renderNodes(data) {
     const master = node.name === "local";
     const card = $("#node-card").content.firstElementChild.cloneNode(true);
     const inputs = card.elements;
-    card.querySelector("h2").textContent = `${master ? "Master" : "Slave"} · ${node.display_name || node.name}`;
-    card.querySelector("p").textContent = master ? "内部标识 local 和数据路径保持不变。对外 IP 不修改网络、监听或证书。" :
+    card.querySelector("h2").textContent = master ? "主节点（Master）" : `从节点（Slave） · ${node.name}`;
+    card.querySelector("p").textContent = master ? "显示名称和 IP 地址由系统自动读取。刷新清单可查看最新值。" :
       `${node.address} · ${data.active.some(h => h.name === node.name) ? "管理服务已加载" : "等待加载"}`;
-    for (const field of ["display_name", "public_ip"]) {
+    for (const field of ["display_name", "address"]) {
       inputs[field].parentElement.hidden = !master;
-      inputs[field].value = node[field] || "";
+      inputs[field].value = node[field] || "未获取到";
     }
     inputs.max_agents.value = node.max_agents ?? "";
     inputs.max_agents.required = data.saved.length > 1;
     inputs.draining.checked = node.draining;
     card.onsubmit = event => {
       event.preventDefault();
-      const body = {display_name: inputs.display_name.value.trim() || null, public_ip: inputs.public_ip.value.trim() || null,
-        draining: inputs.draining.checked, max_agents: inputs.max_agents.valueAsNumber || null};
+      const body = {draining: inputs.draining.checked, max_agents: inputs.max_agents.valueAsNumber || null};
       saveNode(`nodes/${node.name}`, "PUT", body);
     };
     const remove = card.querySelector(".remove");
@@ -168,7 +167,7 @@ function renderTree(data) {
       return [
         detailTable("主机概览", [
           ["显示名称", select.textContent], ["主机角色", host.name === "local" ? "主节点 · Master" : "从节点 · Slave"],
-          ["连接状态", "在线"], ["IP / 地址", host.public_ip || host.address || "未配置"],
+          ["连接状态", "在线"], ["IP / 地址", host.address || "未获取到"],
           ["主机名", info.hostname], ["Podman 版本", info.podman],
           ["调度策略", host.draining ? "暂停新用户分配" : "接受新用户"],
           ["活跃环境 / 上限", `${info.count} / ${host.max_agents ?? "不限"}`],

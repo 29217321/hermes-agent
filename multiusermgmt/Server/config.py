@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import ipaddress
 import json
 import os
 import re
@@ -65,8 +64,6 @@ class HostConfig:
     draining: bool = False
     # Where this host keeps agent data (absolute path on that host); None = Settings.agent_data_root.
     data_root: str | None = None
-    display_name: str | None = None
-    public_ip: str | None = None
 
 
 @dataclass(frozen=True)
@@ -203,7 +200,7 @@ def load_hosts_file(path: Path) -> tuple[HostConfig, ...]:
     for entry in entries:
         where = f"AGENT_HOSTS_FILE host {entry.get('name') if isinstance(entry, dict) else entry!r}"
         if not isinstance(entry, dict) or set(entry) - {
-            "name", "podman_url", "max_agents", "identity", "draining", "data_root", "display_name", "public_ip"
+            "name", "podman_url", "max_agents", "identity", "draining", "data_root"
         }:
             raise ConfigError(f"{where}: invalid host entry or unknown field")
         name, url = entry.get("name"), entry.get("podman_url")
@@ -231,17 +228,8 @@ def load_hosts_file(path: Path) -> tuple[HostConfig, ...]:
             raise ConfigError(f"{where}: data_root must be an absolute path on that host")
         if not isinstance(entry.get("draining", False), bool):
             raise ConfigError(f"{where}: draining must be a boolean")
-        label, address = entry.get("display_name"), entry.get("public_ip")
-        if label is not None and (not isinstance(label, str) or not 1 <= len(label.strip()) <= 64):
-            raise ConfigError(f"{where}: invalid display_name")
-        if address is not None:
-            try:
-                address = str(ipaddress.ip_address(str(address)))
-            except ValueError:
-                raise ConfigError(f"{where}: invalid public_ip") from None
         hosts.append(HostConfig(name=name, podman_url=url, max_agents=max_agents, identity=identity,
-                                draining=bool(entry.get("draining", False)), data_root=data_root,
-                                display_name=label, public_ip=address))
+                                draining=entry.get("draining", False), data_root=data_root))
     names = [host.name for host in hosts]
     if len(set(names)) != len(names):
         raise ConfigError(f"AGENT_HOSTS_FILE {path}: host names must be unique")

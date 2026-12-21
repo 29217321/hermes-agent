@@ -36,7 +36,7 @@ from pathlib import Path
 
 import psycopg
 from psycopg.rows import dict_row
-from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent_runtime import PodmanRuntime, RuntimeUnavailable
 from config import LOCAL_HOST, SERVER_DIR, ConfigError, HostConfig, Settings, load_hosts_file, load_settings, parse_env_file
@@ -71,7 +71,7 @@ def hosts_file_path(env_file: Path = SERVER_DIR / ".env") -> tuple[Path, bool]:
 
 def host_entry(host: HostConfig) -> dict:
     entry = {"name": host.name, "podman_url": host.podman_url, "max_agents": host.max_agents}
-    for key in ("identity", "data_root", "display_name", "public_ip"):
+    for key in ("identity", "data_root"):
         if getattr(host, key):
             entry[key] = getattr(host, key)
     if host.draining:
@@ -80,9 +80,7 @@ def host_entry(host: HostConfig) -> dict:
 
 
 class NodeOptions(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    display_name: str | None = Field(default=None, min_length=1, max_length=64)
-    public_ip: IPvAnyAddress | None = None
+    model_config = ConfigDict(extra="forbid")
     max_agents: int | None = Field(ge=1, le=1000000, strict=True)
     draining: bool = Field(strict=True)
 
@@ -98,9 +96,7 @@ def change_host(settings: Settings, name: str, options: NodeOptions | None) -> N
     if options is not None:
         if len(current) > 1 and options.max_agents is None:
             raise ConfigError("多节点必须填写活跃安全运行环境上限")
-        if name != LOCAL_HOST and (options.display_name or options.public_ip):
-            raise ConfigError("从节点的名称和地址由 SSH 连接配置确定")
-        current[current.index(host)] = dataclasses.replace(host, **options.model_dump(mode="json"))
+        current[current.index(host)] = dataclasses.replace(host, **options.model_dump())
         write_hosts_file(path, {"hosts": [host_entry(h) for h in current]})
         return
     if name == LOCAL_HOST or not host.podman_url.startswith("ssh://") or not host.draining:

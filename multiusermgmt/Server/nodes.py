@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import signal
+import socket
 import subprocess
 import time
 import uuid
@@ -71,9 +72,20 @@ def schedule_restart():
         raise HTTPException(503, "无法安排重启，请检查用户级 systemd") from None
 
 
-def describe(host):
-    return dict(name=host.name, display_name=host.display_name, public_ip=host.public_ip,
-                address=urlsplit(host.podman_url).hostname, max_agents=host.max_agents, draining=host.draining)
+def master_identity() -> tuple[str, str | None]:
+    hostname = socket.gethostname()
+    try:
+        addresses = subprocess.check_output(["hostname", "-I"], text=True, timeout=3).split()
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("Cannot read host IP addresses", exc_info=True)
+        return hostname, None
+    return hostname, "、".join(addresses) or None
+
+
+def describe(host, master):
+    name, address = master if host.name == LOCAL_HOST else (host.name, urlsplit(host.podman_url).hostname)
+    return dict(name=host.name, display_name=name, address=address,
+                max_agents=host.max_agents, draining=host.draining)
 
 
 def saved_hosts(settings):
@@ -103,7 +115,8 @@ def register(app, admin, publishing):
     async def catalog():
         saved = saved_hosts(state.settings)
         worker = await loaded(saved)
-        return {"saved": [describe(h) for h in saved], "active": [describe(h) for h in active.values()],
+        master = await asyncio.to_thread(master_identity)
+        return {"saved": [describe(h, master) for h in saved], "active": [describe(h, master) for h in active.values()],
                 "pending": saved != state.settings.hosts() or not worker, "instance": instance,
                 "quota": state.settings.agent_project_quota_gib}
 
@@ -160,7 +173,8 @@ def register(app, admin, publishing):
             raise HTTPException(503, "无法读取此节点，请检查 SSH 和 Podman 服务") from None
         async with state.pool.connection() as conn:
             counts = await placement.active_containers_per_host(conn)
-        return {**describe(active[name]), **stats, "count": counts.get(name, 0),
+        master = await asyncio.to_thread(master_identity) if name == LOCAL_HOST else None
+        return {**describe(active[name], master), **stats, "count": counts.get(name, 0),
                 "root": state.settings.data_root(name),
                 "items": [{"id": item.id, "state": item.state} for item in items]}
 

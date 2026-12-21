@@ -1172,17 +1172,24 @@ def test_management_nodes_stage_apply_and_protect_removal(admin_client, monkeypa
     path = tmp_path / "hosts.json"
     local = {"name": "local", "podman_url": "unix:///run/test/podman.sock"}
     write_hosts_file(path, {"hosts": [local]})
-    assert c.get(url).json()["pending"] is False
+    monkeypatch.setattr(nodes, "master_identity", lambda: ("master-box", "192.0.2.1"))
+    catalog = c.get(url).json()
+    assert not catalog["pending"] and catalog["saved"] == catalog["active"]
+    assert catalog["saved"][0]["display_name"] == "master-box"
+    assert catalog["saved"][0]["address"] == "192.0.2.1"
     calls = []
     monkeypatch.setattr(nodes, "schedule_restart", lambda: calls.append("restart"))
     def stage(args, data):
         calls.append(args)
         write_hosts_file(path, {"hosts": [{**local, **json.loads(data)}]})
     monkeypatch.setattr(nodes, "run_init", stage)
-    opts = dict(display_name="主机", public_ip="192.0.2.1", max_agents=5, draining=True)
+    opts = dict(max_agents=5, draining=True)
+    for key in ("display_name", "public_ip", "address"):
+        assert c.put(url + "/local", json={**opts, key: "192.0.2.2"}, headers=ADMIN_HEADERS).status_code == 422
     assert c.put(url + "/local", json=opts).status_code == 403
     result = c.put(url + "/local", json=opts, headers=ADMIN_HEADERS).json()
     assert result["pending"] and not result["active"][0]["draining"] and result["saved"][0]["draining"]
+    assert json.loads(path.read_text())["hosts"] == [{**local, **opts}]
     assert c.delete(url + "/local", headers=ADMIN_HEADERS).status_code == 409
     assert calls == [["--configure-node", "local"]]
     assert c.post(url + "/apply", headers=ADMIN_HEADERS).status_code == 200

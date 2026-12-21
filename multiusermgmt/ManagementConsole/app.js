@@ -412,7 +412,7 @@ function publish(changes, message, card) {
     const incomplete = result.failed_hosts.length || result.failed;
     statusLine.className = incomplete ? "error" : "";
     statusLine.textContent = message + syncSummary(result) +
-      (incomplete ? "请前往“配置同步及状态”重试。" : "");
+      (incomplete ? "请前往“智能体配置同步及状态”重试。" : "");
   });
 }
 $("#deploy").onclick = async () => {
