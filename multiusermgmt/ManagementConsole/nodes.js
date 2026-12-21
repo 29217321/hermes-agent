@@ -20,7 +20,7 @@ async function loadNodes(panel) {
     $("#activate").disabled = true;
   } else {
     $("#node-tree").replaceChildren();
-    inventoryHeading("master");
+    inventoryHeading("overview");
   }
   try {
     const data = await api("nodes");
@@ -145,9 +145,10 @@ function detailTable(title, rows, columns) {
 
 function inventoryHeading(view) {
   const [title, note] = {
-    master: ["主节点（Master）主机信息", "查看主节点的调度状态、计算和存储资源。"],
-    host: ["运行服务器主机", "查看主机的调度状态、计算和存储资源。展开主机，按名称选择安全运行环境。"],
-    environment: ["部署的智能体", "查看所选安全运行环境的状态、目录挂载和关联智能体。同一用户的多个智能体共享此环境。"],
+    overview: ["运行服务器主机 - 主节点（Master）主机信息", "查看主节点的调度状态、计算和存储资源。"],
+    master: ["运行服务器主机 - 主机（Master）信息", "查看主机的调度状态、计算和存储资源。展开主机，按名称选择安全运行环境。"],
+    slave: ["运行服务器主机 - 从机（Slave）信息", "查看从机的调度状态、计算和存储资源。展开从机，按名称选择安全运行环境。"],
+    environment: ["部署的安全运行环境及智能体", "查看所选安全运行环境的状态、目录挂载和关联智能体。同一用户的多个智能体共享此环境。"],
   }[view];
   $("#inventory h1").textContent = title;
   $("#inventory-note").textContent = note;
@@ -193,10 +194,10 @@ function renderTree(data) {
         ]),
       ];
     });
-    select.onclick = () => showHost(host.name === "local" ? "master" : "host");
+    select.onclick = () => showHost(host.name === "local" ? "master" : "slave");
     row.append(toggle, select, list);
     tree.append(row);
-    if (host.name === "local") select.click();
+    if (host.name === "local") showHost("overview");
   }
   if (!data.active.some(host => host.name === "local")) $("#node-detail").textContent = "管理服务尚未加载主节点。";
 }
@@ -219,7 +220,8 @@ function environmentTables(info) {
       info.mounts.map(m => [m.Source, m.Destination, `${m.Type} · ${m.RW ? "读写" : "只读"}`]),
       ["主机目录", "环境内目录", "类型与权限"]) : nodeElement("p", "暂无目录挂载。"),
     info.agents.length ? detailTable("关联智能体",
-      info.agents.map(a => [a.name, states[a.status] || a.status]), ["智能体名称", "运行状态"]) :
+      info.agents.map(a => [a.name, states[a.status] || a.status, a.owner_name, date(a.created_at)]),
+      ["智能体名称", "运行状态", "归属用户", "创建时间"]) :
       nodeElement("p", "未找到关联智能体。"),
   ];
 }

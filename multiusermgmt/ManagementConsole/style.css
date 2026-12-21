@@ -81,7 +81,8 @@ nav [aria-current], nav [aria-current]:hover:not(:disabled) { color:var(--rust);
 #node-detail th,#node-detail td { padding:11px 16px; vertical-align:top }
 #node-detail th { color:var(--muted); background:var(--paper); font-size:14px; font-weight:600 }
 #node-detail th[scope=row] { width:32% }
-#node-detail th:nth-child(3) { width:22% }
+#node-detail th:nth-child(3):last-child { width:22% }
+#node-detail th:nth-child(4) { width:30% }
 #node-detail thead th,#node-detail tr:not(:last-child) > * { border-bottom:1px solid var(--line) }
 #node-detail tr > * + * { border-left:1px solid var(--line) }
 main { width:min(100%,840px); padding:clamp(20px,4vw,54px); min-width:0 }
@@ -122,7 +123,8 @@ summary { cursor:pointer; font-weight:600 }
   nav button { text-align:center; margin:0; padding:8px 2px }
   nav [aria-controls=inventory] { grid-column:1/-1 }
   #node-detail th,#node-detail td { padding:9px 8px; font-size:14px }
-  #node-detail th:nth-child(3) { width:25% }
+  #node-detail th:nth-child(3):last-child { width:25% }
+  #node-detail table:has(th:nth-child(4)) :is(th,td) { padding:9px 5px }
   .counts div { padding:10px; font-size:14px }
   footer button { width:100% }
   .model-card footer label { width:100% }

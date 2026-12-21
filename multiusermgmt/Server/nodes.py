@@ -188,8 +188,10 @@ def register(app, admin, publishing):
             raise HTTPException(404, "无法读取该安全运行环境，请刷新节点或检查连接") from None
         async with state.pool.connection() as conn:
             agents = await (await conn.execute(
-                """SELECT a.name, a.status, greatest(c.updated_at, a.updated_at) AS activity
-                   FROM user_containers c LEFT JOIN agents a ON a.user_id=c.user_id
+                """SELECT a.name, a.status, a.created_at, coalesce(nullif(u.display_name, ''), u.email) AS owner_name,
+                          greatest(c.updated_at, a.updated_at) AS activity
+                   FROM user_containers c JOIN users u ON u.id=c.user_id
+                   LEFT JOIN agents a ON a.user_id=c.user_id
                    WHERE c.host=%s AND c.id::text=%s AND c.user_id::text=%s AND c.container_id=%s
                    ORDER BY a.name""", (name, info["record"], info["owner"], identifier))).fetchall()
         return {**info, "agents": [a for a in agents if a["name"]],

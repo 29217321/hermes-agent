@@ -1197,6 +1197,8 @@ def test_management_nodes_stage_apply_and_protect_removal(admin_client, monkeypa
 
 
 def test_inventory_uses_podman_name_and_preserves_detail_id(env, admin_client, monkeypatch):
+    from datetime import UTC, datetime
+
     import nodes
     admin_login(admin_client)
     monkeypatch.setattr(nodes, "master_identity", lambda: ("master", "192.0.2.1"))
@@ -1205,6 +1207,18 @@ def test_inventory_uses_podman_name_and_preserves_detail_id(env, admin_client, m
     monkeypatch.setattr(env.runtime, "list_managed_containers", lambda host: [item])
     response = admin_client.get(ADMIN + "nodes/local")
     assert response.json()["items"] == [{"name": "tanggou-user-1", "id": item.id, "state": "running"}]
+    register_and_verify(env)
+    with psycopg.connect(env.database_url, autocommit=True) as conn:
+        record, owner = conn.execute("""INSERT INTO user_containers(user_id,host,container_name,data_dir,image,container_id)
+            SELECT id,'local',%s,'/data','image',%s FROM users RETURNING id,user_id""", (item.name, item.id)).fetchone()
+        conn.execute("""INSERT INTO agents(user_id,name,status,profile,created_at)
+                        VALUES (%s,'Writer','paused','agent-writer','2026-01-02 03:04:05+00')""", (owner,))
+    monkeypatch.setattr(env.runtime, "environment_details", lambda host, identifier: {
+        "record": str(record), "owner": str(owner)}, raising=False)
+    details = admin_client.get(ADMIN + "nodes/local/" + item.id).json()
+    [agent] = details["agents"]
+    assert agent["owner_name"] == "alice"
+    assert datetime.fromisoformat(agent["created_at"]) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
 def test_remove_slave_requires_empty_records_and_runtime(env, monkeypatch, tmp_path):
