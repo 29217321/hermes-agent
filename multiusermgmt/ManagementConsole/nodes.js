@@ -217,8 +217,9 @@ function environmentTables(info, host, showHost) {
     if (!await showMessage(`永久删除 ${host.display_name} 上的 ${info.name}？将停止并删除容器、环境数据库记录及磁盘数据，包括残留的会话和文件。此操作不可撤销。`, "确认永久删除")) return;
     await runChange("正在核对并删除安全运行环境…", async () => {
       await api(`nodes/${host.name}/${info.id}`, "DELETE");
+      statusLine.textContent = "";
+      await showMessage(`已删除安全运行环境 ${info.name}。`, null, "删除成功");
       await showHost();
-      statusLine.textContent = `已删除安全运行环境 ${info.name}。`;
     });
   };
   const date = value => value && !value.startsWith("0001") ? new Date(value).toLocaleString() : "—";
@@ -243,6 +244,7 @@ function environmentTables(info, host, showHost) {
 
 async function inspectNode(button, path, view, tables) {
   const request = ++nodeRequest;
+  statusLine.textContent = "";
   $("#refresh-tree").onclick = () => inspectNode(button, path, view, tables);
   inventoryHeading(view);
   const detail = $("#node-detail");

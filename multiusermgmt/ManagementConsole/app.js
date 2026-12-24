@@ -1,9 +1,9 @@
 "use strict";
 const $ = selector => document.querySelector(selector);
 
-function showMessage(body, action) {
+function showMessage(body, action, title = action || "操作提示") {
   const dialog = $("#message-dialog");
-  $("#message-title").textContent = action || "操作提示";
+  $("#message-title").textContent = title;
   $("#message-body").textContent = body;
   dialog.querySelector(".dialog-actions .secondary").hidden = !action;
   dialog.querySelector('[value="confirm"]').textContent = action || "确定";
