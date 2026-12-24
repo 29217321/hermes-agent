@@ -35,6 +35,7 @@ legend { font-weight:600 }
 .checks label { margin:0 }
 #global .checks { grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr)); gap:12px; overflow-wrap:anywhere }
 #global .checks input { flex-shrink:0 }
+#global #tools { grid-template-columns:1fr }
 #global fieldset + fieldset { margin-top:26px }
 #skills p { color:var(--rust); font-weight:600 }
 .model-card footer label { margin:0 auto 0 0 }

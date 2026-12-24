@@ -1,12 +1,10 @@
 """ManagementConsole's loopback-only routes and interactive Admin bootstrap."""
 
 import asyncio
-import getpass
 import logging
 import os
 import sys
 import time
-import warnings
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,6 +21,7 @@ import nodes
 import policy
 import security
 from agent_runtime import ProfileError, RuntimeUnavailable
+from masked_input import masked_input
 
 ROOT = Path(__file__).resolve().parents[1]
 COOKIE = "__Secure-tanggou-admin"
@@ -39,13 +38,11 @@ def bootstrap() -> None:
         if not sys.stdin.isatty():
             sys.exit("管理员账号尚未初始化，请在交互终端运行 ./init.sh。")
         conn.rollback()
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            password = getpass.getpass("    Admin 初始密码（10–256 个字符，不回显）：")
-            if not 10 <= len(password) <= 256 or not password.strip():
-                sys.exit("管理员密码应为 10–256 个字符，不能全为空白。")
-            if password != getpass.getpass("    再次输入 Admin 密码："):
-                sys.exit("两次输入的密码不一致。")
+        password = masked_input("    Admin 初始密码（10–256 个字符，以 * 显示）：")
+        if not 10 <= len(password) <= 256 or not password.strip():
+            sys.exit("管理员密码应为 10–256 个字符，不能全为空白。")
+        if password != masked_input("    再次输入 Admin 密码（以 * 显示）："):
+            sys.exit("两次输入的密码不一致。")
         conn.execute("INSERT INTO admin_users(username, password_hash) VALUES ('Admin', %s)",
                      (security.hash_password(password),))
 
@@ -138,16 +135,18 @@ def configure_console(app: FastAPI) -> None:
         async with scanning:
             if catalog_cache is not None and time.monotonic() < expires:
                 return catalog_cache
-            tools = {}
+            tools: dict[str, list[str]] = {}
             skills = {}
-            for host in state.settings.hosts():
+            async def scan(name: str):
                 try:
-                    available, installed = await asyncio.to_thread(state.runtime.catalog, host.name)
+                    return await asyncio.to_thread(state.runtime.catalog, name)
                 except RuntimeUnavailable:
-                    logger.warning("Hermes catalog failed on %s", host.name, exc_info=True)
-                    raise HTTPException(503, f"无法读取节点 {host.name} 的 Hermes 清单，请检查节点后重试") from None
-                for key, enabled in available.items():
-                    tools[key] = enabled or tools.get(key, False)
+                    logger.warning("Hermes catalog failed on %s", name, exc_info=True)
+                    raise HTTPException(503, f"无法读取节点 {name} 的 Hermes 清单，请检查节点后重试") from None
+
+            for available, installed in await asyncio.gather(*(scan(h.name) for h in state.settings.hosts())):
+                for key, names in available.items():
+                    tools[key] = sorted(set(tools.get(key, [])).union(names))
                 skills.update(installed)
             skills["tanggou-connectors"] = "tanggou"
             catalog_cache = {"toolsets": tools, "skills": skills, "essential": sorted(policy.ESSENTIAL_SKILLS)}
@@ -196,7 +195,7 @@ def configure_console(app: FastAPI) -> None:
                 failed += 1
                 continue
             try:
-                if await agents_routes.apply_running_profile(state.pool, state.runtime, state.secret_box,
+                if await agents_routes.apply_running_profile(state.pool, state.runtime,
                                                              row["user_id"], row["id"]):
                     applied += 1
             except (RuntimeUnavailable, ProfileError, ValueError):
@@ -228,6 +227,8 @@ def configure_console(app: FastAPI) -> None:
             for key in ("toolsets", "skills"):
                 field = f"disabled_{key}"
                 added = set(getattr(data, field)) - set(previous.get(field, []))
+                if key == "toolsets" and "other" in added:
+                    raise HTTPException(422, "other 是欢迎页的未归类工具，不能单独禁用")
                 if added and not added.issubset((await catalog())[key]):
                     raise HTTPException(422, "工具集或 Skills 不在当前节点清单中，请刷新后重试")
             try:
@@ -273,7 +274,7 @@ def configure_console(app: FastAPI) -> None:
 if __name__ == "__main__":
     try:
         bootstrap()
-    except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
+    except (EOFError, KeyboardInterrupt):
         sys.exit("输入中断或终端无法隐藏密码，已取消管理员配置。")
     except psycopg.Error:
         sys.exit("读取或保存管理员账号失败，请检查数据库连接、权限和表结构。")

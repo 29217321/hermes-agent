@@ -1,4 +1,4 @@
-"""Management-only node configuration and read-only Podman inventory."""
+"""Management-only node configuration, Podman inventory and empty environment cleanup."""
 
 import asyncio
 import logging
@@ -11,33 +11,14 @@ import uuid
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
 
+import agents_routes
 import placement
-from agent_runtime import RuntimeUnavailable
+from agent_runtime import AGENT_DATA_DIR, ContainerSpec, RuntimeUnavailable, container_data_dir
 from config import LOCAL_HOST, SERVER_DIR, ConfigError, load_hosts_file
 from hosts import NodeOptions, hosts_file_path
 
 logger = logging.getLogger(__name__)
-
-
-class Slave(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")
-    address: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$")
-    user: str = Field(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")
-    port: int = Field(ge=1, le=65535)
-    uid: int = Field(ge=1, le=4294967294)
-    max_agents: int = Field(ge=1, le=1000000)
-    data_root: str | None = Field(default=None, pattern=r"^/[a-zA-Z0-9_./-]+$", max_length=512)
-
-    def arguments(self):
-        if self.data_root and any(part in ("", ".", "..") for part in self.data_root.split("/")[1:]):
-            raise HTTPException(422, "请使用从机已配置的绝对数据路径，不要以 / 结尾")
-        port = f":{self.port}" if self.port != 22 else ""
-        url = f"ssh://{self.user}@{self.address.lower()}{port}/run/user/{self.uid}/podman/podman.sock"
-        args = ["--add-slave", self.name, url, "--max-agents", str(self.max_agents)]
-        return args + (["--data-root", self.data_root] if self.data_root else [])
 
 
 def run_init(args, data):
@@ -55,11 +36,11 @@ def run_init(args, data):
         raise HTTPException(503, "无法执行 init.sh，请检查主机安装") from None
     if proc.returncode:
         logger.warning("Node installer %s failed: %s", args[0], proc.returncode)
-        for reason in ("尚未信任该从机", "节点仍有关联用户数据", "节点仍有托管的安全运行环境",
-                       "主从节点的 Hermes 版本不一致", "已有未启用的 hosts.json", "正在更新节点配置"):
+        for reason in ("节点不存在", "节点仍有关联用户数据", "节点仍有托管的安全运行环境",
+                       "已有未启用的 hosts.json", "正在更新节点配置"):
             if reason in output:
                 raise HTTPException(409, reason + "，请核对后重试")
-        raise HTTPException(409, "节点操作失败，请核对清单、SSH 信任、从机配置及主机服务日志")
+        raise HTTPException(409, "节点配置失败，请核对清单及主机服务日志")
 
 
 def schedule_restart():
@@ -96,6 +77,38 @@ def saved_hosts(settings):
         raise HTTPException(409, "无法读取节点清单，请检查 AGENT_HOSTS_FILE") from None
 
 
+def environment_spec(settings, name, info):
+    try:
+        owner = str(uuid.UUID(info["owner"] or ""))
+        record = str(uuid.UUID(info["record"] or ""))
+    except ValueError:
+        return None
+    path = container_data_dir(settings.data_root(name), owner, record)
+    if (info["owner"] != owner or info["record"] != record
+            or info["name"] != f"hermes-{owner[:8]}-{record[:8]}"
+            or [(m["Type"], m["Source"]) for m in info["mounts"] if m["Destination"] == AGENT_DATA_DIR]
+            != [("bind", path)]):
+        return None
+    return ContainerSpec(record, owner, info["name"], settings.container_image(), name, path)
+
+
+async def deletion_blocker(conn, spec, identifier):
+    if not spec:
+        return "环境标签、名称或数据挂载与平台配置不一致，禁止删除。"
+    rows = await (await conn.execute(
+        """SELECT id, user_id, host, container_name, container_id, data_dir FROM user_containers
+           WHERE id=%s OR user_id=%s OR container_name=%s OR container_id=%s OR data_dir=%s""",
+        (spec.container_id, spec.owner_id, spec.container_name, identifier, spec.data_dir))).fetchall()
+    for row in rows:
+        if (str(row["id"]) != spec.container_id or str(row["user_id"]) != spec.owner_id
+                or row["host"] != spec.host or row["container_name"] != spec.container_name
+                or row["container_id"] not in (None, identifier) or row["data_dir"] != spec.data_dir):
+            return "环境与数据库部署记录不一致，禁止删除。"
+    if await (await conn.execute("SELECT 1 FROM agents WHERE user_id=%s LIMIT 1", (spec.owner_id,))).fetchone():
+        return "所属用户仍有智能体，禁止删除。"
+    return None
+
+
 def register(app, admin, publishing):
     router = APIRouter(prefix="/api/nodes", dependencies=[Depends(admin)])
     state = app.state
@@ -120,37 +133,35 @@ def register(app, admin, publishing):
                 "pending": saved != state.settings.hosts() or not worker, "instance": instance,
                 "quota": state.settings.agent_project_quota_gib}
 
-    async def change(name, args, options=None):
+    async def change(name: str, data: NodeOptions | None):
         async with publishing:
             if time.monotonic() < restarting_until:
                 raise HTTPException(409, "正在重启服务，请稍后重试")
             saved = saved_hosts(state.settings)
             target = next((h for h in saved if h.name == name), None)
-            if args[0] == "--add-slave":
-                if target or name in active or name == LOCAL_HOST or any(h.podman_url == args[2] for h in saved):
-                    raise HTTPException(409, "节点名称或连接地址已登记，请核对已保存和已加载的清单")
-            elif not target:
+            if not target:
                 raise HTTPException(404, "节点不存在")
-            elif args[0] == "--remove-slave":
-                if (name == LOCAL_HOST or not target.draining or target != active.get(name)
-                        or not await loaded(state.settings.hosts())):
+            if data is None:
+                if (name == LOCAL_HOST or not target.draining or saved != state.settings.hosts()
+                        or not await loaded(saved)):
                     raise HTTPException(409, "请先暂停从节点的新用户分配并应用配置")
-            elif len(saved) > 1 and options.max_agents is None:
-                raise HTTPException(422, "多节点必须填写活跃安全运行环境上限")
-            await asyncio.to_thread(run_init, args, options.model_dump_json() if options else None)
+                address = urlsplit(target.podman_url).hostname
+                if not address:
+                    raise HTTPException(409, "从机缺少 IP 地址，请核对清单")
+                await asyncio.to_thread(run_init, ["--remove-slave", address], None)
+            else:
+                if len(saved) > 1 and data.max_agents is None:
+                    raise HTTPException(422, "多节点必须填写活跃安全运行环境上限")
+                await asyncio.to_thread(run_init, ["--configure-node", name], data.model_dump_json())
             return await catalog()
-
-    @router.post("")
-    async def add(data: Slave):
-        return await change(data.name, data.arguments())
 
     @router.put("/{name}")
     async def update(name: str, data: NodeOptions):
-        return await change(name, ["--configure-node", name], data)
+        return await change(name, data)
 
     @router.delete("/{name}")
     async def remove(name: str):
-        return await change(name, ["--remove-slave", name])
+        return await change(name, None)
 
     @router.post("/apply")
     async def apply():
@@ -178,23 +189,51 @@ def register(app, admin, publishing):
                 "root": state.settings.data_root(name),
                 "items": [{"id": item.id, "name": item.name, "state": item.state} for item in items]}
 
-    @router.get("/{name}/{identifier}")
-    async def details(name: str, identifier: str):
+    async def inspect(name: str, identifier: str):
         if name not in active or len(identifier) != 64 or any(c not in "0123456789abcdef" for c in identifier):
             raise HTTPException(404, "无效的节点或 Podman ID")
         try:
-            info = await asyncio.to_thread(state.runtime.environment_details, name, identifier)
+            return await asyncio.to_thread(state.runtime.environment_details, name, identifier)
         except RuntimeUnavailable:
             raise HTTPException(404, "无法读取该安全运行环境，请刷新节点或检查连接") from None
+
+    @router.get("/{name}/{identifier}")
+    async def details(name: str, identifier: str):
+        info = await inspect(name, identifier)
+        spec = environment_spec(state.settings, name, info)
         async with state.pool.connection() as conn:
+            blocked = await deletion_blocker(conn, spec, identifier)
             agents = await (await conn.execute(
                 """SELECT a.name, a.status, a.created_at, coalesce(nullif(u.display_name, ''), u.email) AS owner_name,
                           greatest(c.updated_at, a.updated_at) AS activity
                    FROM user_containers c JOIN users u ON u.id=c.user_id
                    LEFT JOIN agents a ON a.user_id=c.user_id
-                   WHERE c.host=%s AND c.id::text=%s AND c.user_id::text=%s AND c.container_id=%s
+                   WHERE c.host=%s AND c.id::text=%s AND c.user_id::text=%s AND (c.container_id=%s OR c.container_id IS NULL)
                    ORDER BY a.name""", (name, info["record"], info["owner"], identifier))).fetchall()
-        return {**info, "agents": [a for a in agents if a["name"]],
+        return {**info, "agents": [a for a in agents if a["name"]], "registered": bool(agents),
+                "can_delete": not blocked, "delete_blocked": blocked,
                 "activity": max((a["activity"] for a in agents), default=None)}
+
+    @router.delete("/{name}/{identifier}")
+    async def delete_environment(name: str, identifier: str):
+        async with publishing:
+            if time.monotonic() < restarting_until or saved_hosts(state.settings) != state.settings.hosts():
+                raise HTTPException(409, "请先应用节点配置并等待服务重启完成")
+            spec = environment_spec(state.settings, name, await inspect(name, identifier))
+            if not spec:
+                raise HTTPException(409, "无法核对环境身份或挂载目录，禁止删除")
+            async with agents_routes._user_guard(state.pool, uuid.UUID(spec.owner_id)) as conn:
+                blocked = await deletion_blocker(conn, spec, identifier)
+                if blocked:
+                    raise HTTPException(409, blocked)
+                try:
+                    await asyncio.to_thread(state.runtime.remove_container, spec, expected_id=identifier)
+                except RuntimeUnavailable:
+                    logger.exception("Environment cleanup failed on %s: %s", name, identifier)
+                    raise HTTPException(503, "清理未完成，数据库记录已保留，请检查节点并刷新后重试") from None
+                await conn.execute("DELETE FROM user_containers WHERE id=%s AND user_id=%s AND host=%s",
+                                   (spec.container_id, spec.owner_id, name))
+            logger.info("Removed empty environment on %s: %s", name, identifier)
+            return {"deleted": identifier}
 
     app.include_router(router)

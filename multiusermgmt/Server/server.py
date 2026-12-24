@@ -69,8 +69,9 @@ async def _check_schema(pool: AsyncConnectionPool) -> None:
                                                             'config_sync_at', 'config_sync_error')) OR
                  (table_name = 'agent_connectors' AND column_name = 'secrets') OR
                  (table_name = 'agent_attachments' AND column_name = 'expires_at') OR
+                 (table_name = 'agent_relay_tokens' AND column_name = 'digest') OR
                  (table_name = 'user_containers' AND column_name = 'container_name'))""")
-        current = (await cur.fetchone())["n"] == 16
+        current = (await cur.fetchone())["n"] == 17
     if not current:
         raise RuntimeError("the database tables are missing or do not match sql/01_schema.sql: "
                            "run ./init.sh (it offers to recreate them)")
@@ -119,6 +120,7 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
         app.state.http = http_client or httpx.AsyncClient(timeout=10, follow_redirects=False)
         # In the background: stopping revived containers can take a while and must not delay start-up.
         background = [asyncio.create_task(agents_routes.stop_paused_containers(pool, app.state.runtime)),
+                      asyncio.create_task(agents_routes.rotate_relay_tokens(pool, app.state.runtime)),
                       asyncio.create_task(attachments.cleanup(pool, app.state.runtime)),
                       asyncio.create_task(agents_routes.finish_interrupted_deletes(pool, app.state.runtime)),
                       asyncio.create_task(placement.watch_hosts(app.state.runtime, settings, app.state.host_health))]
@@ -145,7 +147,7 @@ def create_app(settings: Settings | None = None, *, runtime: AgentRuntime | None
     app.state.console_tickets = console_routes.ConsoleTickets()
     app.state.terminals = TerminalManager(app.state.runtime, prepare=lambda user_id, agent_id:
                                           agents_routes.apply_running_profile(app.state.pool, app.state.runtime,
-                                                                             app.state.secret_box, user_id, agent_id))
+                                                                             user_id, agent_id))
     # The console WebSocket (older Safari does not count ws(s) of the own origin as 'self').
     public = urlsplit(settings.public_base_url)
     csp = _CSP.format(ws_origin=f"{'wss' if public.scheme == 'https' else 'ws'}://{public.netloc}")

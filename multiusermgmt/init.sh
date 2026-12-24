@@ -4,45 +4,124 @@
 # command runs only its own steps; every step checks first and changes only what is missing.
 set -Eeuo pipefail
 
+storage_usage() {
+  cat <<'EOF'
+  --data-root <DIR>：可选，仅限初始化、--check 或 --enable-quota。
+    1. 本机规范绝对路径，不能为 /。默认读本机 AGENT_DATA_ROOT，首次为 /srv/tanggou-agents/data。
+    2. 初始化和已有分区配额配置成功后保存目录；检查只核对。已有用户数据时不支持切换。
+  --enable-quota [USER_GiB]：可选命令，使用已有 ext4 分区，不格式化，总容量由分区决定。
+    1. 每用户额度为 1–65536 GiB 的整数，默认沿用配置，首次 5 GiB。
+    2. 未指定或保存独立目录时，交互选择已挂载的安全分区、目录名（默认 tanggou-agents）
+       和额度，输入 ENABLE 确认。非交互时请用 --data-root 指定服务用户拥有的已有目录。
+    3. 可能更新 fstab，不自动重启机器；挂载就绪后安装下述隔离单元。
+  --enable-loop-quota [TOTAL_GiB [USER_GiB]]：可选命令，预留 ext4 回环镜像并更新 fstab。
+    1. 第一个值为总容量，第二个为每用户额度；默认沿用已有值，首次分别为 50、5 GiB。
+    2. 均为整数，1 ≤ USER_GiB < TOTAL_GiB ≤ 65536。固定使用 /srv/tanggou-agents/data，
+       不接受 --data-root，不迁移数据。挂载就绪后安装下述隔离单元。
+  两种配额命令均通过 sudo 安装、启用并重启本机 tanggou-isolation.service 和 .socket，
+    不启动网站。systemd 以 root 常驻执行配额和网络隔离，开机自启，失败后 3 秒重启。
+    服务用户通过 /run/tanggou-isolation.sock（0600）访问，不监听 TCP。
+EOF
+}
+
 usage() {
   cat <<'EOF'
-用法：./init.sh [命令] [选项]     Ubuntu 24.04 及以上版本，每次执行一条命令
-请使用普通服务用户运行，不要用 root 或 sudo 启动脚本。系统操作可能提示输入 sudo 密码。
+用法：./init.sh [--role master|slave] [命令] [选项]    <值> 必填，[值] 可省略。
+每次最多一条命令。--role 和 --slave 不能重复或混用，仅用于初始化、检查和两种配额命令。
+Ubuntu 24.04 及以上版本。用普通服务用户运行，不要用 root 或 sudo 启动脚本。
+-h, --help：显示全部帮助；--help hidden 或 --hidden：只看内部参数。帮助不修改系统。
+两种角色初始化时，若默认安装目录不存在，自动安装 Hermes；检查和配额命令不安装 Hermes。
 
-安装与维护
-  ./init.sh [--role master]     先准备公共依赖和数据库，再分别配置用户端、管理端和前置服务。
-                                保存 Server/.env，配置 systemd，最后统一启动并验证。
-  --check [--role master|slave] 只检查，不写入配置或重启服务。从机可指定 --data-root DIR。
-                                可能使用 sudo、测试 SMTP 登录并运行临时安全运行环境。
-  --restart-service NAME        只重启并验证一个服务（未运行则启动），可使用 systemd 单元名。
-                                可选：Multiusermgmt、ManagementConsole、BackendService（需 sudo）。
-  --set-hermes-dir DIR          设置 Hermes 安装目录并重启正在运行的用户端和管理端。
-                                已有安全运行环境仍使用原目录。
-  --build-base-image            重建并测试本机 Podman 镜像，按需安装 debootstrap，不替换已有安全运行环境。
-  -h, --help                    显示帮助，不修改配置。
+--role master（可选，默认角色）
+  不带命令：初始化 Master。准备无 root Podman、镜像、存储、隔离、数据库和节点 SSH 密钥，
+    保存配置，启动并验证用户端、管理端及已配置的 BackendService。示例：./init.sh --role master
+    已有配置时，交互菜单可选：0 保留（默认）、1 添加模型、2 修改模型及 API 密钥、3 修改默认模型。
+    检查 sshd、UFW 和非回环监听。默认仅放行 SSH、80/tcp、443/tcp，额外规则仅提醒，不自动删除。
+  --check：可选，无参数。检查本机、数据库、SMTP 和已登记从机，可能请求 sudo 或运行临时容器。
+    不写配置、不重启服务。示例：./init.sh --role master --check
 
-存储与隔离（每台主机分别配置）
-  默认数据目录：/srv/tanggou-agents/data，必须使用受保护的独立挂载点。
-  执行配额命令前请停止正在运行的 hermes-mum.service 和 management-console.service。
-  两个配额命令都会安装并启用系统级 tanggou-isolation.socket 和 tanggou-isolation.service，
-  只重启隔离单元，不启动网站服务。普通初始化按需安装隔离组件，--check 只检查。
-  --enable-loop-quota [TOTAL_GiB [USER_GiB]] [--role slave]
-      预留受保护的 ext4 镜像并切换数据目录，省略容量时沿用现有值（首次默认总计 50 GiB，每用户 5 GiB）。
-      更新 fstab 和应用配置，不重新分区，不迁移数据。
-  --enable-quota [USER_GiB] [--role slave [--data-root DIR]]
-      在已有 ext4 存储上设置每用户配额（首次默认 5 GiB），可能更新 fstab 和应用配置，不自动重启主机。
+  本机存储（两种配额命令任选其一，执行前先停止用户端和管理端）
+EOF
+  storage_usage
+  cat <<'EOF'
+  示例：./init.sh --role master --enable-quota 5 --data-root /mnt/data
 
-多主机部署
-  --role slave [--master-key KEY | --master-key-file FILE] [--data-root DIR]
-      在从机上配置 Podman、存储和 SSH。首次配置需提供主机公钥。不安装网站服务和数据库。
-  --add-slave NAME SSH_URL [--data-root DIR] [--max-agents N]
-      在主机登记从机，更新 SSH 信任和主机配置，重启正在运行的用户端和管理端。N 必须为正整数。
-  --configure-node NAME         从标准输入读取 JSON 节点配置。
-  --remove-slave NAME           移除已暂停新用户分配且无关联数据的从机，不删除主机文件。
-  --defer-restart               节点命令只更新清单，不重启服务；仅允许已信任的 SSH 主机。
-  --data-root DIR               从机智能体数据目录的绝对路径。
+  在 Master 上维护节点和网站（以下命令不带角色参数）
+  --add-slave <IP>：可选命令，必须提供从机 IPv4，无默认值。相同 IP 更新原节点，不重复创建。
+    1. 通常由 Slave 初始化自动调用。再次登记保留原节点标识、暂停状态和未指定的目录及容量。
+    2. 核对从机指纹，通过临时 SSH 隧道检查 Podman、镜像、目录和 Hermes，保存节点清单，
+       重启正在运行的用户端和管理端。示例：./init.sh --add-slave 10.79.17.6
+    3. 两个服务各自使用已授权的密钥，按需建立并复用到从机的隧道，不依赖登记时的连接。
+    以下选项仅用于 --add-slave：
+    --slave-uid <UID>：可选，默认当前用户 UID。1–4294967294，定位从机同名用户的 Podman 套接字。
+    --ssh-port <PORT>：可选，默认 22。1–65535，指定从机 SSH 端口。
+    --slave-hostname <HOSTNAME>：可选，默认按 IP 生成，如 slave-10-79-17-6。用作节点标识，
+      1–32 位英文字母、数字或连字符，首位为字母或数字，转小写，不得为 local。
+    --slave-data-root <DIR>：可选，默认沿用 Master 的数据目录路径。登记从机规范绝对路径，
+      不能为 /，不修改 Master 目录。自动登记时传入从机实际目录。
+    --max-agents <N>：可选，默认按内存估算。正整数，限制该从机的活跃安全运行环境数。
+  --remove-slave <IP>：可选命令，必须提供从机 IPv4，无默认值。
+    1. 仅移除已暂停新用户分配且无关联用户和托管环境的从机，不删除从机文件或撤销 SSH 授权。
+    2. 重启正在运行的用户端和管理端。示例：./init.sh --remove-slave 10.79.17.6
+  --restart-service <NAME>：可选命令，服务名必填，无默认值。只启动或重启并验证指定服务：
+    1. Multiusermgmt / hermes-mum / hermes-mum.service：用户端。
+    2. ManagementConsole / management-console / management-console.service：管理端。
+    3. BackendService / backend-service / backend-service.service：HTTPS 前置服务，需 sudo。
+  --set-hermes-dir <DIR>：可选命令，必须提供 Master 上已有的 Hermes 安装目录，无默认值。
+    验证并保存本机安装路径，变更后重启运行中的用户端和管理端。已有环境重建前仍使用旧目录。
+    不会更新从机；每台 Slave 都必须在相同路径安装相同版本。
+  --build-base-image：可选，无参数。只重建并测试 Master 本机的 Podman 基础镜像，
+    按需安装 debootstrap。已有环境重建前仍使用旧镜像，不向从机分发镜像。
 
-退出码：0 成功，1 失败，2 参数错误，3 待配置（仅 --check）。
+--role slave（从机角色，可简写为 --slave）
+  不带命令：初始化 Slave。准备无 root Podman、镜像、存储、隔离和 SSH，不安装数据库或网站。
+    UFW 默认拒绝入站，仅保留 SSH；额外放行规则列出并确认后才删除。Podman 通过 SSH 转发，无需开放 TCP。
+    1. 默认核对 Master 指纹，用 root 密码临时登录 Master，获取同名服务用户公钥。
+    2. 从机将公钥持久写入服务用户的 authorized_keys，只允许转发，不允许 Shell 登录。
+    3. Master 核对从机指纹，按 IP 新增或更新节点并重启运行中的用户端和管理端。登记结束关闭管理员连接，
+       不撤销上述公钥授权。示例：./init.sh --role slave --master-ip 10.79.17.47
+  --master-ip <IPv4>：每次必需，无默认值，省略时提示输入 Master 的 IPv4 地址。
+    初始化和配额命令在从机 Server/.env 设置 PUBLIC_BASE_URL=https://<IPv4>/AgentService。
+    --check 只核对。检查和两种配额命令均不登录 Master。
+  --master-key <KEY>：可选，仅初始化。默认自动获取；指定时传入带引号的一行 Master 服务用户
+    SSH 公钥（Ed25519、ECDSA 或 RSA），只配置从机并打印需在 Master 执行的登记命令。
+  --master-key-file <FILE>：可选，仅初始化。读取含上述公钥的本机文件，效果同 --master-key。
+    两者互斥，均省略时自动登记。不要提供私钥。
+  --check：可选，无参数。检查从机本地 Podman、镜像、存储、隔离、SSH 和 Master 地址，
+    可能请求 sudo 或运行临时容器，不写配置、不重启服务。
+
+  本机存储（两种配额命令任选其一）
+EOF
+  storage_usage
+  cat <<'EOF'
+  示例：./init.sh --role slave --master-ip 10.79.17.47 --enable-loop-quota 50 5
+
+  在 Slave 上维护本机运行环境（以下命令不带 --role 或 --slave，无需 Master IP）
+  --set-hermes-dir <DIR>：可选命令，必须提供从机已有的 Hermes 安装目录，无默认值。
+    验证并保存到从机 Server/.env，供从机初始化检查。路径和版本须与 Master 一致。
+    不修改 Master 的配置，也不重启 Master 服务。示例：./init.sh --set-hermes-dir /opt/hermes
+  --build-base-image：可选，无参数。只重建并测试这台 Slave 的 Podman 基础镜像，
+    按需安装 debootstrap。已有环境重建前仍使用旧镜像。示例：./init.sh --build-base-image
+  从机不运行网站；节点增删和网站服务重启只能在 Master 上执行。
+
+EOF
+  hidden_usage
+  echo
+  echo "退出码：0 成功，1 失败，2 参数错误，3 待配置（仅 --check）。"
+}
+
+hidden_usage() {
+  cat <<'EOF'
+--hidden（仅显示以下帮助，不是角色。ManagementConsole 在 Master 上直接调用以下参数）
+  --configure-node <NAME>：内部命令，节点标识必填，无默认值。local 为主机，其他为已登记从机。
+    从标准输入读取 JSON，例如 {"max_agents":5,"draining":false}，两项均必填：
+    1. max_agents：1–1000000 的整数，设置活跃环境上限。只有单机时可用 null 表示不限。
+    2. draining：true 暂停分配新用户，false 恢复分配；不迁移已有用户。
+  --remove-slave <IP> --defer-restart：从机 IPv4 必填，无默认值。按主机删除条件移除清单记录，
+    不删除从机文件，不立即重启服务。
+  --defer-restart：可选，无参数。仅配合 --configure-node、--remove-slave 或 --add-slave。
+    默认保存后重启运行中的用户端和管理端；指定时只保存，待管理员点击“应用配置并重启服务”。
+    示例：./init.sh --configure-node local --defer-restart
 EOF
 }
 
@@ -75,11 +154,11 @@ BASE_IMAGE_PACKAGES="ca-certificates,curl,git,less,openssh-client,procps,ripgrep
 APT_PACKAGES=(
   systemd dbus-user-session                       # user systemd instance + user D-Bus (systemctl --user)
   podman uidmap slirp4netns passt catatonit       # rootless Podman, its user namespaces, networking, --init
-  python3 curl ca-certificates quota nftables e2fsprogs util-linux
+  python3 curl ca-certificates quota nftables e2fsprogs util-linux iproute2 openssh-server ufw
 )
 MASTER_PACKAGES=(postgresql python3-venv python3-pip git openssh-client
                  acl openssl)                     # setfacl and checks for the shared HTTPS certificate
-SLAVE_PACKAGES=(openssh-server)                   # the master reaches this host's Podman socket over SSH
+SLAVE_PACKAGES=(openssh-client)
 SLAVE_KEY_DEFAULT="$HOME/.ssh/hermes_nodes"       # the master's key for its slaves
 
 # HTTPS: one shared certificate, optionally managed by certbot. BackendService (FRONT_UNIT, a system
@@ -98,9 +177,13 @@ COMMAND=""
 ROLE=""
 MASTER_KEY=""
 MASTER_KEY_FILE=""
+MASTER_IP=""
 DATA_ROOT_ARG=""
+SLAVE_DATA_ROOT=""
 ADD_SLAVE_NAME=""
-ADD_SLAVE_URL=""
+SL_HOST=""
+SL_PORT=""
+SL_UID=""
 DEFER_RESTART=0
 MAX_AGENTS_ARG=""
 HERMES_DIR_ARG=""
@@ -120,9 +203,18 @@ require_value() {
 
 valid_gib() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65536 )); }
 
+valid_host_ip() {
+  python3 -I -c 'import ipaddress, sys
+try:
+    ip = ipaddress.IPv4Address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+sys.exit(int(ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved))' "$1"
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --role|--master-key|--master-key-file|--data-root|--max-agents|--set-hermes-dir|--add-slave|--remove-slave|--configure-node)
+    --role|--master-ip|--master-key|--master-key-file|--data-root|--slave-data-root|--max-agents|--set-hermes-dir|--add-slave|--remove-slave|--configure-node|--slave-uid|--ssh-port|--slave-hostname)
       require_value "$1" "${2:-}" ;;
   esac
   case "$1" in
@@ -137,43 +229,71 @@ while [ $# -gt 0 ]; do
         *) usage_error "服务名必须是 Multiusermgmt、ManagementConsole 或 BackendService" ;;
       esac
       shift ;;
-    --add-slave)
-      set_command add-slave
-      require_value "--add-slave NAME" "${3:-}"
-      [[ "$2" =~ ^[a-z0-9][a-z0-9-]{0,31}$ && "$2" != local ]] || usage_error "从机名称无效"
-      ADD_SLAVE_NAME="$2"; ADD_SLAVE_URL="$3"; shift 2 ;;
-    --configure-node|--remove-slave)
+    --add-slave|--remove-slave)
+      set_command "${1#--}"
+      valid_host_ip "$2" || usage_error "$1 需要从机 IPv4 地址，例如 10.79.17.6"
+      SL_HOST="$2"; shift ;;
+    --slave-uid)
+      [ -z "$SL_UID" ] || usage_error "--slave-uid 不能重复指定"
+      [[ "$2" =~ ^[1-9][0-9]{0,9}$ && "$2" -le 4294967294 ]] || usage_error "从机 UID 无效"
+      SL_UID="$2"; shift ;;
+    --ssh-port)
+      [ -z "$SL_PORT" ] || usage_error "--ssh-port 不能重复指定"
+      [[ "$2" =~ ^[1-9][0-9]{0,4}$ && "$2" -le 65535 ]] || usage_error "SSH 端口必须为 1–65535"
+      SL_PORT="$2"; shift ;;
+    --slave-hostname)
+      [ -z "$ADD_SLAVE_NAME" ] || usage_error "--slave-hostname 不能重复指定"
+      [[ "${2,,}" =~ ^[a-z0-9][a-z0-9-]{0,31}$ && "${2,,}" != local ]] || usage_error "请提供有效的从机短主机名（1–32 位字母、数字或连字符）"
+      ADD_SLAVE_NAME="${2,,}"; shift ;;
+    --configure-node)
       set_command "${1#--}"
       [[ "$2" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || usage_error "节点名称无效"
       NODE_NAME="$2"; shift ;;
-    --defer-restart) DEFER_RESTART=1 ;;
+    --defer-restart)
+      [ "$DEFER_RESTART" = 0 ] || usage_error "--defer-restart 不能重复指定"
+      DEFER_RESTART=1 ;;
     --set-hermes-dir)
       set_command set-hermes-dir
       HERMES_DIR_ARG="$2"; shift ;;
     --build-base-image) set_command build-base-image ;;
     --enable-quota)
       set_command enable-quota
-      if [[ ${2:-} =~ ^[0-9]+$ ]]; then QUOTA_GIB="$2"; shift; fi ;;
+      if [[ ${2:-} =~ ^[0-9]+$ ]]; then QUOTA_GIB="$2"; shift; fi
+      if [[ ${2:-} =~ ^[0-9]+$ ]]; then
+        usage_error "--enable-quota 只接受每用户额度；指定镜像总量和每用户额度请用 --enable-loop-quota $QUOTA_GIB $2"
+      fi ;;
     --enable-loop-quota)
       set_command enable-loop-quota
       if [[ ${2:-} =~ ^[0-9]+$ ]]; then LOOP_GIB="$2"; shift; fi
       if [[ ${2:-} =~ ^[0-9]+$ ]]; then QUOTA_GIB="$2"; shift; fi ;;
-    --role)
-      [ -z "$ROLE" ] || usage_error "--role 不能重复指定"
-      ROLE="$2"; shift ;;
+    --role|--slave)
+      [ -z "$ROLE" ] || usage_error "--role 或 --slave 不能重复指定"
+      if [ "$1" = --slave ]; then ROLE=slave; else ROLE="$2"; shift; fi ;;
+    --master-ip)
+      [ -z "$MASTER_IP" ] || usage_error "--master-ip 不能重复指定"
+      MASTER_IP="$2"; shift ;;
     --master-key|--master-key-file)
       [ -z "$MASTER_KEY$MASTER_KEY_FILE" ] || usage_error "只能提供一份主机公钥"
       if [ "$1" = --master-key ]; then MASTER_KEY="$2"; else MASTER_KEY_FILE="$2"; fi
       shift ;;
-    --data-root)
-      [ -z "$DATA_ROOT_ARG" ] || usage_error "--data-root 不能重复指定"
-      [[ "$2" = /* ]] || usage_error "--data-root 必须使用绝对路径"
-      DATA_ROOT_ARG="$2"; shift ;;
+    --data-root|--slave-data-root)
+      [[ "$2" = /* && "$2" != / && "$2" != *[[:cntrl:]]* && "$2" = "$(realpath -ms -- "$2")" ]] ||
+        usage_error "$1 必须使用规范的绝对目录路径，不能为 /"
+      if [ "$1" = --data-root ]; then
+        [ -z "$DATA_ROOT_ARG" ] || usage_error "--data-root 不能重复指定"
+        DATA_ROOT_ARG="$2"
+      else
+        [ -z "$SLAVE_DATA_ROOT" ] || usage_error "--slave-data-root 不能重复指定"
+        SLAVE_DATA_ROOT="$2"
+      fi
+      shift ;;
     --max-agents)
       [ -z "$MAX_AGENTS_ARG" ] || usage_error "--max-agents 不能重复指定"
       [[ "$2" =~ ^[1-9][0-9]*$ ]] || usage_error "--max-agents 必须为正整数"
       MAX_AGENTS_ARG="$2"; shift ;;
-    -h|--help) set_command help ;;
+    --hidden) set_command hidden-help ;;
+    -h|--help)
+      if [ "${2:-}" = hidden ]; then set_command hidden-help; shift; else set_command help; fi ;;
     *) usage_error "未知选项：$1" ;;
   esac
   shift
@@ -182,38 +302,31 @@ COMMAND="${COMMAND:-setup}"
 if [ "$DEFER_RESTART" = 1 ] && [[ ! "$COMMAND" =~ ^(add-slave|configure-node|remove-slave)$ ]]; then
   usage_error "--defer-restart 仅限节点命令"
 fi
-if [ -n "$ROLE" ] && [[ "$COMMAND" != setup && "$COMMAND" != check && "$COMMAND" != enable-*quota ]]; then
-  usage_error "--role 只能用于安装、--check 或配额配置"
+if [ -n "$ROLE" ] && [[ ! "$COMMAND" =~ ^(setup|check|enable-quota|enable-loop-quota)$ ]]; then
+  usage_error "--role 和 --slave 仅用于初始化、--check、--enable-quota 或 --enable-loop-quota"
 fi
 ROLE="${ROLE:-master}"
 case "$ROLE" in master|slave) ;; *) usage_error "--role 必须是 master 或 slave" ;; esac
-if [ -n "$DATA_ROOT_ARG" ] && { [ "$COMMAND" = enable-loop-quota ] || { [ "$ROLE" != slave ] && [ "$COMMAND" != add-slave ]; }; }; then
-  usage_error "--data-root 只能与 --role slave 或 --add-slave 配合使用"
+if [ -n "$MASTER_IP" ] && [ "$ROLE" != slave ]; then usage_error "--master-ip 只能用于从机"; fi
+if [ -n "$DATA_ROOT_ARG" ] && [[ ! "$COMMAND" =~ ^(setup|check|enable-quota)$ ]]; then
+  usage_error "--data-root 仅用于本机初始化、--check 或 --enable-quota；登记远程目录请用 --slave-data-root"
 fi
+if [ -n "$SLAVE_DATA_ROOT" ] && [ "$COMMAND" != add-slave ]; then usage_error "--slave-data-root 仅用于 --add-slave"; fi
 if [ -n "$MAX_AGENTS_ARG" ] && [ "$COMMAND" != add-slave ]; then usage_error "--max-agents 只能与 --add-slave 配合使用"; fi
-if [ "$COMMAND" = add-slave ]; then
-  read -r SL_HOST SL_PORT < <(python3 -I -c 'import sys
-from urllib.parse import urlsplit
-try:
-    u = urlsplit(sys.argv[1])
-    port = u.port
-except ValueError:
-    sys.exit(1)
-if (u.scheme != "ssh" or not u.username or not u.hostname or not u.path.endswith(".sock")
-        or u.password is not None or port == 0 or u.query or u.fragment
-        or any(c.isspace() for c in sys.argv[1])):
-    sys.exit(1)
-print(u.hostname, port or 22)' "$ADD_SLAVE_URL") ||
-    usage_error "地址格式：ssh://USER@ADDR[:PORT]/run/user/UID/podman/podman.sock"
+if [ -n "$SL_UID$SL_PORT$ADD_SLAVE_NAME" ] && [ "$COMMAND" != add-slave ]; then
+  usage_error "--slave-uid、--ssh-port、--slave-hostname 仅用于 --add-slave"
 fi
+valid_master_key() {
+  [[ "$1" != *$'\n'* && "$1" != *$'\r'* && "$1" =~ ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa)[[:space:]] ]] &&
+    ssh-keygen -lf - <<<"$1" >/dev/null 2>&1
+}
 if [ -n "$MASTER_KEY$MASTER_KEY_FILE" ]; then
   [ "$COMMAND:$ROLE" = setup:slave ] || usage_error "主机公钥只能用于从机安装"
   if [ -n "$MASTER_KEY_FILE" ]; then
     [ -f "$MASTER_KEY_FILE" ] && MASTER_KEY="$(cat -- "$MASTER_KEY_FILE")" ||
       usage_error "无法读取 --master-key-file 指定的文件"
   fi
-  [[ "$MASTER_KEY" != *$'\n'* && "$MASTER_KEY" =~ ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa)[[:space:]] ]] &&
-    ssh-keygen -lf - <<<"$MASTER_KEY" >/dev/null 2>&1 || usage_error "请提供一行有效的 SSH 公钥"
+  valid_master_key "$MASTER_KEY" || usage_error "请提供一行有效的 SSH 公钥"
 fi
 if [ -n "$QUOTA_GIB" ]; then valid_gib "$QUOTA_GIB" || usage_error "每用户配额必须为 1–65536 GiB"; fi
 if [ -n "$LOOP_GIB" ]; then
@@ -221,15 +334,14 @@ if [ -n "$LOOP_GIB" ]; then
     usage_error "容量必须满足 USER_GiB < TOTAL_GiB <= 65536"
 fi
 if [ "$COMMAND" = help ]; then usage; exit 0; fi
+if [ "$COMMAND" = hidden-help ]; then hidden_usage; exit 0; fi
 
 CHECK_ONLY=0
 if [ "$COMMAND" = check ]; then CHECK_ONLY=1; fi
 # The command that repairs what --check reports for this role.
 SETUP_CMD="./init.sh"
-if [ "$ROLE" = slave ]; then
-  SETUP_CMD="./init.sh --role slave"
-  if [ -n "$DATA_ROOT_ARG" ]; then SETUP_CMD+=" --data-root $(printf '%q' "$DATA_ROOT_ARG")"; fi
-fi
+if [ "$ROLE" = slave ]; then SETUP_CMD+=" --slave"; fi
+if [ -n "$DATA_ROOT_ARG" ]; then SETUP_CMD+=" --data-root $(printf '%q' "$DATA_ROOT_ARG")"; fi
 if [ "$ROLE" = slave ]; then APT_PACKAGES+=("${SLAVE_PACKAGES[@]}"); else APT_PACKAGES+=("${MASTER_PACKAGES[@]}"); fi
 INTERACTIVE=0
 if [ "$CHECK_ONLY" = 0 ] && [ -t 0 ] && { : </dev/tty; } 2>/dev/null; then INTERACTIVE=1; fi
@@ -237,7 +349,11 @@ if [ "$CHECK_ONLY" = 0 ] && [ -t 0 ] && { : </dev/tty; } 2>/dev/null; then INTER
 # ---------------------------------------------------------------------------------------------------
 # Output and helpers
 # ---------------------------------------------------------------------------------------------------
-if [ -t 1 ]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; N=$'\e[0m'; else G='' Y='' R='' B='' N=''; fi
+if [ -t 1 ] || [ "${TANGGOU_SSH_COLOR:-0}" = 1 ]; then
+  G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; N=$'\e[0m'
+else
+  G='' Y='' R='' B='' N=''
+fi
 PROBLEMS=0
 PROBLEM_LINES=()         # each ✗, repeated in the summary
 WARNINGS=0
@@ -260,7 +376,7 @@ warn()    { show_heading; printf '  %s!%s %s\n' "$Y" "$N" "$1"; WARNINGS=$((WARN
 bad()     { show_heading; printf '  %s✗%s %s\n' "$R" "$N" "$1"; PROBLEMS=$((PROBLEMS + 1)); PROBLEM_LINES+=("$1"); }
 info()    { show_heading; printf '    %s\n' "$1"; }
 die()     { printf '\n%s✗ 失败：%s%s\n' "$R" "$1" "$N" >&2; exit 1; }
-trap 'die "init.sh 在第 $LINENO 行停止：$BASH_COMMAND"' ERR
+trap 'die "init.sh 在第 $LINENO 行停止，请检查上方错误信息。"' ERR
 
 # "→ to fix: ..." under a failed check: what to do and who does it.
 todo() { info "→ 处理方法：$1"; }
@@ -306,9 +422,11 @@ fix() {
 
 version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]; }
 
-# sudo: "yes" (works without a password now), "ask" (member of sudo/admin: will prompt), "no".
+# Node maintenance runs entirely as the service user; don't probe sudo in a remote registration.
 SUDO_STATE=no
-if [[ ! "$COMMAND" =~ ^(restart-service|add-slave|remove-slave|configure-node)$ ]] && command -v sudo >/dev/null; then
+if [[ "$COMMAND" =~ ^(restart-service|add-slave|remove-slave|configure-node)$ ]]; then
+  SUDO_STATE=skipped
+elif command -v sudo >/dev/null; then
   if sudo -n true 2>/dev/null; then SUDO_STATE=yes
   elif grep -qxE 'sudo|admin|wheel' <<<"$(id -nG | tr ' ' '\n')"; then SUDO_STATE=ask; fi
 fi
@@ -438,7 +556,8 @@ step_user() {
   case "$SUDO_STATE" in
     yes) ok "sudo 可用，当前无需密码";;
     ask) ok "当前用户有 sudo 权限，执行系统操作时可能需要输入密码";;
-    no)  warn "没有 sudo 权限。仍会检查系统配置，并在末尾列出需要管理员执行的操作";;
+    skipped) info "节点维护使用服务用户权限，无需 sudo，未检查 sudo 授权。";;
+    no)  warn "未确认当前用户的 sudo 权限。仍会检查系统配置，并在末尾列出需要管理员执行的操作";;
   esac
 }
 
@@ -674,6 +793,7 @@ step_podman() {
 check_hermes_install() {
   local dir="$1" key facts
   if [ ! -f "$dir/hermes_bootstrap.py" ]; then bad "$dir 不是有效的 Hermes 安装目录（缺少 hermes_bootstrap.py）"; return 1; fi
+  if [ ! -f "$dir/agent/command_token_source.py" ]; then bad "Hermes 必须支持 key_cmd 动态模型凭据"; return 1; fi
   ok "Hermes 安装目录：$dir（只读挂载到每个智能体安全运行环境）"
   # pm.environments.install_key: the first 16 hex digits of sha256(resolved checkout path).
   key="$(python3 -c 'import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest()[:16])' "$dir")"
@@ -771,22 +891,30 @@ step_data_root() {
     info "$LOOP_ROOT 需要独立挂载 ${LOOP_ROOT%/data}，不会在系统盘上创建替代目录。"
     return 0
   fi
-  if [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ]; then
-    ok "$DATA_ROOT（所有者：$ME）"
-  else
-    fix "mkdir -m 700 $DATA_ROOT" mkdir -p -m 700 "$DATA_ROOT" && ok "已创建 $DATA_ROOT" || true
+  if [ ! -d "$DATA_ROOT" ]; then
+    fix "mkdir -m 700 $DATA_ROOT" mkdir -p -m 700 "$DATA_ROOT" || return 0
   fi
   if [ -d "$DATA_ROOT" ]; then
-    if [ "$(stat -c %a "$DATA_ROOT")" = 700 ]; then ok "仅 $ME 可访问（700）"; else
-      fix "chmod 700 $DATA_ROOT" chmod 700 "$DATA_ROOT" && ok "已设置权限为 700" || true; fi
+    if [ ! -O "$DATA_ROOT" ]; then bad "本机（$ROLE）智能体数据目录 $DATA_ROOT 不属于 $ME"; return 0; fi
+    if [ "$(stat -c %a "$DATA_ROOT")" != 700 ]; then
+      fix "chmod 700 $DATA_ROOT" chmod 700 "$DATA_ROOT" || return 0; fi
+    if [ ! -r "$DATA_ROOT" ] || [ ! -w "$DATA_ROOT" ] || [ ! -x "$DATA_ROOT" ]; then
+      bad "本机（$ROLE）智能体数据目录 $DATA_ROOT 不可读写或无法进入"; return 0
+    fi
+    ok "本机（$ROLE）智能体数据目录：$DATA_ROOT（所有者 $ME，权限 700，可读写）"
     info "目录结构：$DATA_ROOT/users/<用户ID>/containers/<安全运行环境ID>/{container.json, hermes-home/profiles/agent-*}"
     info "hermes-home 是智能体的 HERMES_HOME，挂载至安全运行环境内的 /opt/data。"
   fi
 }
 
 # ---------------------------------------------------------------------------------------------------
-# Master-only steps
+# Hermes installation
 # ---------------------------------------------------------------------------------------------------
+install_hermes() {
+  local -x HERMES_INSTALL_DIR="$HERMES_DIR"
+  curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash
+}
+
 step_hermes() {
   section "智能体安全运行环境使用的 Hermes 安装"
   EXISTING_INSTALL="$(env_get HERMES_INSTALL_DIR)"
@@ -794,6 +922,13 @@ step_hermes() {
   if [ -z "$EXISTING_INSTALL" ] && [ -n "$(env_get JWT_SECRET)" ]; then
     # Agents created by the server's image mode own their volumes as the image's user (uid 10000).
     warn "Server/.env 缺少 HERMES_INSTALL_DIR，安装时将补齐该配置"
+  fi
+  if [[ "$COMMAND" = setup &&
+        "$HERMES_DIR" = "$HERMES_DIR_DEFAULT" && ! -e "$HERMES_DIR" && ! -L "$HERMES_DIR" ]]; then
+    if ! fix "以 $ME 身份运行官方安装脚本，将 Hermes Agent 安装到 $HERMES_DIR" install_hermes; then
+      todo "请检查网络和上方安装日志，解决问题后重新运行 $SETUP_CMD"
+      return 0
+    fi
   fi
   check_hermes_install "$HERMES_DIR" || todo "请以 $ME 身份将 Hermes 安装到 $HERMES_DIR，或运行 ./init.sh --set-hermes-dir DIR 指定目录"
 }
@@ -887,7 +1022,12 @@ step_env() {
   section "用户端环境配置（Server/.env）"
   if [ "$CHECK_ONLY" = 0 ]; then
     env_stage_default JWT_SECRET "$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
-    env_stage_default MODEL_CONFIG_KEY "$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
+    if [ -z "$(env_value MODEL_CONFIG_KEY)" ]; then
+      env_stage MODEL_CONFIG_KEY "$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
+      info "Master 首次配置：init.sh 已自动生成 MODEL_CONFIG_KEY（32 字节安全随机数，Base64 编码），无需手工输入。"
+    else
+      info "沿用 Master 已有的 MODEL_CONFIG_KEY，不重新生成。"
+    fi
     local ip; ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
     if [ "$(env_value PUBLIC_BASE_URL)" = "http://localhost:8080" ] && [ -n "$ip" ]; then
       env_stage PUBLIC_BASE_URL "http://$ip:$(env_value PORT | grep . || echo 8080)"
@@ -946,7 +1086,8 @@ step_smtp() {
     user="$(ask "SMTP 用户名" "${user:-$SMTP_USER_DEFAULT}")"
     password=""
     if [ "$INTERACTIVE" = 1 ]; then
-      read -r -s -p "    SMTP 用户 $user 的密码${saved_password:+（回车保留已保存的密码）}：" password </dev/tty || true; echo
+      password="$(python3 "$SERVER_DIR/masked_input.py" "    SMTP 用户 $user 的密码（以 * 显示${saved_password:+，回车保留原密码}）：" </dev/tty 2>/dev/tty)" ||
+        die "SMTP 密码输入中断，未保存配置"
     fi
     password="${password:-$saved_password}"
     from="$(ask "发件人地址（From）" "${from:-$user}")"
@@ -1232,7 +1373,9 @@ step_tls() {
 }
 
 step_ports() {
-  section "本机 TCP 端口占用"
+  section "用户端监听配置与当前 TCP 占用（$UNIT_NAME）"
+  local host
+  host="$(env_value HOST)"; host="${host:-0.0.0.0}"
   TLS_MODE="$(env_value TLS_MODE)"; TLS_MODE="${TLS_MODE:-off}"
   if [ "$TLS_MODE" = off ]; then
     PORT="$(env_value PORT)"; PORT="${PORT:-8080}"; SCHEME=http
@@ -1242,19 +1385,28 @@ step_ports() {
     HTTP_PORT="$(env_value HTTP_PORT)"; HTTP_PORT="${HTTP_PORT:-80}"
     PORTS=("$PORT"); [ "$HTTP_PORT" = 0 ] || PORTS+=("$HTTP_PORT")
   fi
-  info "用户端配置端口：${PORTS[*]}（TLS_MODE=$TLS_MODE）"
+  case "$host" in
+    127.0.0.1|::1|localhost) info "仅本机可连接用户端，不直接对外开放。";;
+    0.0.0.0) info "用户端监听本机所有 IPv4 网卡。";;
+  esac
+  [[ "$host" != *:* ]] || host="[$host]"
+  info "服务启动后监听：${SCHEME^^} $host:$PORT（TLS_MODE=$TLS_MODE）"
+  if [ "${#PORTS[@]}" -gt 1 ]; then info "另监听 HTTP $host:$HTTP_PORT（HTTPS 跳转及证书验证）"; fi
+  if [ "$FRONT_ENABLED" = 1 ] && [[ "$(env_value PUBLIC_BASE_URL)" == *"$FRONT_PREFIX" ]]; then
+    info "外部访问：$(env_value PUBLIC_BASE_URL)/ → BackendService（HTTPS 443）→ ${SCHEME^^} $host:$PORT"
+  fi
 
   LOWEST="$(printf '%s\n' "${PORTS[@]}" | sort -n | head -n1)"
   UNPRIV="$(sysctl -n net.ipv4.ip_unprivileged_port_start)"
   if [ "$LOWEST" -ge "$UNPRIV" ]; then
-    ok "绑定 $UNPRIV 及以上的 TCP 端口无需 root 权限"
+    ok "$ME 可直接监听 TCP ${PORTS[*]}，无需 root，不修改系统端口权限"
   else
     allow_ports() {
       need_sudo || return 1
       echo "net.ipv4.ip_unprivileged_port_start=$LOWEST" | sudo tee /etc/sysctl.d/50-hermes-mum-ports.conf >/dev/null
       sudo sysctl -q --system
     }
-    fix --root "允许普通用户绑定端口 $LOWEST（sysctl net.ipv4.ip_unprivileged_port_start=$LOWEST）" allow_ports \
+    fix --root "将全机普通用户可监听的最低端口从 $UNPRIV 降至 $LOWEST（net.ipv4.ip_unprivileged_port_start）" allow_ports \
       && ok "$ME 可绑定 $LOWEST 及以上端口" || true
   fi
 
@@ -1263,6 +1415,7 @@ step_ports() {
   for port in "${PORTS[@]}"; do
     check_listener "$UNIT_NAME" "$port"
   done
+  step_sshd
   step_firewall
 }
 
@@ -1273,93 +1426,159 @@ check_listener() {
     bad "无法检查本机 TCP 端口 $port 的监听状态"
     todo "请确认已安装 ss，并运行 ss -ltnp 'sport = :$port'"
   elif [ -z "$holder" ]; then
-    ok "TCP $port：本机没有进程监听此端口"
+    ok "TCP $port 当前空闲，可供 $listener_unit 启动时使用"
   elif listener_pid="$(systemctl "${scope[@]}" show -p MainPID --value "$listener_unit" 2>/dev/null)" &&
        [[ "$listener_pid" =~ ^[1-9][0-9]*$ && "$holder" == *"pid=$listener_pid,"* ]]; then
-    ok "TCP $port：$listener_unit 正在监听"
+    ok "$listener_unit 当前实际监听：$(awk -v id="pid=$listener_pid," 'index($0,id){print $4}' <<<"$holder" | paste -sd ' ' -)"
   elif [[ "$holder" != *pid=* ]] && systemctl "${scope[@]}" is-active --quiet "$listener_unit"; then
-    info "TCP $port 已有监听，当前权限无法确认进程归属；将在健康检查中验证服务响应"
+    info "当前实际监听：$(awk '{print $4}' <<<"$holder" | paste -sd ' ' -)，权限不足以确认进程归属，稍后检查服务响应"
   else
     bad "TCP $port：已被其他进程占用：${holder%%$'\n'*}"
     todo "请核实并停止占用端口 $port 的程序，再重新运行 ./init.sh"
   fi
 }
 
-step_firewall() {
-  local host port
-  section "入站防火墙（UFW）"
-  host="$(env_value HOST)"
-  if [ "$CHECK_ONLY" = 1 ] && [ "$ENV_PENDING" = 1 ] && [ "$FRONT_ENABLED" = 1 ] && [ "$TLS_MODE" = off ]; then
-    info "↻ 待确认前置代理和监听地址后检查防火墙，不根据示例配置要求放行用户端口"
-    return 0
-  fi
-  if [ "$host" = 127.0.0.1 ] || [ "$host" = ::1 ] || [ "$host" = localhost ]; then
-    info "用户端配置为仅监听 $host，外部通过 BackendService 的 443 端口访问 $FRONT_PREFIX"
-    firewall_front_only
-    return 0
-  elif ! command -v ufw >/dev/null; then
-    warn "未安装 UFW，请确认其他防火墙未拦截 ${PORTS[*]}/tcp"
+check_external_listeners() {
+  local sockets proto address extra=0
+  if ! sockets="$(ss -H -lntu)"; then bad "无法检查本机 TCP/UDP 监听地址"; return 0; fi
+  while read -r proto _ _ _ address _; do
+    case "$address" in ''|127.*|\[::1\]:*|\[::ffff:127.*) continue;; esac
+    if [ "$proto" = tcp ] && [[ " $* " == *" ${address##*:} "* ]]; then continue; fi
+    warn "额外非回环监听：$proto $address（不代表已通过防火墙）"
+    extra=1
+  done <<<"$sockets"
+  if [ "$extra" = 1 ]; then
+    todo "用 sudo ss -lntup 核对进程，关闭不必要的服务；内部服务改为监听 127.0.0.1 或 ::1，通过代理或 SSH 转发访问。"
   else
-    CURRENT_STEP="sudo ufw status"
-    UFW_STATUS=""
-    if need_sudo; then UFW_STATUS="$(sudo ufw status 2>/dev/null || true)"; fi
-    if [ -z "$UFW_STATUS" ]; then
-      warn "无法读取 UFW 状态（需要 sudo）"
-      todo "请管理员运行 sudo ufw status，检查是否放行 ${PORTS[*]}/tcp"
-    elif grep -q 'Status: inactive' <<<"$UFW_STATUS"; then
-      ok "UFW 未启用，不通过 UFW 过滤入站流量"
-    else
-      for port in "${PORTS[@]}"; do
-        if grep -qE "^$port(/tcp)?[[:space:]]+ALLOW" <<<"$UFW_STATUS"; then
-          ok "UFW 已配置 $port/tcp 入站放行规则"
-        else
-          open_port() { need_sudo || return 1; sudo ufw allow "$1/tcp" comment 'hermes-mum' >/dev/null; }
-          fix --root "未找到 $port/tcp 的明确放行规则，请执行 sudo ufw allow $port/tcp" open_port "$port" && ok "UFW 已放行 $port/tcp" || true
-        fi
-      done
-    fi
+    ok "未发现额外的非回环 TCP/UDP 监听"
   fi
-  info "未测试外部连通性。直接对外提供服务时，还需检查云安全组和企业防火墙。"
 }
 
-# Behind BackendService: the host firewall admits SSH, 80 and 443 only (8080 stays on 127.0.0.1 anyway).
-# The SSH ports come from sshd and from this session, so the rule set never locks the administrator out.
-firewall_front_only() {
-  local ssh_ports=() want=() status verbose missing=() port stale=0
-  if ! command -v ufw >/dev/null; then
-    warn "未安装 UFW，请确认主机防火墙只放行 SSH、80/tcp 和 443/tcp"
+ufw_read() { sudo env LC_ALL=C ufw "$@"; }
+
+# Only classify numbered inbound permits. UFW lists IPv4 and IPv6 rules separately.
+read_firewall() {
+  local line rule dest port allowed=() numbered
+  missing=() extras=()
+  verbose="$(ufw_read status verbose)" || return 1
+  if grep -qx 'Status: inactive' <<<"$verbose"; then
+    missing=("${want[@]}")
     return 0
   fi
-  CURRENT_STEP="sudo ufw status"
-  need_sudo || { warn "无法读取 UFW 状态（需要 sudo）"; todo "请管理员在 UFW 中仅放行 SSH、80 和 443"; return 0; }
-  mapfile -t ssh_ports < <({ sudo sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'; [ -z "${SSH_CONNECTION:-}" ] || echo "${SSH_CONNECTION##* }"; } | sort -un)
-  [ "${#ssh_ports[@]}" -gt 0 ] || ssh_ports=(22)
-  want=("${ssh_ports[@]}" 80 443)
-  verbose="$(sudo ufw status verbose 2>/dev/null || true)"
-  status="$(sudo ufw status 2>/dev/null || true)"
+  grep -qx 'Status: active' <<<"$verbose" || return 1
+  numbered="$(ufw_read status numbered)" || return 1
+  grep -qx 'Status: active' <<<"$numbered" || return 1
+  while IFS= read -r line; do
+    rule="${line%%#*}"
+    [[ "$rule" =~ ^\[[[:space:]]*[0-9]+\][[:space:]]+(.+)[[:space:]]+(ALLOW|LIMIT)[[:space:]]+IN[[:space:]] ]] || continue
+    dest="${BASH_REMATCH[1]}"
+    dest="${dest%%[[:space:]]*}"
+    case "$dest" in
+      OpenSSH) port=22;;
+      */tcp) port="${dest%/tcp}";;
+      *) port="";;
+    esac
+    if [[ "$port" =~ ^[0-9]+$ && " ${want[*]} " == *" $port "* ]]; then
+      if [[ "$rule" != *"(v6)"* ]]; then allowed+=("$port"); fi
+    elif [[ "$dest" =~ ^[0-9]+$ && " ${SSH_PORTS[*]} " == *" $dest "* ]]; then
+      warn "SSH 规则同时包含 UDP，请先核对来源限制，手工改为仅 TCP：$line"
+      if [[ "$rule" != *"(v6)"* ]]; then allowed+=("$dest"); fi
+    else
+      extras+=("$line")
+    fi
+  done <<<"$numbered"
   for port in "${want[@]}"; do
-    grep -qE "^$port(/tcp)?[[:space:]]+ALLOW" <<<"$status" || missing+=("$port")
+    if [[ " ${allowed[*]} " != *" $port "* ]]; then missing+=("$port"); fi
   done
-  if grep -qE "^$PORT(/tcp)?[[:space:]]+ALLOW" <<<"$status"; then stale=1; fi
-  if grep -q 'Status: active' <<<"$verbose" && grep -q 'deny (incoming)' <<<"$verbose" \
-     && [ "${#missing[@]}" -eq 0 ] && [ "$stale" = 0 ]; then
-    ok "UFW 仅放行 SSH（${ssh_ports[*]}）、80 和 443；端口 $PORT 不对外开放"
+}
+
+configure_firewall() {
+  local port
+  for port in "${missing[@]}"; do
+    sudo ufw allow "$port/tcp" comment 'TangGou' || return 1
+  done
+  sudo ufw default deny incoming || return 1
+  if grep -qx 'Status: inactive' <<<"$verbose"; then sudo ufw --force enable || return 1; fi
+}
+
+show_extra_rules() {
+  local line
+  [ "${#extras[@]}" -gt 0 ] || return 0
+  warn "以下额外入站放行规则不受默认拒绝策略限制，建议全部关闭："
+  for line in "${extras[@]}"; do info "$line"; done
+}
+
+review_extra_rules() {
+  local line index snapshot
+  [ "${#extras[@]}" -gt 0 ] || return 0
+  show_extra_rules
+  if [ "$ROLE" = master ] || [ "$CHECK_ONLY" = 1 ] || [ "$INTERACTIVE" = 0 ]; then
+    todo "请用 sudo ufw status numbered 核对并手动移除额外放行规则。"
     return 0
   fi
-  if [ "$CHECK_ONLY" = 0 ] && ! [[ "$(ask "是否将 UFW 设置为仅放行 SSH（${ssh_ports[*]}）、80 和 443，并拒绝其他入站流量？(y/n)" y)" =~ ^[Yy] ]]; then
-    warn "未修改 UFW，请确认仅放行 SSH、80 和 443"
-    return 0
+  info "删除前请另开 SSH 连接确认管理入口可用。不会删除出站或转发规则。"
+  if [ "$(ask '输入 DELETE 确认删除上述 Slave 规则，回车保留' '')" != DELETE ]; then
+    warn "未删除额外规则，Slave 并非仅放行 SSH"; return 0
   fi
-  front_firewall() {
-    need_sudo || return 1
-    local p
-    for p in "${want[@]}"; do sudo ufw allow "$p/tcp" comment 'hermes-mum: ssh / web' >/dev/null || return 1; done
-    while sudo ufw status | grep -qE "^$PORT(/tcp)?[[:space:]]+ALLOW"; do sudo ufw --force delete allow "$PORT/tcp" >/dev/null || break; done
-    sudo ufw default deny incoming >/dev/null && sudo ufw default allow outgoing >/dev/null && sudo ufw --force enable >/dev/null
-  }
-  fix --root "配置 UFW：放行 SSH（${ssh_ports[*]}）、80 和 443，拒绝其他入站连接，删除 $PORT/tcp 放行规则并启用防火墙" front_firewall \
-    && ok "UFW 已放行 SSH（${ssh_ports[*]}）、80 和 443" || true
-  info "云安全组需另行配置，请仅放行 SSH、80 和 443。"
+  # Recheck each number before deletion, working backwards to avoid renumbering.
+  for ((index=${#extras[@]}-1; index>=0; index--)); do
+    line="${extras[index]}"
+    snapshot="$(ufw_read status numbered)" || { bad "无法复核 UFW 规则，停止删除"; return 0; }
+    if ! grep -Fxq -- "$line" <<<"$snapshot"; then bad "UFW 规则已变化，停止删除，请重新检查"; return 0; fi
+    [[ "$line" =~ ^\[[[:space:]]*([0-9]+)\] ]] || die "无法识别 UFW 规则编号"
+    sudo ufw --force delete "${BASH_REMATCH[1]}" || { bad "删除 UFW 规则失败，请核对当前规则"; return 0; }
+  done
+  read_firewall || { bad "无法复核 UFW 状态"; return 0; }
+  if [ "${#extras[@]}" -gt 0 ] || [ "${#missing[@]}" -gt 0 ] || ! grep -q '^Default: deny (incoming)' <<<"$verbose"; then
+    bad "UFW 复核未通过，请检查剩余规则"
+  else
+    ok "已删除所选规则，复核未发现额外入站放行规则"
+  fi
+}
+
+step_firewall() {
+  local want=("${SSH_PORTS[@]}") missing=() extras=() verbose saved host
+  section "$ROLE 入站防火墙（UFW）与非回环监听"
+  if [ "$ROLE" = master ]; then
+    want+=(80 443)
+    host="$(env_value HOST)"
+    if [[ ! "${host:-0.0.0.0}" =~ ^(127\.0\.0\.1|::1|localhost)$ ]]; then
+      warn "用户端配置为直连 ${host:-0.0.0.0}:$PORT，建议改用 127.0.0.1 和 BackendService；不会自动放行额外端口。"
+    fi
+  else
+    info "Master 经 SSH 转发 Podman 和隔离服务的 Unix 套接字，无需开放其他端口。"
+  fi
+  check_external_listeners "${want[@]}"
+  if [ "${#SSH_PORTS[@]}" = 0 ]; then bad "未确认 SSH 端口，不修改 UFW，避免中断管理连接"; return 0; fi
+  info "目标：默认拒绝入站，仅放行 TCP ${want[*]}。不更改出站策略。"
+  command -v ufw >/dev/null || { bad "未安装 UFW，请先安装 ufw"; return 0; }
+  CURRENT_STEP="检查 UFW 并配置入站规则"
+  need_sudo || { bad "需要 sudo 才能核对 UFW"; return 0; }
+  read_firewall || { bad "无法读取 UFW 状态，请检查 sudo ufw status verbose"; return 0; }
+  if ! grep -q '^Default: deny (incoming)' <<<"$verbose" || [ "${#missing[@]}" -gt 0 ]; then
+    if grep -qx 'Status: inactive' <<<"$verbose"; then
+      warn "UFW 未启用，现有规则尚未生效。"
+      saved="$(ufw_read show added)" || { bad "无法检查已有 UFW 规则"; return 0; }
+      info "启用时将同时生效的已有规则：$saved"
+    fi
+    if [ "${#missing[@]}" -gt 0 ]; then info "缺少明确的 IPv4 放行规则，拟添加：TCP ${missing[*]}（所有来源）"; fi
+    if [ "$CHECK_ONLY" = 1 ] || [ "$INTERACTIVE" = 0 ] ||
+       ! [[ "$(ask '请确认 SSH 入口无冲突。是否应用上述规则、默认拒绝其他入站并启用 UFW？(y/n)' n)" =~ ^[Yy]$ ]]; then
+      show_extra_rules
+      bad "未修改 UFW，入站策略尚未符合要求。请核对 SSH 端口后在交互终端运行初始化。"; return 0
+    fi
+    configure_firewall || { bad "UFW 配置失败，请核对已应用的规则"; return 0; }
+    read_firewall || { bad "无法复核 UFW 状态"; return 0; }
+  fi
+  if ! grep -q '^Default: deny (incoming)' <<<"$verbose" || [ "${#missing[@]}" -gt 0 ]; then
+    bad "UFW 未启用默认拒绝入站或缺少 TCP 放行规则：${missing[*]}"; return 0
+  fi
+  ok "UFW 已启用，默认拒绝入站，已找到 TCP ${want[*]} 放行规则"
+  if grep -Eq '^IPV6=no' /etc/default/ufw 2>/dev/null && [ -r /proc/net/if_inet6 ] && grep -q . /proc/net/if_inet6; then
+    warn "UFW 未管理 IPv6，请另行检查 IPv6 防火墙。"
+  fi
+  review_extra_rules
+  info "以上为本机监听和 UFW 规则检查，不代表外部可达；请另行核对来源限制、云安全组和其他防火墙。"
 }
 
 # Database: name, user, password → role, database, tables.
@@ -1478,7 +1697,8 @@ SQL
              OR (table_name = 'agents' AND column_name IN ('selected_model_id', 'applied_config_version', 'config_sync_status',
                                                           'config_sync_at', 'config_sync_error'))
              OR (table_name = 'agent_attachments' AND column_name = 'expires_at')
-             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 22 ]
+             OR (table_name = 'agent_relay_tokens' AND column_name = 'digest')
+             OR (table_name = 'oauth_states' AND column_name = 'link_user_id'))")" = 23 ]
     }
     if schema_current; then ok "表结构符合要求"
     elif fix "创建数据表（sql/01_schema.sql，可重复执行）" apply_schema; then
@@ -1586,7 +1806,8 @@ step_write_env() {
   ok "配置验证通过：$out"
   [ "$CHECK_ONLY" = 0 ] || return 0
   ok "已保存 Server/.env，文件权限为 600"
-  info "请妥善备份 Server/.env 中的 MODEL_CONFIG_KEY，丢失后将无法解密已保存的模型密钥。"
+  info "MODEL_CONFIG_KEY 是 Master 的 AES-256-GCM 加密主密钥，用于加解密数据库中的模型 API 密钥和连接器凭据，不下发给 Slave。"
+  info "请安全备份 Master:$ENV_FILE 并与数据库备份分开保管。丢失或替换此密钥后，已有密文无法解密。"
 }
 
 service_url() {
@@ -1950,34 +2171,72 @@ step_slave_key() {
   fi
   if [ -f "$SLAVE_KEY_DEFAULT.pub" ]; then
     info "添加从机（Ubuntu 24.04，用户名和 Hermes 安装路径与本机一致）："
-    if [ -n "$(relay_endpoint)" ]; then
-      info "  内网中继：从机初始化前，请在从机 Server/.env 设置 PUBLIC_BASE_URL=$(env_value PUBLIC_BASE_URL)"
-    fi
-    info "  1. 在从机的 multiusermgmt/ 目录运行：./init.sh --role slave --master-key '$(cat "$SLAVE_KEY_DEFAULT.pub")'"
-    info "  2. 在主机运行从机输出的 ./init.sh --add-slave ... 命令"
+    info "  在从机运行 ./init.sh --slave，输入本机 IP 和 root SSH 密码，自动登记从机。"
+    info "  如不能使用 root SSH，在从机运行 ./init.sh --role slave --master-key '$(cat "$SLAVE_KEY_DEFAULT.pub")'，然后在主机执行输出的 --add-slave 命令。"
   fi
 }
 
 # ---------------------------------------------------------------------------------------------------
 # Slave-only steps
 # ---------------------------------------------------------------------------------------------------
+step_master_ip() {
+  local url
+  if [ -z "$MASTER_IP" ]; then
+    read -r -p "    请输入 Master 主机 IPv4 地址：" MASTER_IP || usage_error "请通过 --master-ip 指定 Master IPv4 地址"
+  fi
+  valid_host_ip "$MASTER_IP" || usage_error "请输入有效的 Master IPv4 地址"
+  url="https://$MASTER_IP$FRONT_PREFIX"
+  if [ "$(env_get PUBLIC_BASE_URL)" != "$url" ]; then
+    if [ "$CHECK_ONLY" = 1 ]; then
+      bad "从机 Server/.env 应设置 PUBLIC_BASE_URL=$url"
+      return 0
+    fi
+    if [ "$COMMAND" = enable-quota ]; then
+      env_stage PUBLIC_BASE_URL "$url"
+    else
+      ensure_env_file
+      env_set PUBLIC_BASE_URL "$url"
+    fi
+  fi
+  ok "Master：PUBLIC_BASE_URL=$url"
+}
+
 step_sshd() {
-  section "SSH 服务（供主机连接）"
+  local sshd_settings streamlocal disabled port session_port="" context=()
+  SSH_PORTS=()
+  section "$ROLE SSH 服务与管理端口"
   if systemctl is-active --quiet ssh.socket 2>/dev/null || systemctl is-active --quiet ssh 2>/dev/null; then
     ok "sshd 正在运行"
   else
     start_ssh() { need_sudo || return 1; sudo systemctl enable --now ssh; }
-    fix --root "sudo systemctl enable --now ssh" start_ssh && ok "已启动 sshd" || true
+    fix --root "sudo systemctl enable --now ssh" start_ssh || return 0
+    ok "已启动 sshd"
   fi
-  SSH_PORT=22
   CURRENT_STEP="sudo sshd -T（读取生效的 SSH 配置）"
   if ! need_sudo; then
-    warn "无法读取 sshd 和 UFW 配置（需要 sudo）"
-    todo "请管理员检查 sshd 是否为 $ME 启用 AllowStreamLocalForwarding，并确认 SSH 端口已放行"
+    warn "无法读取 sshd 配置（需要 sudo）"
     return 0
   fi
-  sshd_settings="$(sudo sshd -T -C "user=$ME,host=master,addr=127.0.0.1" 2>/dev/null || true)"
-  SSH_PORT="$(awk '$1 == "port" {print $2; exit}' <<<"$sshd_settings")"; SSH_PORT="${SSH_PORT:-22}"
+  if [ "$ROLE" = slave ]; then context=(-C "user=$ME,host=master,addr=$MASTER_IP"); fi
+  if ! sshd_settings="$(sudo sshd -T "${context[@]}")"; then bad "sshd 配置检查失败"; return 0; fi
+  while read -r port; do
+    [[ "$port" =~ ^[0-9]+$ ]] || continue
+    if [ -n "$(ss -H -ltn "sport = :$port")" ]; then SSH_PORTS+=("$port"); fi
+  done < <(awk '$1 == "port" {print $2}' <<<"$sshd_settings")
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    session_port="${SSH_CONNECTION##* }"
+    if ! [[ "$session_port" =~ ^[1-9][0-9]{0,4}$ && "$session_port" -le 65535 ]]; then
+      SSH_PORTS=(); bad "无法识别当前 SSH 会话端口"; return 0
+    fi
+    if [[ " ${SSH_PORTS[*]} " != *" $session_port "* ]]; then
+      warn "当前 SSH 会话使用 TCP $session_port，与 sshd 监听配置不同，保留此管理端口"
+      SSH_PORTS+=("$session_port")
+    fi
+  fi
+  if [ "${#SSH_PORTS[@]}" = 0 ]; then bad "未发现正在监听的 SSH 端口，请检查 ssh.socket 和 sshd 配置"; return 0; fi
+  ok "SSH 管理端口：TCP ${SSH_PORTS[*]}（默认 22）"
+  if [ "$ROLE" = master ]; then return 0; fi
+  SSH_PORT="${SSH_PORTS[0]}"
   streamlocal="$(awk '$1 == "allowstreamlocalforwarding" {print $2}' <<<"$sshd_settings")"
   disabled="$(awk '$1 == "disableforwarding" {print $2}' <<<"$sshd_settings")"
   if [[ "$streamlocal" =~ ^(yes|all|local)$ ]] && [ "$disabled" != yes ]; then
@@ -1987,19 +2246,13 @@ step_sshd() {
       need_sudo || return 1
       printf 'Match User %s\n    AllowStreamLocalForwarding local\n    DisableForwarding no\n' "$ME" \
         | sudo tee /etc/ssh/sshd_config.d/50-hermes-mum.conf >/dev/null
-      sudo sshd -t && sudo systemctl reload ssh
+      sudo sshd -t && sudo systemctl reload ssh || return 1
+      sshd_settings="$(sudo sshd -T "${context[@]}")" || return 1
+      grep -Eq '^allowstreamlocalforwarding (yes|all|local)$' <<<"$sshd_settings" &&
+        grep -qx 'disableforwarding no' <<<"$sshd_settings"
     }
     fix --root "为 $ME 启用 Unix 套接字转发（/etc/ssh/sshd_config.d/50-hermes-mum.conf）" allow_streamlocal \
       && ok "sshd 已允许套接字转发" || true
-  fi
-  if command -v ufw >/dev/null && grep -q 'Status: active' <<<"$(sudo ufw status 2>/dev/null || true)"; then
-    if grep -qE "^($SSH_PORT(/tcp)?|OpenSSH)[[:space:]]+ALLOW" <<<"$(sudo ufw status)"; then ok "UFW 已放行 SSH（$SSH_PORT/tcp）"
-    else
-      open_ssh() { need_sudo || return 1; sudo ufw allow "$SSH_PORT/tcp" comment 'hermes-mum master' >/dev/null; }
-      fix --root "sudo ufw allow $SSH_PORT/tcp" open_ssh && ok "UFW 已放行 $SSH_PORT/tcp" || true
-    fi
-  else
-    ok "UFW 未启用"
   fi
 }
 
@@ -2010,18 +2263,18 @@ step_master_key() {
     if grep -q 'hermes-mum' "$AUTH_KEYS" 2>/dev/null; then ok "$AUTH_KEYS 已包含 hermes-mum 主机公钥"
     else
       bad "$AUTH_KEYS 中没有主机公钥"
-      todo "请以 $ME 身份在从机运行：./init.sh --role slave --master-key '<主机运行 ./init.sh 输出的公钥>'"
+      todo "请以 $ME 身份在从机运行：./init.sh --slave --master-ip $MASTER_IP"
     fi
     return 0
   fi
   read -r _ key_blob _ <<<"$MASTER_KEY"
-  if grep -qF "$key_blob" "$AUTH_KEYS" 2>/dev/null; then
+  if grep -qF " $key_blob" "$AUTH_KEYS" 2>/dev/null; then
     ok "$AUTH_KEYS 中已存在该主机公钥"
   else
     # The key may only forward: no shell, no commands, no agent or X11 forwarding.
     add_key() {
-      mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
-      printf 'restrict,port-forwarding,command="/bin/false" %s\n' "$MASTER_KEY" >> "$AUTH_KEYS"
+      mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" || return 1
+      printf 'restrict,port-forwarding,command="/bin/false" %s\n' "$MASTER_KEY" >> "$AUTH_KEYS" || return 1
       chmod 600 "$AUTH_KEYS"
     }
     fix "将主机公钥写入 $AUTH_KEYS（仅允许转发）" add_key && ok "已添加主机公钥（仅允许转发）" || true
@@ -2063,19 +2316,24 @@ relay_endpoint() {
 }
 
 isolation_ready() {
-  local relay
+  local relay pid
   relay="$(relay_endpoint)" || return 1
   cmp -s "$SERVER_DIR/isolation.py" "$QUOTA_HELPER" &&
     systemctl is-enabled --quiet tanggou-isolation.socket &&
     systemctl is-enabled --quiet tanggou-isolation.service &&
     systemctl is-active --quiet tanggou-isolation.socket &&
     systemctl is-active --quiet tanggou-isolation.service &&
+    pid="$(systemctl show -p MainPID --value tanggou-isolation.service)" &&
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+    [ "$(awk '/^Uid:/ {print $3}' "/proc/$pid/status")" = 0 ] &&
     python3 -I "$SERVER_DIR/isolation_client.py" "$DATA_ROOT" "$QUOTA_GIB" "$relay"
 }
 
 isolation_files() {
   info "系统级隔离组件：/etc/systemd/system/tanggou-isolation.service 和 tanggou-isolation.socket"
-  info "运行程序：$QUOTA_HELPER（来自 Server/isolation.py，以 root 身份运行）"
+  info "systemd 以 root 身份常驻运行，开机自启，失败后 3 秒重启；负责磁盘配额和网络隔离。"
+  info "运行命令：/usr/bin/python3 -I $QUOTA_HELPER serve（来自 Server/isolation.py）"
+  info "仅通过 /run/tanggou-isolation.sock（0600，属主 $ME）接收请求，不监听 TCP。"
   info "主机策略：/etc/tanggou-quota.json（数据目录、目录 inode、服务用户 UID、每用户配额、内网 HTTPS 中继）"
 }
 
@@ -2100,7 +2358,7 @@ step_quota() {
     if findmnt --fstab -n -M "${LOOP_ROOT%/data}" >/dev/null; then
       bad "回环存储未挂载到 ${LOOP_ROOT%/data}，请检查镜像并恢复挂载"
     elif [ -n "$DATA_ROOT_ARG" ]; then
-      bad "未挂载 $LOOP_ROOT，请运行 ./init.sh --enable-loop-quota TOTAL_GiB $QUOTA_GIB --role slave"
+      bad "未挂载 $LOOP_ROOT，请在本机运行 ./init.sh --enable-loop-quota TOTAL_GiB $QUOTA_GIB（从机加 --slave）"
     else
       storage_advice "$QUOTA_GIB"
     fi
@@ -2127,6 +2385,20 @@ step_quota() {
     install_quota
   fi
   ok "tanggou-isolation.service 正在运行：每用户磁盘配额 $QUOTA_GIB GiB（ext4），每安全运行环境上下行各限速 10 Mbps（nftables 固定策略）"
+  if [ "$CHECK_ONLY" = 0 ] && [ "$PROBLEMS" = 0 ] && [ "$(env_value AGENT_DATA_ROOT)" != "$DATA_ROOT" ]; then
+    if [ "$ROLE" = master ]; then env_stage AGENT_DATA_ROOT "$DATA_ROOT"; else env_set AGENT_DATA_ROOT "$DATA_ROOT"; fi
+  fi
+}
+
+select_quota_storage() {
+  local selected folder
+  [ "$INTERACTIVE" = 1 ] || die "请在交互终端选择 ext4 分区，或使用 --data-root DIR 指定已有目录"
+  selected="$(python3 -I "$SERVER_DIR/quota_setup.py" select-ext4 </dev/tty)" || die "未选择存储，未修改配置"
+  IFS=$'\t' read -r selected_device selected_mount <<<"$selected"
+  folder="$(ask "数据目录名称（位于 $selected_mount 下）" tanggou-agents)"
+  [[ "$folder" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}$ ]] || usage_error "请填写单层目录名，仅使用字母、数字、下划线、点和连字符"
+  DATA_ROOT_ARG="$selected_mount/$folder"
+  if [ -z "$QUOTA_GIB" ]; then QUOTA_GIB="$(ask '每用户磁盘配额（GiB）' "$1")"; fi
 }
 
 quota_settings() {
@@ -2134,21 +2406,27 @@ quota_settings() {
   section "本机 ext4 项目配额"
   saved="$(env_value AGENT_PROJECT_QUOTA_GIB)"
   [ "${saved:-0}" != 0 ] || saved=5
+  if [ "$COMMAND" = enable-quota ] && [ -z "$DATA_ROOT_ARG" ]; then
+    local configured
+    configured="$(env_value AGENT_DATA_ROOT)"
+    if [ "${configured:-$LOOP_ROOT}" = "$LOOP_ROOT" ]; then select_quota_storage "$saved"; fi
+  fi
   QUOTA_GIB="${QUOTA_GIB:-$saved}"
   valid_gib "$QUOTA_GIB" || die "AGENT_PROJECT_QUOTA_GIB 无效，需为 1–65536 GiB"
   resolve_data_root
   if [ "$COMMAND" = enable-loop-quota ] && [ "$DATA_ROOT" = "$LOOP_ROOT" ]; then return 0; fi
+  if [ -n "${selected_mount:-}" ] && [ ! -e "$DATA_ROOT" ] && [ ! -L "$DATA_ROOT" ]; then return 0; fi
   [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ] && [ "$(realpath "$DATA_ROOT")" = "$DATA_ROOT" ] ||
     die "请先运行 ./init.sh；AGENT_DATA_ROOT 必须为 $ME 拥有的现有目录的绝对路径"
 }
 
-check_loop_source() {
-  local entry
-  [ "$DATA_ROOT" != "$LOOP_ROOT" ] || return 0
-  if [ -e "$DATA_ROOT/users" ] || [ -L "$DATA_ROOT/users" ]; then
-    [ -d "$DATA_ROOT/users" ] && [ ! -L "$DATA_ROOT/users" ] &&
-      entry="$(find "$DATA_ROOT/users" -mindepth 1 -print -quit)" && [ -z "$entry" ] ||
-      die "$DATA_ROOT/users 已有用户数据，拒绝切换存储（不支持迁移）"
+check_storage_switch() {
+  local source="$1" target="$2" entry
+  [ "$source" != "$target" ] || return 0
+  if [ -e "$source/users" ] || [ -L "$source/users" ]; then
+    [ -d "$source/users" ] && [ ! -L "$source/users" ] &&
+      entry="$(find "$source/users" -mindepth 1 -print -quit)" && [ -z "$entry" ] ||
+      die "$source/users 已有用户数据或不可访问，拒绝切换存储（不支持迁移）"
   fi
 }
 
@@ -2177,7 +2455,7 @@ check_storage_service() {
 
 configure_loop() {
   check_storage_service
-  check_loop_source
+  check_storage_switch "$DATA_ROOT" "$LOOP_ROOT"
   if [ -z "$LOOP_GIB" ]; then
     CURRENT_STEP="检查回环存储"
     need_sudo || die "需要管理员权限"
@@ -2201,26 +2479,34 @@ configure_loop() {
   sudo /usr/bin/python3 -I "$SERVER_DIR/quota_setup.py" loop "$MY_UID" "$LOOP_GIB" "$QUOTA_GIB"
   sudo systemctl daemon-reload
   check_storage_service recheck
-  check_loop_source
+  check_storage_switch "$DATA_ROOT" "$LOOP_ROOT"
   DATA_ROOT="$LOOP_ROOT"
   install_quota
 }
 
 cmd_enable_quota() {
-  local device mount options features source persistent
+  local device mount options features source persistent selected_device="" selected_mount="" probe
   quota_settings
   isolation_files
   info "配额挂载就绪后将安装隔离程序、写入主机策略和系统单元，启用并重启隔离套接字和服务。"
   [ "$DATA_ROOT" != "$LOOP_ROOT" ] || die "回环镜像请使用 --enable-loop-quota TOTAL_GiB USER_GiB"
   check_storage_service
-  [ "$(findmnt -n -o FSTYPE -T "$DATA_ROOT")" = ext4 ] || die "AGENT_DATA_ROOT 需要 ext4 文件系统"
-  device="$(findmnt -n -o SOURCE -T "$DATA_ROOT")"
-  mount="$(findmnt -n -o TARGET -T "$DATA_ROOT")"
-  options="$(findmnt -n -o OPTIONS -T "$DATA_ROOT")"
-  [ "$mount" != / ] && findmnt -n -O noexec,nosuid,nodev -T "$DATA_ROOT" >/dev/null ||
+  probe="$DATA_ROOT"
+  if [ -n "$selected_mount" ] && [ ! -e "$DATA_ROOT" ]; then probe="$selected_mount"; fi
+  [ "$(findmnt -n -o FSTYPE -T "$probe")" = ext4 ] || die "AGENT_DATA_ROOT 需要 ext4 文件系统"
+  device="$(findmnt -n -o SOURCE -T "$probe")"
+  mount="$(findmnt -n -o TARGET -T "$probe")"
+  options="$(findmnt -n -o OPTIONS -T "$probe")"
+  [ "$mount" != / ] && findmnt -n -O rw,noexec,nosuid,nodev -T "$probe" >/dev/null ||
     die "请使用独立的 noexec,nosuid,nodev 挂载点或 --enable-loop-quota，禁止将这些选项应用到根分区"
   [ -b "$device" ] || die "需要本地块设备，当前为 $device"
   info "$DATA_ROOT：设备 $device 挂载于 $mount（$options）"
+  if [ -n "$selected_mount" ]; then
+    [ "$device" = "$selected_device" ] && [ "$mount" = "$selected_mount" ] || die "所选分区挂载状态已变化，请重新选择"
+    info "本机角色：$ROLE，目录属主：$ME，每用户额度：$QUOTA_GIB GiB。"
+    info "目录不存在时将创建；将检查并按需更新 fstab、安装隔离服务并保存本机配置。"
+    [ "$(ask '请输入 ENABLE 确认，回车取消' 取消)" = ENABLE ] || die "已取消，未修改配置"
+  fi
   CURRENT_STEP="启用项目配额"
   need_sudo || die "需要管理员权限"
   sudo apt-get install -y quota nftables e2fsprogs
@@ -2248,6 +2534,15 @@ cmd_enable_quota() {
   [[ ",$options," == *,prjquota,* ]] ||
     die "配额尚未生效，请安排重启后重新运行 ./init.sh --enable-quota $QUOTA_GIB"
   check_storage_service recheck
+  if [ -n "$selected_mount" ]; then
+    [ "$(findmnt -n -o SOURCE --mountpoint "$selected_mount")" = "$selected_device" ] || die "分区挂载状态已变化，已停止"
+    if [ ! -e "$DATA_ROOT" ]; then
+      sudo mkdir -m 700 -- "$DATA_ROOT"
+      sudo chown -h "$MY_UID:$(id -g)" -- "$DATA_ROOT"
+    fi
+    [ -d "$DATA_ROOT" ] && [ -O "$DATA_ROOT" ] && [ "$(realpath "$DATA_ROOT")" = "$DATA_ROOT" ] &&
+      [ "$(findmnt -n -o TARGET -T "$DATA_ROOT")" = "$selected_mount" ] || die "数据目录或挂载点已变化，已停止"
+  fi
   install_quota
   finish "已启用本机用户配额：$QUOTA_GIB GiB"
 }
@@ -2266,21 +2561,33 @@ install_quota() {
   sudo systemctl enable tanggou-isolation.socket tanggou-isolation.service
   sudo systemctl restart tanggou-isolation.socket tanggou-isolation.service
   isolation_ready || die "主机隔离检查失败，请运行 sudo journalctl -u tanggou-isolation.service -n 50"
-  ok "主机隔离组件已安装，隔离服务和配额策略检查通过"
+  ok "已确认 tanggou-isolation.service 以 root 运行，套接字和配额策略检查通过"
+  info "查看状态：systemctl status tanggou-isolation.socket tanggou-isolation.service --no-pager"
+  info "查看日志：sudo journalctl -u tanggou-isolation.service -n 50 --no-pager"
   if [ "$COMMAND" = setup ] && [ "$ROLE" = master ]; then
     env_stage AGENT_PROJECT_QUOTA_GIB "$QUOTA_GIB"
     env_stage AGENT_DATA_ROOT "$DATA_ROOT"
   else
     ensure_env_file
+    if [ -n "${ENV_STAGED[PUBLIC_BASE_URL]:-}" ]; then env_set PUBLIC_BASE_URL "${ENV_STAGED[PUBLIC_BASE_URL]}"; fi
     env_set AGENT_PROJECT_QUOTA_GIB "$QUOTA_GIB"
     env_set AGENT_DATA_ROOT "$DATA_ROOT"
   fi
 }
 
 resolve_data_root() {
-  DATA_ROOT="${DATA_ROOT_ARG:-$(env_value AGENT_DATA_ROOT)}"
-  DATA_ROOT="${DATA_ROOT:-$LOOP_ROOT}"
-  DATA_ROOT="${DATA_ROOT/#\~/$HOME}"
+  local saved
+  saved="$(env_value AGENT_DATA_ROOT)"
+  saved="${saved:-$LOOP_ROOT}"
+  saved="${saved/#\~/$HOME}"
+  DATA_ROOT="${DATA_ROOT_ARG:-$saved}"
+  if [ "$DATA_ROOT" != "$saved" ]; then
+    if [ "$CHECK_ONLY" = 1 ]; then
+      bad "本机配置的数据目录 $saved 与 --data-root $DATA_ROOT 不一致"
+    else
+      check_storage_switch "$saved" "$DATA_ROOT"
+    fi
+  fi
 }
 
 phase() {
@@ -2332,7 +2639,7 @@ cmd_setup_master() {
   require_setup_ready
 
   phase "3/5 ManagementConsole 管理端"
-  section "管理端口（仅监听 127.0.0.1）"
+  section "ManagementConsole 管理端（HTTP 127.0.0.1:8443，仅本机）"
   check_listener "$ADMIN_UNIT" 8443
   require_setup_ready
   step_bootstrap management "管理员账号 Admin"
@@ -2342,7 +2649,7 @@ cmd_setup_master() {
 
   phase "4/5 BackendService 前置服务"
   if [ "$FRONT_ENABLED" = 1 ]; then
-    section "前置服务 HTTPS 端口"
+    section "BackendService 前置服务（HTTPS 0.0.0.0:443，所有 IPv4 网卡）"
     check_listener "$FRONT_UNIT" 443
     require_setup_ready
     configure_unit "$FRONT_UNIT"
@@ -2369,6 +2676,47 @@ cmd_setup_master() {
     "主机列表：(cd Server && .venv/bin/python hosts.py)    智能体与数据：hosts.py --list-agents"
 }
 
+register_slave() (
+  local admin fingerprint control target="root@$MASTER_IP" remote MASTER_KEY command
+  [[ "$ME" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "服务用户名不适用于 SSH 自动登记"
+  fingerprint="$(ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')" ||
+    die "无法读取从机的 Ed25519 主机指纹"
+  section "Slave $ADDR → Master $MASTER_IP：读取主机公钥"
+  info "临时通过 SSH 登录 Master，以 $ME 身份读取 ~/.ssh/hermes_nodes.pub，供 Master 连接本机 Podman。"
+  info "请核对 Master 的 SSH 指纹。密码由 SSH 直接读取，不写入配置。"
+  admin="$(ask "Master $MASTER_IP 管理员用户名（仅允许 root）" root)"
+  [ "$admin" = root ] || die "仅允许使用 root 登录 Master"
+  control="$(mktemp -d /tmp/tanggou-ssh.XXXXXXXX)"
+  trap 'if [ -S "$control/socket" ]; then ssh -S "$control/socket" -O exit "$target" >/dev/null 2>&1 || warn "无法关闭 Master SSH 连接"; fi; rmdir "$control"' EXIT
+  remote="exec runuser -u $ME -- bash -se"
+  MASTER_KEY="$(ssh -T -S "$control/socket" -o ControlMaster=yes -o ControlPersist=60 \
+    -o StrictHostKeyChecking=ask -o PreferredAuthentications=password -o ForwardAgent=no \
+    "$target" "$remote" <<'REMOTE'
+cd "$HOME/multiusermgmt"
+test -x ./init.sh && test -f Server/.env && test -x Server/.venv/bin/python || exit 1
+cat "$HOME/.ssh/hermes_nodes.pub"
+REMOTE
+  )" || die "无法登录 Master 或读取 $ME 的公钥，请确认 Master 已完成初始化并允许 root 密码登录"
+  valid_master_key "$MASTER_KEY" || die "Master 返回的服务用户公钥无效"
+  ok "已取得 Master 公钥，接下来在 Slave $ADDR 核对 SSH 转发授权"
+  step_master_key
+  require_setup_ready
+  # Quote the arguments for the service user's Bash, never for the remote root shell.
+  printf -v command ' %q' "${SLAVE_ARGS[@]}"
+  section "Master $MASTER_IP 远程输出开始（SSH → runuser -u $ME）"
+  info "执行：cd ~/multiusermgmt && ./init.sh$command"
+  info "目的：由 Master 验证从机、发布受管配置、保存节点清单，并重启已运行的用户端和管理端。"
+  {
+    printf '%s\n' 'cd ~/multiusermgmt'
+    printf 'export EXPECTED_SLAVE_FINGERPRINT=%q\n' "$fingerprint"
+    # ssh -T has no remote tty; carry the local display choice, not interactive input.
+    if [ -n "$G" ]; then printf '%s\n' 'export TANGGOU_SSH_COLOR=1'; fi
+    printf 'exec ./init.sh%s\n' "$command"
+  } | ssh -T -S "$control/socket" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    "$target" "$remote" || die "Master $MASTER_IP 远程执行失败，已返回 Slave $ADDR，请检查上方指纹、节点配置及服务日志"
+  section "Master $MASTER_IP 远程输出结束，返回 Slave $ADDR"
+)
+
 cmd_setup_slave() {
   info "从机：检查 Podman、智能体存储和 SSH 访问。"
   step_os
@@ -2376,47 +2724,81 @@ cmd_setup_slave() {
   step_rootless
   step_podman
   require_setup_ready
+  if [ "$CHECK_ONLY" = 0 ]; then step_hermes; require_setup_ready; fi
   step_base_image
   require_setup_ready
   resolve_data_root
   step_data_root
   step_quota
   step_sshd
-  step_master_key
-  if [ "$CHECK_ONLY" = 1 ]; then finish; fi
-  ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  step_firewall
+  if [ "$CHECK_ONLY" = 1 ]; then step_master_key; finish; fi
+  require_setup_ready
+  ADDR="$(ip -4 route get "$MASTER_IP" | awk 'NR==1 {for(i=1;i<NF;i++) if ($i=="src") print $(i+1)}')"
+  [ -n "$ADDR" ] && [ "$ADDR" != "$MASTER_IP" ] || die "无法确定连接 Master 的从机 IPv4 地址，请核对 Master IP 和路由"
   NAME="$(hostname -s | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9-' | cut -c1-32)"
-  PORT_PART=""; [ "$SSH_PORT" = 22 ] || PORT_PART=":$SSH_PORT"
+  [[ "$NAME" =~ ^[a-z0-9][a-z0-9-]{0,31}$ && "$NAME" != local ]] || die "从机主机名无效，请使用有效的节点名称"
+  SLAVE_ARGS=(--add-slave "$ADDR" --slave-hostname "$NAME" --slave-uid "$MY_UID" --ssh-port "$SSH_PORT" --slave-data-root "$DATA_ROOT")
+  if [ -z "$MASTER_KEY" ]; then
+    register_slave
+    finish "从机 $NAME 已在 Master $MASTER_IP 登记"
+  fi
+  step_master_key
   MEM_GIB="$(awk '/MemTotal/ {printf "%.1f", $2 / 1048576}' /proc/meminfo)"
   finish "从机已就绪" \
     "本机：$ADDR，$(nproc) 个 CPU，内存 $MEM_GIB GiB。请在主机上核对以下密钥指纹：" \
     "  $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub')" \
     "请在与主机 HERMES_INSTALL_DIR 相同的路径安装相同版本的 Hermes，--add-slave 会进行验证。" \
     "然后在主机的 multiusermgmt/ 目录运行：" \
-    "  ./init.sh --add-slave ${NAME:-node} ssh://$ME@$ADDR$PORT_PART$XDG_RUNTIME_DIR/podman/podman.sock --data-root $(printf '%q' "$DATA_ROOT")"
+    "  ./init.sh$(printf ' %q' "${SLAVE_ARGS[@]}")"
 }
 
 save_nodes() {
   local message="$1"
   shift
-  (cd "$SERVER_DIR" && "$VENV/bin/python" hosts.py "$@") || die "节点配置未保存，请检查上方提示"
+  (cd "$SERVER_DIR" && "$VENV/bin/python" -u hosts.py "$@") |
+    sed -u "s/^  ✓/  ${G}✓${N}/" || die "节点配置未保存，请检查上方提示"
   if [ -z "${AGENT_HOSTS_FILE:-}" ] && [ -z "$(env_get AGENT_HOSTS_FILE)" ]; then
     env_set AGENT_HOSTS_FILE hosts.json
   fi
-  if [ "$DEFER_RESTART" = 0 ]; then restart_service_if_running "$message"; fi
+  if [ "$DEFER_RESTART" = 0 ]; then
+    section "Master 应用节点配置"
+    info "仅对运行中的服务执行 systemctl --user restart，让用户端和管理端重新加载节点清单。"
+    restart_service_if_running "$message"
+  fi
   finish "$message"
 }
 
 cmd_add_slave() {
-  section "添加从机 '$ADD_SLAVE_NAME'"
+  local port_part="" url
+  SL_PORT="${SL_PORT:-22}"
+  SL_UID="${SL_UID:-$MY_UID}"
+  ADD_SLAVE_NAME="${ADD_SLAVE_NAME:-slave-${SL_HOST//./-}}"
+  [ "$SL_PORT" = 22 ] || port_part=":$SL_PORT"
+  url="ssh://$ME@$SL_HOST$port_part/run/user/$SL_UID/podman/podman.sock"
+  section "登记或更新从机 $SL_HOST（$ADD_SLAVE_NAME）"
   [ -x "$VENV/bin/python" ] && [ -f "$ENV_FILE" ] || die "请先运行 ./init.sh 配置主机"
   SL_SPEC="$SL_HOST"; [ "$SL_PORT" = 22 ] || SL_SPEC="[$SL_HOST]:$SL_PORT"
   [ -f "$SLAVE_KEY_DEFAULT" ] || die "缺少 $SLAVE_KEY_DEFAULT，请先在主机运行 ./init.sh"
   ok "SSH 密钥：$SLAVE_KEY_DEFAULT"
 
   # The tunnel insists on a known host key (StrictHostKeyChecking=yes); trust it once, after a fingerprint check.
-  if ssh-keygen -F "$SL_SPEC" >/dev/null 2>&1; then
-    ok "~/.ssh/known_hosts 中已存在 $SL_SPEC 的主机密钥"
+  if [ -n "${EXPECTED_SLAVE_FINGERPRINT:-}" ]; then
+    local scanned fingerprint known
+    info "ssh-keyscan：读取 $SL_HOST:$SL_PORT 的 Ed25519 主机公钥，与 Slave 提交的指纹比对。"
+    scanned="$(ssh-keyscan -T 10 -p "$SL_PORT" -t ed25519 "$SL_HOST" 2> >(sed '/^# .* SSH-/d' >&2))" ||
+      die "无法读取从机 SSH 主机密钥"
+    [[ -n "$scanned" && "$scanned" != *$'\n'* ]] || die "从机 SSH 主机密钥不唯一"
+    fingerprint="$(ssh-keygen -E sha256 -lf - <<<"$scanned" | awk '{print $2}')"
+    [ "$fingerprint" = "$EXPECTED_SLAVE_FINGERPRINT" ] || die "从机 SSH 指纹不匹配，拒绝登记"
+    if known="$(ssh-keygen -F "$SL_SPEC" -f "$HOME/.ssh/known_hosts" 2>/dev/null)"; then
+      grep -qF " ${scanned#* }" <<<"$known" || die "known_hosts 中的从机密钥与当前指纹不符，请人工核对"
+    else
+      (umask 077; printf '%s\n' "$scanned" >> "$HOME/.ssh/known_hosts")
+    fi
+    ok "已核对 $SL_SPEC 的 SSH 指纹并确认 known_hosts：$fingerprint"
+  elif ssh-keygen -F "$SL_SPEC" >/dev/null 2>&1; then
+    ok "$HOME/.ssh/known_hosts 中已存在 $SL_SPEC 的主机密钥"
   elif [ "$DEFER_RESTART" = 1 ] || [ "$INTERACTIVE" != 1 ]; then
     die "尚未信任该从机，请先在主机上以服务用户核对 SSH 主机指纹并加入 known_hosts"
   else
@@ -2431,11 +2813,12 @@ cmd_add_slave() {
     ok "已将 $SL_SPEC 的主机密钥添加到 ~/.ssh/known_hosts"
   fi
 
-  args=(--add-host "$ADD_SLAVE_NAME" "$ADD_SLAVE_URL" --identity "$SLAVE_KEY_DEFAULT")
-  [ -z "$DATA_ROOT_ARG" ] || args+=(--data-root "$DATA_ROOT_ARG")
+  args=(--add-host "$ADD_SLAVE_NAME" "$url" --identity "$SLAVE_KEY_DEFAULT")
+  [ -z "$SLAVE_DATA_ROOT" ] || args+=(--data-root "$SLAVE_DATA_ROOT")
   [ -z "$MAX_AGENTS_ARG" ] || args+=(--max-agents "$MAX_AGENTS_ARG")
-  info "→ 通过 SSH 隧道检查并添加从机（Server/hosts.py ${args[*]}）"
-  save_nodes "已添加从机 '$ADD_SLAVE_NAME'" "${args[@]}"
+  info "执行：Server/.venv/bin/python -u Server/hosts.py$(printf ' %q' "${args[@]}")"
+  info "通过 SSH 隧道检查 Slave 的 Podman、镜像、数据目录和 Hermes，发布受管配置后按 IP 新增或更新节点。"
+  save_nodes "已保存从机 $SL_HOST 的配置" "${args[@]}"
 }
 
 cmd_set_hermes_dir() {
@@ -2471,6 +2854,7 @@ cmd_build_base_image() {
 }
 
 step_user
+if [ "$ROLE" = slave ]; then step_master_ip; fi
 if [[ "$COMMAND" =~ ^(add-slave|configure-node|remove-slave)$ ]]; then
   [ -x "$VENV/bin/python" ] && [ -f "$ENV_FILE" ] || die "请先运行 ./init.sh 配置主机"
   exec 9<"$SERVER_DIR"
@@ -2481,7 +2865,7 @@ case "$COMMAND" in
   restart-service)  cmd_restart_service ;;
   add-slave)        cmd_add_slave ;;
   configure-node)   save_nodes "已保存节点 '$NODE_NAME'" --configure-host "$NODE_NAME" ;;
-  remove-slave)     save_nodes "已移除从机 '$NODE_NAME'" --remove-host "$NODE_NAME" ;;
+  remove-slave)     save_nodes "已移除从机 $SL_HOST" --remove-host "$SL_HOST" ;;
   set-hermes-dir)   cmd_set_hermes_dir ;;
   build-base-image) cmd_build_base_image ;;
   enable-quota)     cmd_enable_quota ;;

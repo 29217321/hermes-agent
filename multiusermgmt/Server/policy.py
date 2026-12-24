@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import agent_settings
-from agent_runtime import MANAGED_DIR, MAX_PROFILE_FILE_MIB, AgentRuntime, RuntimePolicy, RuntimeUnavailable
+from agent_runtime import MANAGED_DIR, MAX_PROFILE_FILE_MIB, RELAY_DIR, AgentRuntime, RuntimePolicy, RuntimeUnavailable
 from config import Settings
 from schemas import ModelConfigIn
 from secretbox import SecretBox
@@ -194,16 +194,25 @@ def relay_certificate(settings: Settings) -> str:
 
 def managed_files(values: dict, public_url: str, certificate: str) -> tuple[str, str]:
     relay_url = public_url.rstrip("/") + "/api/relay/v1"
+    # Hermes caches key_cmd results. Report remaining lifetime, never a fresh TTL on each read.
+    provider = {
+        "base_url": relay_url, "api_mode": "chat_completions", "ssl_verify": True,
+        "key_cmd": (
+            f'set -eu; read -r expiry token < {RELAY_DIR}/"$(basename "$HERMES_HOME")"; '
+            'ttl=$((expiry - $(date +%s))); test "$ttl" -gt 5; '
+            """printf '{"access_token":"%s","expires_in":%s}\\n' "$token" "$ttl" """
+        ),
+    }
+    if certificate:
+        provider["ssl_ca_cert"] = f"{MANAGED_DIR}/relay.crt"
     managed = {
-        "model": {"provider": "custom", "base_url": relay_url,
+        "model": {"provider": "custom:tanggou-relay", "base_url": relay_url,
                   "api_mode": "chat_completions"},
+        "providers": {"tanggou-relay": provider},
         "approvals": {"mode": values["approvals"], "single_query_mode": "deny"},
         "terminal": {"backend": "local"},
         "mcp": {"auto_reload_on_config_change": False},
     }
-    if certificate:
-        managed["providers"] = {"tanggou-relay": {"base_url": relay_url, "ssl_verify": True,
-                                                   "ssl_ca_cert": f"{MANAGED_DIR}/relay.crt"}}
     # Catalog aliases only. No provider addresses, provider credentials or user input in dotenv.
     names = ",".join(alias(UUID(item["id"])) for item in values["models"] if item["enabled"])
     return json.dumps(managed), f"TANGGOU_MODELS={names}\nTANGGOU_POLICY_VERSION={values['config_version']}"

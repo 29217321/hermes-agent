@@ -110,6 +110,7 @@ class FakeRuntime:
         self.unavailable = False
         self.profile_error: str | None = None  # configure_profile raises ProfileError(created=True)
         self.terminals: list[FakeTerminalProgram] = []
+        self.relay_tokens: dict[str, tuple[str, int]] = {}
         self.resizes: list[tuple[str, int, int]] = []
         self.connector_files: dict[tuple[str, str], tuple[str, str, list[str]]] = {}  # last write_connectors
 
@@ -132,6 +133,10 @@ class FakeRuntime:
             id=f"cid-{spec.container_id}", name=spec.container_name, state="running", owner_id=spec.owner_id)
         return f"cid-{spec.container_id}"
 
+    def publish_relay_token(self, spec, profile, token, expires):
+        self._reach(spec.host)
+        self.relay_tokens[profile] = (token, expires)
+
     def configure_profile(self, host, container_name, profile, env):
         self._reach(host)
         if container_name not in self.containers:
@@ -152,7 +157,7 @@ class FakeRuntime:
             raise ContainerMissing(container_name)
         self.parked.add((container_name, profile))
 
-    def remove_container(self, spec):
+    def remove_container(self, spec, *, expected_id=None):
         self._reach(spec.host)
         self.removed.append(spec)
         self.containers.pop(spec.container_name, None)
@@ -164,7 +169,7 @@ class FakeRuntime:
 
     def catalog(self, host):
         self._reach(host)
-        return {"web": True, "stt": False}, {"hermes-agent": "general", "codex": "coding"}
+        return {"web": ["web_search"], "stt": ["transcribe"]}, {"hermes-agent": "general", "codex": "coding"}
 
     def list_managed_containers(self, host):
         self._reach(host)

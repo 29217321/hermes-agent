@@ -54,7 +54,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -76,6 +76,7 @@ LABEL_OWNER = "io.hermes.multiusermgmt.owner"
 LABEL_CONTAINER = "io.hermes.multiusermgmt.container"
 AGENT_DATA_DIR = host_install.AGENT_DATA_DIR
 MANAGED_DIR = "/etc/hermes/managed"
+RELAY_DIR = "/etc/tanggou-relay"
 MAX_PROFILE_FILE_MIB = 100
 HERMES_SESSION_TITLE = "web-console"
 # Time the supervised gateway gets to shut down cleanly before Podman kills it.
@@ -148,16 +149,9 @@ rm -f "$home/gateway.parked" || warn gateway.parked
 marker="$home/.multiusermgmt-model"
 if [ -n "${MUM_MODEL_NAME:-}" ]; then
   hp config set model.default "$MUM_MODEL_NAME" || warn model.default
-  if [ -n "${MUM_MODEL_TOKEN:-}" ]; then
-    hp config set model.api_key "$MUM_MODEL_TOKEN" 2>/dev/null || warn model.api_key
-  else
-    unset_key model.api_key
-  fi
   touch "$marker" || warn model-marker
 elif [ -f "$marker" ]; then
-  for key in model.api_key model.default; do
-    unset_key "$key"
-  done
+  unset_key model.default
   if [ -z "$failed" ]; then rm -f "$marker" || warn model-marker; fi
 fi
 
@@ -291,6 +285,11 @@ class ContainerSpec:
     data_dir: str = ""     # host path mounted as /opt/data (container_data_dir)
     policy: RuntimePolicy = RuntimePolicy()
 
+    @property
+    def relay_dir(self) -> str:
+        data_root_of(self)
+        return str(PurePosixPath(self.data_dir).parent / "relay")
+
 
 HELPER_ROOT = "/agent-data"
 IMAGE_HERMES_UID = 10000  # the Hermes image's ``hermes`` user (Dockerfile: useradd -u 10000)
@@ -354,13 +353,45 @@ mv -fT "$tmp/.env" "$managed/.env"
 PREPARE_SCRIPT = """\
 set -eu
 dir="$HELPER_ROOT/$CONTAINER_REL"
-mkdir -p "$dir/hermes-home"
+mkdir -p "$dir/hermes-home" "$dir/relay"
+chmod 700 "$dir/relay"
 chmod 700 "$HELPER_ROOT/users/$OWNER_ID" "$HELPER_ROOT/users/$OWNER_ID/containers" "$dir" "$dir/hermes-home"
 printf '%s\\n' "$CONTAINER_MANIFEST" > "$dir/container.json"
-if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$dir/hermes-home"; fi
+if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$dir/hermes-home" "$dir/relay"; fi
+"""
+PUBLISH_TOKEN_SCRIPT = """\
+set -eu
+umask 077
+cd "$HELPER_ROOT"
+tmp=$(mktemp .next.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+printf '%s %s\\n' "$EXPIRES" "$TOKEN" > "$tmp"
+if [ -n "${HOME_UID:-}" ]; then chown "$HOME_UID:$HOME_UID" "$tmp"; fi
+mv -fT "$tmp" "$PROFILE"
 """
 # ``hermes --version`` through the host-install launcher (which execs with "$@").
 PROBE_HERMES_SCRIPT = "set -- --version\n" + host_install.LAUNCHER
+CATALOG_QUERY = """\
+import json, sys, uuid
+from websockets.sync.client import connect
+
+endpoint = json.load(sys.stdin)
+with connect(endpoint["url"], subprotocols=endpoint["protocols"], proxy=None) as ws:
+    if ws.subprotocol != endpoint["protocol"]:
+        sys.exit("Hermes gateway protocol mismatch")
+    ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.create",
+                        "params": {"source": "cli", "request_id": uuid.uuid4().hex}}))
+    while True:
+        frame = json.loads(ws.recv(timeout=20))
+        if frame.get("id") == 1:
+            break
+    info = frame["result"]["info"]
+    groups = info["tools"]
+    for item in info["tool_availability"]["unavailable_toolsets"]:
+        groups.setdefault(item.get("id") or item["name"], []).extend(item.get("tools", []))
+    print("TANGGOU_TOOLS=" + json.dumps(groups))
+"""
+
 CATALOG_SCRIPT = """\
 set -eu
 mkdir -p "$HOME"
@@ -368,18 +399,36 @@ if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
   hermes() { sh -c "$MUM_HERMES_LAUNCHER" hermes "$@"; }
 fi
 hermes profile create catalog --no-alias --no-credentials </dev/null >/dev/null
-hermes -p catalog tools list --platform cli
+# The session snapshot feeds the welcome panel; /tools also lists deferred tools.
+umask 077
+hermes -p catalog gateway attach --start --json --timeout 25 > "$HOME/endpoint.json"
+if [ -n "${MUM_HERMES_LAUNCHER:-}" ]; then
+  MUM_HERMES_BOOT_PY="$MUM_CATALOG_QUERY" sh -c "$MUM_HERMES_LAUNCHER" python < "$HOME/endpoint.json"
+else
+  python3 -c "$MUM_CATALOG_QUERY" < "$HOME/endpoint.json"
+fi
 # Include Kanban-only skills after recording the unmodified CLI defaults.
 hermes -p catalog config set toolsets '["hermes-cli", "kanban"]' </dev/null >/dev/null
 hermes -p catalog skills list
 """
 
 
-def parse_catalog(output: str) -> tuple[dict[str, bool], dict[str, str]]:
-    # These two CLI commands print tables, not JSON. Reject truncated or changed output.
+def parse_catalog(output: str) -> tuple[dict[str, list[str]], dict[str, str]]:
     text = re.sub(r"\x1b\[[0-9;]*m", "", output)
-    tools = {key: status == "enabled" for status, key in re.findall(
-        r"^[ \t]*[✓✗]\s+(enabled|disabled)\s+(\S+)", text, re.MULTILINE)}
+    snapshot = re.search(r"^TANGGOU_TOOLS=(.+)$", text, re.MULTILINE)
+    try:
+        groups = json.loads(snapshot[1]) if snapshot else None
+    except ValueError as exc:
+        raise RuntimeUnavailable("Hermes 工具清单不完整") from exc
+    if not isinstance(groups, dict):
+        raise RuntimeUnavailable("缺少 Hermes 会话工具清单")
+    tools: dict[str, list[str]] = {}
+    for group, names in groups.items():
+        if not group or not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+            raise RuntimeUnavailable("Hermes 工具分组格式错误")
+        name = group.removesuffix("_tools")
+        key = "browser" if name == "browser-use" else name
+        tools[key] = sorted(set(tools.get(key, [])).union(names))
     skills = {}
     for line in text.splitlines():
         cells = [cell.strip() for cell in line.strip().split("│")]
@@ -397,6 +446,9 @@ def parse_catalog(output: str) -> tuple[dict[str, bool], dict[str, str]]:
 LIBPOD_API = "/v4.0.0/libpod"
 REMOVE_SCRIPT = """\
 set -eu
+test ! -L "$HELPER_ROOT/users"
+test ! -L "$HELPER_ROOT/users/$OWNER_ID"
+test ! -L "$HELPER_ROOT/users/$OWNER_ID/containers"
 rm -rf "$HELPER_ROOT/$CONTAINER_REL"
 rmdir "$HELPER_ROOT/users/$OWNER_ID/containers" "$HELPER_ROOT/users/$OWNER_ID" 2>/dev/null || true
 """
@@ -424,19 +476,6 @@ class ExecExit:
 ExecEvent = ExecOutput | ExecExit
 
 
-@dataclass(frozen=True)
-class ModelConfig:
-    model: str
-    api_token: str
-
-
-def model_env(config: ModelConfig | None) -> dict[str, str]:
-    """Only an alias and a scoped relay credential reach the profile."""
-    if config is None:
-        return {}
-    return {"MUM_MODEL_NAME": config.model, "MUM_MODEL_TOKEN": config.api_token}
-
-
 class AgentRuntime(Protocol):
     """``host`` is a name from ``Settings.hosts()``; ``ContainerSpec.host`` says where a container lives."""
 
@@ -445,12 +484,13 @@ class AgentRuntime(Protocol):
     def sync_policy(self, host: str, config: str, dotenv: str, certificate: str, *, check: bool) -> None: ...
     def apply_resources(self, spec: ContainerSpec) -> None: ...
     def ensure_container(self, spec: ContainerSpec) -> str: ...
+    def publish_relay_token(self, spec: ContainerSpec, profile: str, token: str, expires: int) -> None: ...
     def configure_profile(self, host: str, container_name: str, profile: str, env: dict[str, str]) -> None: ...
     def delete_profile(self, host: str, container_name: str, profile: str) -> None: ...
     def park_profile(self, host: str, container_name: str, profile: str) -> None: ...
     def write_connectors(self, host: str, container_name: str, profile: str, data: str, skill: str,
                          reset_state: list[str]) -> None: ...
-    def remove_container(self, spec: ContainerSpec) -> None: ...
+    def remove_container(self, spec: ContainerSpec, *, expected_id: str | None = None) -> None: ...
     def list_containers(self, host: str, owner_id: str) -> list[ContainerInfo]: ...
     def list_managed_containers(self, host: str) -> list[ContainerInfo]: ...
     def ensure_running(self, host: str, container_name: str) -> None: ...
@@ -464,7 +504,7 @@ class AgentRuntime(Protocol):
     def resize_terminal(self, host: str, exec_id: str, cols: int, rows: int) -> None: ...
     def ping(self, host: str) -> None: ...
     def probe(self, host: str) -> dict: ...
-    def catalog(self, host: str) -> tuple[dict[str, bool], dict[str, str]]: ...
+    def catalog(self, host: str) -> tuple[dict[str, list[str]], dict[str, str]]: ...
     def node_stats(self, host: str) -> dict: ...
     def environment_details(self, host: str, identifier: str) -> dict: ...
     def close(self) -> None: ...
@@ -739,6 +779,7 @@ class PodmanRuntime:
         # podman-py preserves these bind flags through extended_mode, not mounts[].options.
         options["volumes"] = {
             spec.data_dir: {"bind": AGENT_DATA_DIR, "mode": "rw", "extended_mode": ["noexec", "nosuid", "nodev"]},
+            spec.relay_dir: {"bind": RELAY_DIR, "mode": "ro", "extended_mode": ["noexec", "nosuid", "nodev"]},
             managed: {"bind": MANAGED_DIR, "mode": "ro", "extended_mode": ["noexec", "nosuid", "nodev"]},
         }
         if s.hermes_install:
@@ -760,25 +801,47 @@ class PodmanRuntime:
             **options,
         )
 
-    def remove_container(self, spec: ContainerSpec) -> None:
-        """Delete the user's container and its whole data directory (every profile in it). Idempotent."""
+    def remove_container(self, spec: ContainerSpec, *, expected_id: str | None = None) -> None:
+        """Admin cleanup pins the inspected ID and keeps the stopped item visible until disk cleanup succeeds."""
         with self._client(spec.host) as client:
-            try:
-                client.containers.get(spec.container_name).remove(force=True)
-            except NotFound:
-                pass
             root = data_root_of(spec)
+            if expected_id is not None:
+                item = client.containers.get(expected_id)
+                if (item.id != expected_id or item.name != spec.container_name
+                        or any(item.labels.get(k) != v for k, v in _labels(spec).items())):
+                    raise RuntimeUnavailable("安全运行环境标识已变化")
+                if item.status == "running":
+                    item.stop(timeout=STOP_TIMEOUT_SECONDS)
+                elif item.status not in ("created", "configured", "stopped", "exited"):
+                    raise RuntimeUnavailable("安全运行环境不处于可清理状态")
+            else:
+                try:
+                    client.containers.get(spec.container_name).remove(force=True)
+                except NotFound:
+                    pass
             config = next(h for h in self._settings.hosts() if h.name == spec.host)
             if urlsplit(config.podman_url).scheme == "unix" and not Path(root).is_dir():
+                if expected_id is not None:
+                    raise RuntimeUnavailable("无法确认节点数据目录")
                 return  # nothing was ever written here
             client.images.pull(spec.image, policy="missing")
             self._run_helper(client, spec.image, root, REMOVE_SCRIPT,
                              {"CONTAINER_REL": container_relative_dir(spec.owner_id, spec.container_id),
                               "OWNER_ID": spec.owner_id})
+            if expected_id is not None:
+                item.remove()
+
+    def publish_relay_token(self, spec: ContainerSpec, profile: str, token: str, expires: int) -> None:
+        if not re.fullmatch(r"agent-[0-9a-f]{12}", profile):
+            raise ValueError("invalid relay profile")
+        env = {"PROFILE": profile, "TOKEN": token, "EXPIRES": str(expires)}
+        if not self._settings.hermes_install:
+            env["HOME_UID"] = str(IMAGE_HERMES_UID)
+        with self._client(spec.host) as client:
+            self._run_helper(client, spec.image, spec.relay_dir, PUBLISH_TOKEN_SCRIPT, env)
 
     def configure_profile(self, host: str, container_name: str, profile: str, env: dict[str, str]) -> None:
-        """Create the agent's profile in the running container if missing and apply ``env`` (model_env and
-        agent_settings.settings_env) to it. Raises ProfileError naming what failed."""
+        """Create the profile if missing and apply settings. Raises ProfileError naming what failed."""
         code, output = self._exec_script(host, container_name, PROFILE_SCRIPT, {"MUM_PROFILE": profile, **env})
         if code:
             raise ProfileError(output[-500:] or f"exit code {code}", created=code == 2)
@@ -907,11 +970,11 @@ class PodmanRuntime:
         """Every container this platform created on ``host``, across all users."""
         return self._list(host, [f"{LABEL_MANAGED}=true"])
 
-    def catalog(self, host: str) -> tuple[dict[str, bool], dict[str, str]]:
+    def catalog(self, host: str) -> tuple[dict[str, list[str]], dict[str, str]]:
         install = self._settings.hermes_install
         env = install.container_env() if install else {}
         env.update(HOME="/tmp/catalog", HERMES_HOME="/tmp/catalog", HERMES_INSTALL_STATE_DIR="/tmp/catalog/.state",
-                   NO_COLOR="1", COLUMNS="512")
+                   NO_COLOR="1", COLUMNS="512", MUM_CATALOG_QUERY=CATALOG_QUERY)
         with self._client(host) as client:
             output = self._run_helper(client, self._settings.container_image(), None, CATALOG_SCRIPT, env,
                                       mounts=install.mounts() if install else None, keep_id=bool(install))

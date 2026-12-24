@@ -213,8 +213,10 @@ function renderCatalog(disabledTools, disabledSkills) {
   $("#tools").replaceChildren(...[...keys].sort().map(key => {
     // Hermes registers browser_exec under browser-use but configures it as browser.
     const name = key === "browser" ? "browser-use" : key;
-    const state = !Object.hasOwn(toolsets, key) ? "（未检出）" : toolsets[key] ? "" : "（默认关闭）";
-    return checkbox(key, name + state, disabledTools);
+    const names = toolsets[key];
+    const detail = Array.isArray(names) ? `: ${names.join(", ")}` : "（未检出）";
+    const readOnly = key === "other" && !disabledTools.includes(key);
+    return checkbox(key, name + detail + (readOnly ? "（仅展示）" : ""), disabledTools, readOnly);
   }));
   const groups = new Map();
   for (const key of new Set([...Object.keys(skills), ...disabledSkills])) {
@@ -383,7 +385,7 @@ $("#logout").onclick = async () => {
   }
 };
 async function runChange(message, action) {
-  form.inert = $("#model").inert = $("#nodes").inert = true;
+  form.inert = $("#model").inert = $("#nodes").inert = $("#inventory").inert = true;
   $("#logout").disabled = true;
   $("nav").inert = true;
   statusLine.className = "";
@@ -395,7 +397,7 @@ async function runChange(message, action) {
     statusLine.className = "error";
     statusLine.textContent = error.message;
   } finally {
-    form.inert = $("#model").inert = $("#nodes").inert = false;
+    form.inert = $("#model").inert = $("#nodes").inert = $("#inventory").inert = false;
     $("#logout").disabled = false;
     $("nav").inert = false;
     statusLine.scrollIntoView({block: "nearest"});

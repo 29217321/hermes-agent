@@ -131,12 +131,12 @@
               </select></label>
               <label>单次任务最多轮数<input type="number" name="max_turns" required min="1" max="500"></label>
               <p>限制每条指令可调用工具的轮数，减少过长任务的消耗。</p>
-              <p>清单汇总各主机的 Hermes CLI 配置项，包括默认关闭的工具集和需要 kanban 的 Skills，不含用户私装的 Skills。欢迎页只显示当前会话可见的部分内容。修改后请重新启动智能体会话。</p>
+              <p>工具清单汇总各主机标准 Profile 的 Hermes CLI 欢迎页，展开全部分类。个人配置、依赖和节点差异可能影响实际可用性。Skills 包括需要 kanban 的技能，不含用户私装的技能。</p>
               <button type="button" class="secondary" id="reload-catalog">重新查询清单</button>
               <p id="catalog-note" role="status"></p>
               <fieldset>
                 <legend>全局禁用工具集（Available Tools）</legend>
-                <p>勾选禁用欢迎页冒号左侧的整个工具集，例如 browser-use 对应 browser_exec。禁用 skills 会关闭整个技能工具集；取消勾选不会自动开启默认关闭的工具集。</p>
+                <p>勾选禁用冒号左侧的整个工具集，新会话生效。other 为未归类工具，不是独立的工具集开关。</p>
                 <div id="tools" class="checks"></div>
               </fieldset>
               <fieldset>
@@ -171,6 +171,8 @@
         </section>
         <section id="nodes" hidden>
           <h1>服务器运行主机配置</h1>
+          <p>新增从节点请在从机执行 <code>./init.sh --slave</code>，登记完成后刷新清单。</p>
+          <p>删除从节点前，请先暂停新用户分配并应用配置。仅可删除没有关联用户和托管环境的从节点，不删除从机文件。</p>
           <p>每位用户占用一个安全运行环境。上限按创建中或运行中的用户数计算。暂停分配不影响原用户恢复运行。</p>
           <p id="node-state"></p>
           <footer><button id="activate">应用配置并重启服务</button><button class="secondary" id="reload-nodes">刷新清单</button></footer>
@@ -179,31 +181,14 @@
             <form class="model-card">
               <h2></h2><p></p>
               <div class="grid">
-                <label>显示名称<output name="display_name"></output></label>
+                <label>主机名（Hostname）<output name="display_name"></output></label>
                 <label>IP 地址<output name="address"></output></label>
                 <label>活跃安全运行环境上限<input name="max_agents" type="number" min="1" max="1000000" placeholder="单机可不限"></label>
                 <label class="check"><input type="checkbox" name="draining">暂停新用户分配</label>
               </div>
-              <footer><button>保存此项</button><button type="button" class="remove">移除从节点</button></footer>
+              <footer><button>保存此项</button><button type="button" class="remove" hidden>删除从节点</button></footer>
             </form>
           </template>
-          <details class="model-card" id="new-slave">
-            <summary>＋ 添加从节点（Slave）</summary>
-            <p>先在从机执行 ./init.sh --role slave --master-key '主机公钥'，在主机以服务用户核对从机指纹并加入 known_hosts。使用已有 hermes_nodes 密钥，不在网页填写密钥或密码。</p>
-            <form id="slave">
-              <div class="grid">
-                <label>节点名称（请填写Hostname）<input name="name" required maxlength="32" placeholder="node-2"></label>
-                <label>IP 或主机名<input name="address" required placeholder="192.0.2.10"></label>
-                <label>SSH 用户<input name="user" required autocomplete="off"></label>
-                <label>SSH 端口<input name="port" type="number" min="1" max="65535" required value="22"></label>
-                <label>从机服务用户 UID<input name="uid" type="number" min="1" required placeholder="从机 id -u"></label>
-                <label>活跃安全运行环境上限<input name="max_agents" type="number" min="1" max="1000000" required></label>
-                <label>数据目录<input name="data_root" placeholder="留空沿用主机路径"></label>
-              </div>
-              <footer><button>检查并登记</button><button type="reset" class="secondary">取消</button></footer>
-            </form>
-          </details>
-          <p>移除前请先暂停分配并应用，确保没有任何关联用户或托管的安全运行环境。移除仅修改清单，不清理磁盘。</p>
         </section>
         <section id="inventory" hidden>
           <h1>服务器主机 - 主节点（Master）主机信息</h1>

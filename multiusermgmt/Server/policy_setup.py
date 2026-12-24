@@ -1,19 +1,19 @@
-"""Publish the first platform policy or validate an existing publication."""
+"""Initialize the platform policy, maintain its model catalog or verify publication."""
 
 import argparse
-import getpass
 from contextlib import closing
 import sys
-import warnings
 from uuid import uuid4
 
 import psycopg
+from cryptography import x509
 from psycopg.rows import dict_row
 from pydantic import ValidationError
 
 from agent_runtime import MANAGED_DIR, PodmanRuntime
 from config import load_settings
-from policy import Policy, read_policy, save_policy, sync_hosts
+from masked_input import masked_input
+from policy import CatalogEntry, Policy, read_policy, relay_certificate, save_policy, sync_hosts
 from secretbox import SecretBox
 
 
@@ -44,31 +44,66 @@ def number(label: str, default: int | float | None, low: int | float, high: int 
         print(f"    取值范围：{bounds}")
 
 
-def token() -> str:
-    # Never let getpass fall back to visible stdin.
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        while True:
-            value = getpass.getpass("    API 密钥（用于上游认证，仅加密存入数据库，不回显）：").strip()
-            if value:
-                return value
-            print("    密钥不能为空。")
+def token(keep: bool = False) -> str | None:
+    hint = "回车保留原密钥" if keep else "新增模型或更换地址时必填"
+    while True:
+        value = masked_input(f"    API 密钥（{hint}，加密存储，以 * 显示）：").strip()
+        if value or keep:
+            return value or None
+        print("    密钥不能为空。")
 
 
-def prompt_model() -> dict:
+def prompt_model(existing: CatalogEntry | None = None) -> dict:
+    name = ask("显示名称（用户选模型时看到的名称）", existing.name if existing else "通义千问")
+    version = ask("版本（帮助用户区分同名模型）", existing.version if existing else "Qwen4-Max")
+    model = ask("上游模型 ID（须与供应商一致）", existing.model if existing else "qwen4-max")
+    url = ask("API 地址（OpenAI 格式，如 https://api.example.com/v1，自动追加 /chat/completions）",
+              existing.base_url if existing else None).rstrip("/")
     return {
-        "id": uuid4(),
-        "name": ask("显示名称（用户选模型时看到的名称）", "通义千问"),
-        "version": ask("版本（帮助用户区分同名模型）", "Qwen4-Max"),
-        "model": ask("上游模型 ID（请求中的 model，须与供应商一致）", "qwen4-max"),
-        "base_url": ask("API 地址（OpenAI格式）（如 https://api.example.com/v1，自动追加 /chat/completions）"),
-        "api_token": token(),
-        "enabled": yes("启用模型（启用后用户才可选择）", True),
-        "description": ask("模型说明（帮助用户选择，回车留空）", ""),
-        "supports_vision": yes("支持视觉（允许发送图片）"),
-        "supports_tools": yes("支持工具调用（允许模型操作工具）", True),
-        "supports_reasoning": yes("支持推理（允许使用模型的推理能力）"),
+        "id": existing.id if existing else uuid4(),
+        "name": name, "version": version, "model": model, "base_url": url,
+        "api_token": token(keep=existing is not None and url == existing.base_url),
+        "key_set": existing.key_set if existing else False,
+        "enabled": yes("启用模型（启用后用户才可选择）", existing.enabled if existing else True),
+        "description": ask("模型说明（帮助用户选择）", existing.description if existing else ""),
+        "supports_vision": yes("支持视觉（允许发送图片）", existing.supports_vision if existing else False),
+        "supports_tools": yes("支持工具调用（允许模型操作工具）", existing.supports_tools if existing else True),
+        "supports_reasoning": yes("支持推理（允许使用模型的推理能力）", existing.supports_reasoning if existing else False),
     }
+
+
+def prompt_catalog(current: Policy) -> Policy:
+    print("\n已配置的模型（编号、名称、版本、状态）：")
+    for index, entry in enumerate(current.models, 1):
+        default = "（默认）" if entry.id == current.default_model_id else ""
+        print(f"    {index}. {entry.name}  {entry.version}  {'启用' if entry.enabled else '停用'}{default}")
+    print("请选择操作：\n    0. 保留现有配置，继续初始化（默认）\n    1. 添加模型"
+          "\n    2. 修改已有模型及 API 密钥\n    3. 修改默认模型")
+    action = ask("请输入选项", "0", ("0", "1", "2", "3"))
+    if action == "0":
+        return current
+    data = current.model_dump()
+    if action == "1":
+        data["models"].append(prompt_model())
+    else:
+        choices = tuple(str(i) for i, m in enumerate(current.models, 1) if action == "2" or m.enabled)
+        if not choices:
+            print("没有可选模型，请先添加或启用模型。")
+            return current
+        label = "要修改的模型编号" if action == "2" else "默认模型编号（仅限启用的模型）"
+        index = int(ask(label, choices=choices)) - 1
+        selected = current.models[index]
+        if action == "3":
+            data["default_model_id"] = selected.id
+        else:
+            print("回车保留原值。更换 API 地址时必须输入新密钥。")
+            updated = prompt_model(selected)
+            if selected.id == current.default_model_id and not updated["enabled"]:
+                sys.exit("不能停用当前默认模型，请先修改默认模型。本次修改未保存。")
+            data["models"][index] = updated
+    if not current.default_model_id:
+        data["default_model_id"] = next((m["id"] for m in data["models"] if m["enabled"]), None)
+    return Policy.model_validate(data)
 
 
 def prompt_policy() -> Policy:
@@ -113,8 +148,14 @@ def setup(check: bool) -> None:
         current = read_policy(conn)
         if current["config_version"] != 0:
             current.pop("updated_at", None)
-            Policy.model_validate(current)
-            print("已验证现有模型和运行策略，保留管理端保存的配置。")
+            policy = Policy.model_validate(current)
+            conn.rollback()
+            updated = prompt_catalog(policy) if not check and sys.stdin.isatty() else policy
+            if updated != policy:
+                save_policy(conn, SecretBox(settings.model_config_key), updated)
+                print("已更新模型配置，保留现有运行策略。")
+            else:
+                print("已验证现有模型和运行策略，保留原配置。")
         elif check:
             sys.exit(3)
         else:
@@ -124,8 +165,6 @@ def setup(check: bool) -> None:
             save_policy(conn, SecretBox(settings.model_config_key), prompt_policy())
             print("模型和运行策略已写入数据库。")
     action = "只读校验" if check else "发布并校验"
-    if settings.tls_cert_file:
-        print("    自签名证书仅发布公开证书 relay.crt，供 Hermes 校验中继 HTTPS；不发布私钥。")
     for host in settings.hosts():
         print(f"    {action}全局 config.yaml 和 .env：{host.name}:{settings.data_root(host.name)}/managed"
               f" → 所有用户的安全运行环境 {MANAGED_DIR}（只读）")
@@ -133,6 +172,18 @@ def setup(check: bool) -> None:
         failed = sync_hosts(settings, runtime, check=check)
     if failed:
         sys.exit(f"全局受管配置{action}失败：{'、'.join(failed)}。请检查主机、镜像和数据目录后重新运行 ./init.sh。")
+    public = relay_certificate(settings)
+    if public:
+        cert = x509.load_pem_x509_certificate(public.encode("ascii"))
+        print(f"    Master 已有自签名证书：{settings.tls_cert_file}；TLS 私钥：{settings.tls_key_file}（不下发）。")
+        print(f"    签发者：{cert.issuer.rfc4514_string()}；证书生效时间：{cert.not_valid_before_utc.isoformat()}。")
+        print("    私钥由配置 HTTPS 的一方预先生成，证书不记录实际操作人和私钥生成时间。")
+        print("    本步骤不生成密钥。Master 在发布策略时从证书中提取公开部分，供 Hermes 验证模型中继 HTTPS 身份。")
+        for host in settings.hosts():
+            print(f"  ✓ 已{action} {host.name}:{settings.data_root(host.name)}/managed/relay.crt"
+                  f" → 容器内 {MANAGED_DIR}/relay.crt（只读）")
+    else:
+        print("    未使用自签名中继证书，Hermes 使用系统信任库验证 HTTPS，无需发布 relay.crt。")
 
 
 def main() -> None:
@@ -141,7 +192,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         setup(args.check)
-    except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
+    except (EOFError, KeyboardInterrupt):
         sys.exit("输入中断或终端无法隐藏密钥，已取消设置。")
     except ValidationError as exc:
         # Validation input and exception messages can contain provider keys.

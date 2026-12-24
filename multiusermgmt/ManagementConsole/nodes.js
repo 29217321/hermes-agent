@@ -4,9 +4,8 @@ let nodeRequest = 0;
 
 function resetNodes() {
   ++nodeRequest;
+  $("#refresh-tree").onclick = null;
   for (const id of ["node-tree", "node-detail", "node-list", "node-state"]) $(`#${id}`).replaceChildren();
-  $("#slave").reset();
-  $("#new-slave").open = false;
   $("#activate").disabled = true;
 }
 
@@ -19,6 +18,7 @@ async function loadNodes(panel) {
     $("#node-list").replaceChildren();
     $("#activate").disabled = true;
   } else {
+    $("#refresh-tree").onclick = () => loadNodes("inventory");
     $("#node-tree").replaceChildren();
     inventoryHeading("overview");
   }
@@ -41,11 +41,9 @@ function renderNodes(data) {
     const master = node.name === "local";
     const card = $("#node-card").content.firstElementChild.cloneNode(true);
     const inputs = card.elements;
-    card.querySelector("h2").textContent = master ? "主节点（Master）" : `从节点（Slave） · ${node.name}`;
-    card.querySelector("p").textContent = master ? "显示名称和 IP 地址由系统自动读取。刷新清单可查看最新值。" :
-      `${node.address} · ${data.active.some(h => h.name === node.name) ? "管理服务已加载" : "等待加载"}`;
+    card.querySelector("h2").textContent = master ? "主节点（Master）" : "从节点（Slave）";
+    card.querySelector("p").textContent = master ? "主机名和 IP 地址由系统自动读取。" : "主机名和 IP 地址由从机登记。";
     for (const field of ["display_name", "address"]) {
-      inputs[field].parentElement.hidden = !master;
       inputs[field].value = node[field] || "未获取到";
     }
     inputs.max_agents.value = node.max_agents ?? "";
@@ -54,40 +52,43 @@ function renderNodes(data) {
     card.onsubmit = event => {
       event.preventDefault();
       const body = {draining: inputs.draining.checked, max_agents: inputs.max_agents.valueAsNumber || null};
-      saveNode(`nodes/${node.name}`, "PUT", body);
+      saveNode(node.name, "PUT", body);
     };
-    const remove = card.querySelector(".remove");
-    remove.hidden = master;
-    remove.disabled = data.pending || !node.draining;
-    remove.onclick = async () => {
-      if (await showMessage(`从清单移除 ${node.name}？不会删除从机磁盘文件。`, "确认移除"))
-        saveNode(`nodes/${node.name}`, "DELETE");
-    };
+    if (!master) {
+      const remove = card.querySelector(".remove");
+      remove.hidden = false;
+      remove.onclick = async () => {
+        if (!node.draining) {
+          if (await showMessage(`删除 ${node.display_name} 前，需要先暂停新用户分配。是否勾选暂停并保存此节点的当前设置？应用配置后再点击删除。`, "暂停并保存")) {
+            inputs.draining.checked = true;
+            card.requestSubmit();
+          }
+          return;
+        }
+        if (data.pending) {
+          await showMessage("节点配置尚未生效。请先点击“应用配置并重启服务”，等待服务重新加载后再删除。");
+          $("#activate").focus();
+          return;
+        }
+        if (await showMessage(`从清单删除 ${node.display_name}（${node.address}）？不会删除从机文件。删除后需应用配置。`, "确认删除"))
+          saveNode(node.name, "DELETE");
+      };
+    }
     return card;
   }));
 }
 
-function saveNode(path, method, body) {
+function saveNode(name, method, body) {
   return runChange("正在核对并保存节点…", async () => {
-    const data = await api(path, method, body);
+    const data = await api(`nodes/${name}`, method, body);
     ++nodeRequest;
     renderNodes(data);
-    if (method === "POST") $("#slave").reset();
     statusLine.textContent = data.pending ? "清单已保存，尚未应用。请确认后重启两个用户级服务。" : "清单已保存。";
   });
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   $("#reload-nodes").onclick = () => loadNodes("nodes");
-  $("#refresh-tree").onclick = () => loadNodes("inventory");
-  $("#slave").onreset = () => { $("#new-slave").open = false; };
-  $("#slave").onsubmit = event => {
-    event.preventDefault();
-    const body = Object.fromEntries(new FormData(event.target));
-    for (const field of ["port", "uid", "max_agents"]) body[field] = Number(body[field]);
-    body.data_root = body.data_root.trim() || null;
-    saveNode("nodes", "POST", body);
-  };
   $("#activate").onclick = async () => {
     if (!await showMessage("将应用所有已保存的节点配置并重启用户服务和管理服务。当前 Console 连接会断开，任务可能中断。", "确认应用并重启")) return;
     runChange("正在安排重启…", async () => {
@@ -174,17 +175,18 @@ function renderTree(data) {
       list.replaceChildren(...info.items.map(item => {
         const leaf = nodeElement("button", item.name);
         leaf.title = item.id;
-        leaf.onclick = () => inspectNode(leaf, `${host.name}/${item.id}`, "environment", environmentTables);
+        leaf.onclick = () => inspectNode(leaf, `${host.name}/${item.id}`, "environment",
+          info => environmentTables(info, host, select.onclick));
         return leaf;
       }));
       if (!info.items.length) list.textContent = "暂无安全运行环境";
       return [
         detailTable("主机概览", [
           ["显示名称", select.textContent], ["主机角色", host.name === "local" ? "主节点 · Master" : "从节点 · Slave"],
-          ["连接状态", "在线"], ["IP / 地址", host.address || "未获取到"],
+          ["连接状态", "在线"], ["IP / 地址", info.address || "未获取到"],
           ["主机名", info.hostname], ["Podman 版本", info.podman],
-          ["调度策略", host.draining ? "暂停新用户分配" : "接受新用户"],
-          ["活跃环境 / 上限", `${info.count} / ${host.max_agents ?? "不限"}`],
+          ["调度策略", info.draining ? "暂停新用户分配" : "接受新用户"],
+          ["活跃环境 / 上限", `${info.count} / ${info.max_agents ?? "不限"}`],
         ]),
         detailTable("计算与存储资源", [
           ["CPU", `${info.cpus ?? "—"} 核 · ${info.arch || "—"}`],
@@ -206,7 +208,19 @@ function size(bytes) {
   return bytes == null ? "未报告" : `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 }
 
-function environmentTables(info) {
+function environmentTables(info, host, showHost) {
+  const remove = nodeElement("button", "删除此安全运行环境");
+  remove.type = "button";
+  remove.className = "remove";
+  remove.disabled = !info.can_delete;
+  remove.onclick = async () => {
+    if (!await showMessage(`永久删除 ${host.display_name} 上的 ${info.name}？将停止并删除容器、环境数据库记录及磁盘数据，包括残留的会话和文件。此操作不可撤销。`, "确认永久删除")) return;
+    await runChange("正在核对并删除安全运行环境…", async () => {
+      await api(`nodes/${host.name}/${info.id}`, "DELETE");
+      await showHost();
+      statusLine.textContent = `已删除安全运行环境 ${info.name}。`;
+    });
+  };
   const date = value => value && !value.startsWith("0001") ? new Date(value).toLocaleString() : "—";
   const states = {running: "运行中", paused: "已暂停", exited: "已退出", stopped: "已停止", creating: "创建中", failed: "失败"};
   return [
@@ -222,12 +236,14 @@ function environmentTables(info) {
     info.agents.length ? detailTable("关联智能体",
       info.agents.map(a => [a.name, states[a.status] || a.status, a.owner_name, date(a.created_at)]),
       ["智能体名称", "运行状态", "归属用户", "创建时间"]) :
-      nodeElement("p", "未找到关联智能体。"),
+      nodeElement("p", info.delete_blocked || (info.registered ? "该环境没有关联智能体。" : "未找到数据库环境记录或关联智能体，Podman 容器和磁盘数据仍可能存在。")),
+    remove,
   ];
 }
 
 async function inspectNode(button, path, view, tables) {
   const request = ++nodeRequest;
+  $("#refresh-tree").onclick = () => inspectNode(button, path, view, tables);
   inventoryHeading(view);
   const detail = $("#node-detail");
   $("#node-tree [aria-current]")?.removeAttribute("aria-current");

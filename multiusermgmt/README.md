@@ -59,20 +59,25 @@ cd ~/hermes-mum/multiusermgmt
 ./init.sh             # 安装和配置缺少的部分，然后再检查一遍
 ```
 
-`init.sh` 每次只执行一个命令。`./init.sh --help` 按用途概述各命令的作用和系统影响，详细变更见下表：
+`./init.sh` 等同于 `./init.sh --role master`，`./init.sh --slave` 等同于 `./init.sh --role slave`。仅初始化、检查和两种配额命令接受角色选项，主机维护命令单独运行。两种角色初始化时，若默认目录 `~/.hermes/hermes-agent` 不存在，脚本以当前用户执行 `curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`，再检查源码和依赖环境。已有目录或自定义路径只检查，不覆盖。`--check` 和配额命令不会安装 Hermes。
+
+`init.sh` 每次只执行一个命令。`./init.sh --help` 按 `--role master`、`--role slave`、`--hidden` 分组列出全部参数。`./init.sh --hidden` 或 `./init.sh --help hidden` 单独说明 ManagementConsole 在 Master 上使用的内部参数。`--hidden` 不是部署角色；查看帮助不会修改系统。
 
 | 命令 | 在哪台主机运行 | 作用 | 修改什么 |
 |---|---|---|---|
 | `./init.sh --restart-service NAME` | Master | 只重启并验证指定的 `Multiusermgmt`、`ManagementConsole` 或 `BackendService`（已停止则启动） | 不改写配置或重启其他服务；前置服务使用 sudo。省略名称或名称无效返回 2 |
 | `./init.sh` | Master | 安装和配置 Master 缺少的部分并检查全部项目（包括询问 HTTPS 证书位置，见第 5 节）；写入 `Server/.env` 后依次启动（或重启）Web 服务，并在结尾打印服务监听的地址和端口 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像（缺少时构建）、PostgreSQL 角色/库/表、`Server/.venv`、`Server/.env`、Agent 数据目录、端口 sysctl 与 ufw、证书的读取权限（ACL）与 certbot 续期 hook（`/etc/letsencrypt/renewal-hooks/deploy/50-hermes-mum-tls.sh`）、没有任何续期任务时的 `/etc/cron.d/hermes-mum-certbot-renew`、`hermes-mum.service`、`management-console.service`、`backend-service.service`（前置部署）、`~/.ssh/hermes_nodes` |
-| `./init.sh --role slave --master-key '…' [--data-root DIR]` | 每台 Slave | 准备无 root Podman、基础镜像、数据目录和 Master 的 SSH 访问，打印要在 Master 上执行的 `--add-slave` 命令 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像、数据目录、`/etc/ssh/sshd_config.d/50-hermes-mum.conf`、ufw 的 SSH 规则、`~/.ssh/authorized_keys` |
-| `./init.sh --add-slave NAME URL [--data-root DIR] [--max-agents N]` | Master | 核对 Slave 主机指纹，经 SSH 隧道检查 Slave，加入主机清单 | `~/.ssh/known_hosts`、`Server/hosts.json`、`.env` 的 `AGENT_HOSTS_FILE`，重启服务 |
-| `./init.sh --set-hermes-dir DIR` | Master | 检查 DIR 是完整的 Hermes 安装后，让 Agent 使用它（默认 `~/.hermes/hermes-agent`，装在别处时在 `./init.sh` 之前运行） | `.env` 的 `HERMES_INSTALL_DIR`（`.env` 不存在时先创建），服务运行中时重启 |
+| `./init.sh --slave [--master-ip IPv4] [--data-root DIR]` | 每台 Slave | 准备无 root Podman、基础镜像、数据目录和 SSH，自动在 Master 上执行 `--add-slave` | 从机 `Server/.env`、apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像、数据目录、sshd、ufw、`~/.ssh/authorized_keys`；主机服务用户的 `known_hosts`、节点清单及运行中的服务 |
+| `./init.sh --add-slave IP [--slave-uid UID] [--ssh-port PORT] [--slave-hostname HOSTNAME] [--slave-data-root DIR] [--max-agents N]` | Master | 由从机初始化自动调用，核对指纹并经 SSH 隧道检查 Slave | `~/.ssh/known_hosts`、`Server/hosts.json`、`.env` 的 `AGENT_HOSTS_FILE`，重启服务 |
+| `./init.sh --remove-slave IP` | Master | 按 IPv4 删除已暂停分配且无关联用户和托管环境的从节点 | 只改清单，不删除从机文件。命令行重启运行中的服务，控制台操作需另点应用 |
+| `./init.sh --set-hermes-dir DIR` | Master 或 Slave，各自在本机执行 | 检查并记录本机 Hermes 安装目录。Master 为新环境指定路径，Slave 初始化时使用本机配置检查安装，各机路径和版本须一致 | 本机 `.env` 的 `HERMES_INSTALL_DIR`；Master 路径变更时重启运行中的用户端和管理端，不修改其他机器 |
 | `./init.sh --build-base-image` | Master 或 Slave | 即使镜像已存在也重新构建，然后运行测试容器 | 当前用户的 Podman 镜像；缺少时安装 debootstrap |
 | `./init.sh --enable-loop-quota 50 5 [--role slave]` | 每台主机 | 为全新部署创建 50 GiB ext4 镜像，每用户 5 GiB | 确认后预分配、挂载并更新 fstab，安装隔离服务、更新 `.env` |
-| `./init.sh --enable-quota 5 [--role slave]` | 每台主机 | 使用已有受保护的 ext4 挂载 | 检查项目配额、安装隔离服务、更新 `.env` |
+| `./init.sh --enable-quota 5 [--data-root DIR] [--slave]` | 每台主机 | 使用本机已有受保护的 ext4 挂载 | 检查项目配额、安装隔离服务、更新 `.env` |
 | `./init.sh --check` | Master（默认 `--role master`） | 检查本机及已登记的 Slave，包括 Hermes 版本 | 不应用修复；可能请求 sudo、运行临时测试容器、连接数据库、SMTP 和 Slave |
-| `./init.sh --check --role slave [--data-root DIR]` | Slave | 检查 Podman、数据目录和 SSH；自定义目录需传入安装时的绝对路径。Hermes 由 Master 检查 | 不应用修复；可能请求 sudo、运行临时测试容器 |
+| `./init.sh --check --slave [--data-root DIR]` | Slave | 检查 Master 地址、Podman、本机数据目录和 SSH。Hermes 版本由 Master 检查 | 不应用修复；可能请求 sudo、运行临时测试容器 |
+
+`--slave` 等同于 `--role slave`。从机初始化、两种配额命令和 `--check` 每次都要输入 Master IPv4 地址，或传入 `--master-ip 10.79.17.47`。初始化和配额命令在配置隔离前写入 `Server/.env` 的 `PUBLIC_BASE_URL=https://10.79.17.47/AgentService`（使用实际输入的地址）。`--check` 仅核对，缺失或不一致时报错。配额命令和检查均不登录 Master。
 
 `--check` 汇总及退出码：检查通过（0）、待配置（3）、检查失败（1，优先于待配置）。首次安装前没有 `Server/.env` 时读取示例配置检查存储，跳过依赖实际配置的校验。参数错误返回 2，不进入安装流程。命令和选项不可重复，`--master-key` 与 `--master-key-file` 二选一，`--max-agents` 必须是正整数。
 
@@ -100,11 +105,11 @@ cd ~/hermes-mum/multiusermgmt
 | 权限 | 开头报告当前用户能否使用 sudo，以及哪些步骤需要 root（apt、subuid/subgid、linger、cgroup 委派、端口 sysctl、ufw、PostgreSQL 角色与库）。不能使用 sudo 时照常检查，结尾列出管理员需要执行的步骤 |
 | Agent 数据目录 | 默认 `AGENT_DATA_ROOT=/srv/tanggou-agents/data`（权限 700）。未挂载时不在系统盘创建该目录；首次 `--check` 提示独立存储配置命令 |
 | HTTPS 证书 | 优先使用 `.env` 指定的路径，否则识别 BackendService 的证书和私钥，最后使用 Let's Encrypt 默认路径。支持 PEM 编码的 `.crt`、`.pem`（输入 `off` 关闭 HTTPS）。检查有效期和密钥匹配，配置读取权限；仅对 Certbot 证书配置续期。默认访问地址使用证书中的域名或 IP，详见第 5 节 |
-| 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（不回显，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
-| 端口与防火墙 | 用户端（默认 8080；`TLS_MODE=acme` 时为 443 和 80）和管理端（8443）分别检查本机监听进程，不代表防火墙放行或外网可达。入站防火墙（UFW）单独检查规则。在 BackendService 之后（`HOST=127.0.0.1`）时，询问后把 ufw 设为只放行 SSH（端口取自 sshd 和当前 SSH 连接）、80 和 443，拒绝其他入站连接，并删除放行 8080 的旧规则；直接对外提供时，ufw 已启用则放行服务端口（`ufw allow <端口>/tcp`）。云平台的安全组需另行设置 |
+| 注册邮件（SMTP） | 询问发送注册验证码的邮箱：服务器（默认 `smtpdm.aliyun.com`）、端口（默认 465，SSL；587 为 STARTTLS）、用户（默认 `root@cloudtools.ltd`）、密码（以 `*` 显示，回车保留已保存的密码）和发件人（默认与用户相同），并实际登录一次验证（输入 `off` 则不发邮件，验证码只写入服务日志）。`SMTP_STARTTLS`、`VERIFICATION_CODE_TTL_MINUTES`、`VERIFICATION_RESEND_SECONDS` 使用默认值 `true`、`15`、`60` 直接写入 `.env`。密码只保存在 `Server/.env`（权限 600） |
+| 端口与防火墙 | Master 默认只允许 SSH（通常 22/tcp）、80/tcp 和 443/tcp。用户端和管理端应监听回环地址，由 BackendService 转发；脚本不再自动放行额外的直连端口。两种角色均检查 sshd、当前 SSH 会话端口、非回环 TCP/UDP 监听及 UFW 入站规则。发现额外监听会提醒管理员核对进程，不停止服务。Master 上额外放行规则只提醒，不删除。云安全组、其他防火墙及实际外部可达性需另行核实 |
 | 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和密码（留空则随机生成），创建或更新角色和库，执行 `sql/01_schema.sql` 并检查全部表。已有数据库可选择保留；仅在确认清空并沿用库名时删除库中所有数据及本机智能体容器 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
-| HTTPS 端口 | 仅当服务端口低于 1024 时（如 `TLS_MODE=acme` 的 80/443），允许普通用户绑定 |
+| 用户端 TCP 端口 | 分别显示配置的协议、监听 IP 和端口、当前实际监听地址及服务归属。仅当端口低于系统的 `net.ipv4.ip_unprivileged_port_start` 时才需要降低全机普通用户的端口限制。前置服务的 HTTPS 443 与用户端内部端口分开检查 |
 | 服务 | 分别检查用户级 `hermes-mum.service`、`management-console.service` 和系统级 `backend-service.service` 的配置、开机启动、运行状态和健康接口。普通安装配置并依次启动或重启服务；使用前置代理时还检查 `/AgentService/api/health` 和 `/ManagementConsole/api/health` |
 | Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；已有 Slave 时，用与 `--add-slave` 相同的方式重新检查每台主机（`hosts.py --probe-hosts`：无 root Podman、基础镜像、数据目录、Hermes 能否启动，以及版本是否与 Master 相同）；`--role slave` 与 `--add-slave` 见第 7 节 |
 
@@ -112,7 +117,11 @@ cd ~/hermes-mum/multiusermgmt
 
 ### 管理控制台
 
-首次交互运行 `./init.sh` 时，先在用户端阶段添加 OpenAI 兼容模型、选择默认模型并初始化容器和全局策略，之后在管理端阶段为 `Admin` 设置 10–256 个字符的初始密码。密钥和密码不回显，数据库仅保存带随机盐的密码哈希。再次运行保留现有发布及账号；`--check` 只检查，不创建账号或发布。微信和 QQ 按需手动配置。
+首次交互运行 `./init.sh` 时，先在用户端阶段添加 OpenAI 兼容模型、选择默认模型并初始化容器和全局策略，之后在管理端阶段为 `Admin` 设置 10–256 个字符的初始密码。模型 API 密钥和两次 Admin 密码输入均以 `*` 显示，数据库仅保存带随机盐的管理员密码哈希。微信和 QQ 按需手动配置。
+
+Master 已有配置时，再次交互运行 `./init.sh` 或 `./init.sh --role master` 会列出模型和默认项。选择 `0`（直接回车）保留配置，`1` 添加模型，`2` 修改已有模型及 API 密钥，`3` 从启用的模型中选择默认模型。修改时回车保留原值，更换 API 地址必须输入新密钥。操作不改变原有模型的内部 ID、运行策略或管理员账号。保存后继续发布受管配置。非交互运行保留现有配置；`--check` 不显示菜单，只检查，不创建账号或发布。
+
+Master 初始化时，`init.sh` 在 `MODEL_CONFIG_KEY` 未配置时生成 32 字节安全随机数，经 URL 安全 Base64 编码后保存到 Master 的 `Server/.env`，无需管理员输入。它是 AES-256-GCM 主密钥，用于加解密模型 API 密钥和连接器凭据，不是 TLS 私钥或智能体 Token。请单独安全备份，重新生成不能恢复旧密文。`relay.crt` 则是发布策略时从 Master 已有的自签名 HTTPS 证书中提取的公开证书，存放在各节点 `<数据目录>/managed/relay.crt`，只读挂载至容器 `/etc/hermes/managed/relay.crt`。初始化脚本不生成这对 TLS 密钥，也不发布私钥。
 
 用户端和管理端分别运行在独立进程中，共用 `Server/.env` 和 PostgreSQL，各自维护连接池。只有用户端启动终端管理和容器后台任务。管理端仅监听 `http://127.0.0.1:8443`，不在防火墙开放。访问 `https://<域名或 IP>/ManagementConsole/` 时，由 BackendService 终止 TLS、去除前缀并转发，域名与 `PUBLIC_BASE_URL` 同源。
 
@@ -140,7 +149,9 @@ cd ~/hermes-mum/multiusermgmt
 
 “智能体全局配置”设置默认时区、审批、轮数上限、禁用工具集和 Skills。默认时区从管理服务的 IANA 时区库中选择，常用时区置顶，其余按地区分组。北京时间请选择 `Asia/Shanghai`。安全运行环境内 `/etc/hermes/managed` 是受平台管理的只读挂载，`config.yaml` 固定自定义模型提供商、平台转发地址、审批、终端后端等；`.env` 只记录可用模型别名及版本，不下发真实上游密钥。用户可缩小任务轮数、额外禁用工具；这两项由服务端合并进 Profile，属于 API 和同步约束，不是文件系统强制限制。
 
-管理页在每个已加载节点的无网络临时环境中创建标准 Profile，先用 `hermes tools list --platform cli` 记录默认状态，再仅在临时 Profile 中启用 `kanban`，用 `hermes skills list` 一并发现 `devops` 下的 `sdlc-review` 等条件技能。结果合并后缓存 60 秒。显示欢迎页英文名，例如 `browser-use` 保存为 Hermes 配置键 `browser`。另列出启用连接后才安装的 `tanggou-connectors`。不读取用户私有技能。Console 横幅会根据当前 Profile、依赖和可用空间筛选或截短清单。勾选 `skills` 禁用整个工具集；单项禁用通过 `hermes config set skills.disabled` 同步到各 Profile（Hermes 技能发现读取原始 Profile，不读取受管覆盖层）。`hermes-agent` 为必需技能。保存后请启动新的 Hermes 进程查看效果，现有会话不强制中断。
+管理页在各节点的断网临时容器中创建标准 Profile，通过 `hermes gateway attach --start --json` 连接容器内的临时网关，读取 `session.create` 返回的工具及不可用工具分组，与 CLI 欢迎页使用同一数据源。按组汇总各节点成员、去重排序，不截短。`browser-use` 保存为配置键 `browser`；`other` 是未归类工具，仅展示。实际会话会受 Profile 和依赖影响。
+
+工具查询后仅在临时 Profile 中启用 `kanban`，用 `hermes skills list` 一并发现 `devops` 下的 `sdlc-review` 等条件技能。结果合并后缓存 60 秒。另列出启用连接后才安装的 `tanggou-connectors`。不读取用户私有技能。勾选 `skills` 禁用整个工具集；单项禁用通过 `hermes config set skills.disabled` 同步到各 Profile（Hermes 技能发现读取原始 Profile，不读取受管覆盖层）。`hermes-agent` 为必需技能。保存后请启动新的 Hermes 进程查看效果，现有会话不强制中断。
 
 PostgreSQL 中的版本化策略是唯一配置来源。`./init.sh` 在第 2 阶段把这两个文件发布到每台主机的 `<AGENT_DATA_ROOT>/managed/`，无需先创建用户。重复初始化保留已保存策略并重新生成文件；`--check` 用只读挂载核对文件内容，不写配置。添加从机时先发布当前策略，成功后才登记主机。无需写入宿主机的 `/etc/hermes`。
 
@@ -213,7 +224,7 @@ sudo systemctl daemon-reload
 
 **配置来源和权限边界：** `Server/.env` 用于平台服务，不挂载到用户容器。`user_containers.data_dir` 是实际 Podman 主机上的目录，整个目录挂载至 `/opt/data/`。其 `config.yaml` 属于默认 profile，平台在这里开启 `gateway.multiplex_profiles`；根 `.env` 可不存在。这不是所有智能体自动继承的模型模板。独立的 `auth.json` 用于认证，部分认证方式可能回退到根认证。不要在根目录配置上游账号。
 
-第一个和后续智能体均新建独立 profile（`--no-credentials`，不克隆），路径为 `/opt/data/profiles/agent-<ID 前 12 位>/`。平台合并 `platform_defaults`、`agents.selected_model_id` 和 `agent_settings`，写入该 profile 的 `config.yaml`（行为及模型别名）、`.env`（受限转发凭据）和 `SOUL.md`（身份）。`agent_connectors` 单独同步到 `connectors.json`，不计入模型配置同步状态。
+第一个和后续智能体均新建独立 profile（`--no-credentials`，不克隆），路径为 `/opt/data/profiles/agent-<ID 前 12 位>/`。平台合并 `platform_defaults`、`agents.selected_model_id` 和 `agent_settings`，写入该 profile 的 `config.yaml`（行为及模型别名）和 `SOUL.md`（身份）。短期中继凭据由受管 `key_cmd` 从容器只读挂载读取，不写入 Profile。`agent_connectors` 单独同步到 `connectors.json`，不计入模型配置同步状态。
 
 1. 网页原生 Console 将有输入权的窗口发送的内容直接交给 Hermes CLI，不过滤 `/` 命令或 `!` 模式。容器内的 Profile `config.yaml` 可由具备写权限的进程修改；禁用默认编辑器不等于文件只读。直接修改不会回写平台数据库。
 2. 网页配置 API 限制可修改的参数。Hermes 文件工具禁止写入 `.env`，但 `config.yaml` 不在同一写入禁止列表中。
@@ -285,11 +296,12 @@ AGENT_BASE_IMAGE=localhost/hermes-agent-base:24.04
         └── containers/
             └── <容器 ID>/                          用户容器（user_containers.id）的目录（700）
                 ├── container.json                  清单：用户 ID、容器记录 ID、主机、容器名、创建时间
+                ├── relay/                          → 容器内 /etc/tanggou-relay（只读，每个 Profile 一个短期凭据文件）
                 └── hermes-home/                    → 容器内 /opt/data = HERMES_HOME 和 HOME
                     ├── config.yaml                 容器级配置（gateway.multiplex_profiles: true）
                     ├── profiles/
                     │   └── agent-<Agent ID 前 12 位>/   一个 Agent 一个 profile
-                    │       ├── config.yaml、.env    这个 Agent 的 Hermes 配置（含模型配置与 Token）
+                    │       ├── config.yaml、.env    这个 Agent 的 Hermes 配置（不含平台中继 Token）
                     │       ├── SOUL.md、state.db    身份设定；会话与消息
                     │       ├── sessions/ memories/ skills/ cron/ logs/ …
                     │       └── gateway.parked      仅在 Agent 暂停时存在：网关不服务这个 profile
@@ -339,11 +351,23 @@ sudo repquota -P /srv/tanggou-agents
 
 #### 方式 B：直接使用现有 ext4 分区
 
+首次运行 `./init.sh --enable-quota` 时，如果没有传 `--data-root` 且没有保存独立数据目录，脚本列出本机**已挂载**的 ext4 文件系统、设备、挂载点、总量、可用容量和状态。根分区、回环存储、非独立挂载以及缺少 `rw,noexec,nosuid,nodev` 的分区不可选。没有合适的分区时停止，不会自动格式化或改用系统盘。
+
+即使只有一个候选也需要输入编号。选择后填写单层目录名（默认 `tanggou-agents`），未指定额度时再确认每用户 GiB 数。核对设备、挂载点、目录和额度，输入 `ENABLE` 后才继续；如需修改 fstab 会再次确认。通过挂载和配额检查后才创建缺失的目录。已有配置或明确指定 `--data-root` 时，直接检查该目录，不进入选择流程。
+
 ```bash
-./init.sh --enable-quota 5
+# Master 上
+./init.sh --enable-quota 5 --data-root /mnt/master/data
+./init.sh --data-root /mnt/master/data
+
+# Slave 上（两个目录不必相同）
+./init.sh --enable-quota 5 --slave --data-root /mnt/slave/data
+./init.sh --slave --data-root /mnt/slave/data
 ```
 
-此方式保留原 `AGENT_DATA_ROOT`，要求独立的 `noexec,nosuid,nodev` 挂载，不接受系统根分区。首次省略数字时用 5 GiB，之后省略沿用已设置的大小。
+`--data-root` 始终指定执行命令的机器上的绝对目录。初始化或 `--enable-quota` 成功后保存为本机 `Server/.env` 的 `AGENT_DATA_ROOT`，以后可省略。`--check --data-root DIR` 只核对，不写入。已有用户数据时拒绝直接切换目录。回环镜像的 `--enable-loop-quota` 使用固定目录，不接受该参数。自动登记时，Slave 路径通过 `--slave-data-root` 传给 Master，仅写入该节点的清单项。
+
+使用已有分区时，目录须归本机服务用户所有，要求独立的 `noexec,nosuid,nodev` 挂载，不接受系统根分区。首次省略数字时用 5 GiB，之后省略沿用已设置的大小。
 
 1. 脚本用 `findmnt` 确认数据目录所在的 ext4 设备、挂载点和选项，安装 `quota`、`nftables`、`e2fsprogs`。`rw,relatime` 没有显示 `prjquota`，不能据此认定已限额。
 2. 缺 `project`、`quota` 特性或项目配额 inode 时会停下，打印维护提示。若是系统根分区，先备份并确认可用救援控制台，在维护窗口从救援系统启动，重新核实设备和卸载状态，按提示离线检查、启用特性。**不要在已挂载的根分区执行这些维护命令**。正常启动后重新运行上面的命令。
@@ -353,11 +377,13 @@ sudo repquota -P /srv/tanggou-agents
 
 主机和从机分别安装隔离组件。`--enable-loop-quota` 完成回环挂载后、`--enable-quota` 确认独立 ext4 挂载和配额生效后，都会调用 `install_quota`。普通初始化在存储就绪但隔离未就绪时也会安装；检查通过时沿用现有服务。`--check` 不安装、不重启。
 
-安装器通过 sudo 将 `Server/isolation.py` 安装到 `/usr/local/libexec/tanggou-isolation.py`，调用 `Server/quota_setup.py policy` 生成 `/etc/tanggou-quota.json`（目录、inode、UID、配额）和 `/etc/systemd/system/` 下的 `tanggou-isolation.socket`、`tanggou-isolation.service`，再启用并重启这两个系统单元。隔离服务以 root 身份运行，通过仅服务用户可访问的 Unix socket 验证配置。Web 服务不需要 sudo。`/var/lib/tanggou-projects/` 持久保存用户和项目号的对应关系，应随数据备份。
+`--enable-quota 5` 只指定已有 ext4 分区上的每用户额度；`--enable-loop-quota 50 5` 依次指定镜像总量和每用户额度（GiB）。两者均在挂载和配额检查通过后，通过 sudo 将 `Server/isolation.py` 安装到 `/usr/local/libexec/tanggou-isolation.py`，调用 `Server/quota_setup.py policy` 生成 `/etc/tanggou-quota.json` 和 `/etc/systemd/system/` 下的 `tanggou-isolation.socket`、`tanggou-isolation.service`，再启用并重启这两个系统单元。
+
+systemd 以 `User=root` 常驻运行 `/usr/bin/python3 -I /usr/local/libexec/tanggou-isolation.py serve`，开机自启，失败后 3 秒重启。隔离服务不监听 TCP，通过 `/run/tanggou-isolation.sock`（服务用户所有，0600）接收请求。安装器核对主进程有效 UID 为 0，并通过套接字验证配额策略。Web 服务无需 root。`/var/lib/tanggou-projects/` 持久保存用户和项目号的对应关系，应随数据备份。
 
 创建本机容器前，服务提交用户 UUID，由 root 安装的助手为新空目录设置项目硬限额和继承标志，并复核内核报告的容量；失败则拒绝创建。重复使用同一项目号，改额度后在下次 `ensure_container` 时应用，不批量更新运行中的用户。**不接管已有非空数据目录**。用全新测试账号创建智能体后，可检查 `df -h "<AGENT_DATA_ROOT>/users/<用户UUID>"` 及 `sudo repquota -P <挂载点>`。使用 loop 镜像时分别替换为 `/srv/tanggou-agents/data` 和 `/srv/tanggou-agents`。
 
-**网络隔离自动生效。** 网页终端要求宿主机安装模式、rootless Podman、keep-id、只读根文件系统、slirp4netns 和统一 cgroup v2。隔离服务核对进程身份、权限、资源上限、数据挂载和配额，在容器网络命名空间应用 nftables，限制内网及元数据地址。每容器上下行各 10 Mbps（超速丢包，回环除外）是 `Server/isolation.py` 的固定规则，不读取 `.env`。内网中继例外由安装器写入 root 管理的 `/etc/tanggou-quota.json`，容器不能通过隔离套接字修改。域名不自动解析为内网例外，`10.0.2.0/24` 为 slirp 保留。从机须在初始化前配置与主机一致的 `PUBLIC_BASE_URL`。网关等待与本次启动和网络命名空间匹配的就绪标记。创建、恢复和重启时自动检查，隔离服务定期复核；验证失败时拒绝终端连接。
+**网络隔离自动生效。** 网页终端要求宿主机安装模式、rootless Podman、keep-id、只读根文件系统、slirp4netns 和统一 cgroup v2。隔离服务核对进程身份、权限、资源上限、数据挂载和配额，在容器网络命名空间应用 nftables，限制内网及元数据地址。每容器上下行各 10 Mbps（超速丢包，回环除外）是 `Server/isolation.py` 的固定规则，不读取 `.env`。内网中继例外由安装器写入 root 管理的 `/etc/tanggou-quota.json`，容器不能通过隔离套接字修改。域名不自动解析为内网例外，`10.0.2.0/24` 为 slirp 保留。从机安装器根据输入的 Master IP 设置 `PUBLIC_BASE_URL`。网关等待与本次启动和网络命名空间匹配的就绪标记。创建、恢复和重启时自动检查，隔离服务定期复核；验证失败时拒绝终端连接。
 
 ```bash
 systemctl status tanggou-isolation.socket tanggou-isolation.service --no-pager
@@ -378,7 +404,7 @@ cp .env.example .env    # 至少填写 DATABASE_URL、JWT_SECRET、MODEL_CONFIG_
 .venv/bin/python server.py
 ```
 
-`JWT_SECRET` 可以用 `python3 -c 'import secrets; print(secrets.token_urlsafe(48))'` 生成。`MODEL_CONFIG_KEY` 用于加密 Agent 的模型访问 Token，用 `python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'` 生成。**这个密钥要妥善备份且不能更换**：换掉后，已保存的 Token 都无法解密，用户需要重新填写。`PODMAN_URL` 默认指向当前用户的 Podman socket（`unix:///run/user/<uid>/podman/podman.sock`），无需配置。不配置 SMTP 时，注册验证码会写入服务日志，只适合开发环境。
+`JWT_SECRET` 可以用 `python3 -c 'import secrets; print(secrets.token_urlsafe(48))'` 生成。`MODEL_CONFIG_KEY` 用于加密模型供应商和连接器凭据，用 `python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'` 生成。**这个密钥要妥善备份且不能更换**：换掉后，已保存的密文无法解密。`PODMAN_URL` 默认指向当前用户的 Podman socket（`unix:///run/user/<uid>/podman/podman.sock`），无需配置。不配置 SMTP 时，注册验证码会写入服务日志，只适合开发环境。
 
 本项目支持 Hermes 相同的 Python 版本范围（3.11–3.14），已在 Python 3.12 上运行测试。
 
@@ -485,45 +511,60 @@ HOST=127.0.0.1  # 只监听本机：外部只能经 BackendService 的 443 访�
 | 运行什么 | Web 服务（`server.py`）、PostgreSQL，并作为主机 `local` 运行 Agent | 只运行 Agent 容器 |
 | 需要 `server.py` 吗 | 需要，只有这一份 | **不需要**，也没有单独的 Slave 模式 |
 | 对外提供 | 网页与 API（8080 或 443/80） | 只有 SSH，供 Master 连入 |
-| 准备方式 | `./init.sh` | `./init.sh --role slave --master-key '…'` |
+| 准备方式 | `./init.sh` | `./init.sh --slave` |
 
 **Slave 不运行 Web 后端。** Master 通过同一条 SSH 隧道转发两个 Unix socket：无 root Podman API 和 `/run/tanggou-isolation.sock`。后者由节点本机的系统服务处理，不新增公网端口。加入时检查该节点的数据根目录及额度与 Master 配置是否匹配。
+
+**长期保留的是授权，不是连接。** Master 服务用户保管 `~/.ssh/hermes_nodes` 私钥，并在 `known_hosts` 中记录从机主机密钥。Slave 同名用户的 `~/.ssh/authorized_keys` 保存对应公钥及仅允许转发的限制。登记时的连接关闭或机器重启后，这些文件仍然有效。删除节点只修改清单，不撤销这份公钥授权；退役时需另行在从机撤销对应授权。
+
+ManagementConsole 和 Multiusermgmt 各自按节点建立并复用 SSH 隧道，不共享登记进程的连接。访问时若 SSH 子进程已退出或本地转发套接字缺失，服务会重新建立隧道。连接使用非交互密钥认证并严格核对从机主机密钥；授权失效或指纹不匹配时报告连接失败，不回退到密码登录。
 
 **SSH 隧道是什么时候建立的：** 不是 `init.sh` 建立的。`init.sh` 只准备好两端：Slave 上的 `podman.socket`、Master 的公钥（只允许端口转发），以及 Master 的 `known_hosts` 和 `hosts.json`。隧道由**运行中的后端**按需建立：第一次访问某台 Slave 时（服务启动后第一次健康检查就会触发），`agent_runtime.SshTunnel` 启动 `ssh -N -L <本地 socket>:<Slave 的 podman.sock> 用户@Slave`。本地 socket 位于 `$TMPDIR/hermes-mum-<uid>/<主机名>.sock`（目录权限 700）。每台 Slave 一个长期运行的 `ssh` 进程，断开后在下一次访问时自动重连；服务停止时关闭。
 
 **主机信息记录在哪里：** 主机清单在 `AGENT_HOSTS_FILE`（默认 `Server/hosts.json`）中，服务启动时加载；数据库在 `user_containers.host` 中记录每位用户的节点。`placement.watch_hosts` 每 30 秒检查 Podman 连通性；分配时跳过不可达、已移除、暂停分配或已满的节点。`python hosts.py` 查看状态，`python hosts.py --probe-hosts` 完整检查各节点和 Hermes 版本。
 
-**管理控制台 → 服务器运行主机配置：** 主节点（Master）的显示名称和 IP 地址从系统主机名和 `hostname -I` 实时读取，不写入清单。只可修改活跃安全运行环境上限和暂停新用户分配开关，内部标识仍为 `local`。从节点名称请填写 Hostname。按下文准备 Slave 和 SSH 信任后在网页登记，网页不接收密码或私钥。首次添加从机时，未设上限的 Master 按内存估算容量。网页通过 `init.sh --configure-node`、`--add-slave`、`--remove-slave` 配合 `--defer-restart` 保存；非交互模式拒绝未知的 SSH 主机指纹。保存后请先确认应用，再发布模型或全局策略。应用通过用户级 systemd 重启 `hermes-mum.service` 和 `management-console.service`，会断开 Console；页面通过管理进程实例和 PostgreSQL 用户服务连接的配置标记核对加载结果。移除前必须先暂停分配、应用、确认没有用户记录（含暂停用户）和托管环境。移除只改清单，不删除从机文件。
+**管理控制台 → 服务器运行主机配置：** 主节点的主机名和 IP 由系统读取，内部标识为 `local`。从节点显示登记时的短主机名和 IP。网页不提供新增入口，只能调整各节点的活跃安全运行环境上限、暂停新用户分配，以及删除从节点。首次添加从机时，未设上限的 Master 按内存估算容量。
+
+点击“删除从节点”时，尚未暂停的节点可先确认“暂停并保存”，配置待应用时会提示先应用。暂停生效后再次点击删除并确认，Master 执行 `./init.sh --remove-slave IP --defer-restart`，仅在没有关联用户记录（含暂停用户）和托管环境时移出清单，不删除从机文件。保存调度设置和删除后均须点击“应用配置并重启服务”，重启 `hermes-mum.service` 和 `management-console.service`，会断开 Console。页面通过管理进程实例和 PostgreSQL 用户服务连接的配置标记核对加载结果。
 
 **服务器主机及智能体：** 进入页面只展示主节点（Master）主机信息。点选主机后，标题区分主机（Master）和从机（Slave）。展开主机，按 Podman 名称选择安全运行环境。“部署的安全运行环境及智能体”依次显示环境详情（含完整 Podman ID）、目录挂载和关联智能体。关联智能体表展示智能体名称、运行状态、归属用户及该智能体的创建时间（浏览器本地时间）。磁盘数字是 Podman 存储所在分区，不等同于用户数据盘。最近活动取环境和智能体记录的最近更新时间，包含成功的 Console 输入和附件提交（每个连接最多每 15 秒记录一次），不是精确的最后按键时间或后台任务心跳。
 
+“刷新运行信息”只刷新当前主机或环境，保留树的展开状态。主机下列出 Podman 返回的全部平台托管容器（含已停止的容器），不扫描数据目录；关联智能体来自数据库。因此删库后残留的容器仍会显示，单独残留的磁盘目录不会显示。管理员可在详情底部确认“删除此安全运行环境”。平台在用户锁内复核所有状态的智能体和部署记录；没有环境记录时仍须核对托管标签、完整容器 ID、名称和数据挂载。身份冲突或用户还有智能体时禁止删除。确认后将永久删除容器、该环境的专属目录（含历史文件及中继凭据）和对应的 `user_containers` 记录，保留用户和账单。清理失败时请核查节点后再试。
+
 **隔离服务：** 普通服务用户执行 `init.sh`，安装系统组件时由脚本按需调用 sudo。系统级 `tanggou-isolation.service` 通过仅服务用户可访问的 Unix 套接字接收受限请求，按 root 策略实施 ext4 用户项目配额和网络限制，核验 Podman 设置的 CPU、内存和进程上限。管理页更改资源或附件限制无需重启它；已有安全运行环境单独部署资源。主机配额、数据目录和内网中继由安装器管理，不是附件限额。
 
-**没有自动扩容：** 加入主机是运维操作，按下面三步进行；加入之后，新 Agent 自动分配到负载最低的可用主机。
+**没有自动扩容：** 加入主机是运维操作，登记之后，新 Agent 自动分配到负载最低的可用主机。
 
 **加入一台 Slave（以 `node-2`、地址 10.0.0.12 为例）：**
 
-1. **Master 上**运行一次 `./init.sh`。它会生成 Master 连接 Slave 用的密钥 `~/.ssh/hermes_nodes`，并在最后打印第 2 步要用的完整命令（包含公钥）。
+1. **Master 上**以服务用户在 `~/multiusermgmt` 运行一次 `./init.sh`，生成 `~/.ssh/hermes_nodes`。自动登记要求 Master 已允许 root 通过 SSH 密码登录；脚本不会修改这项策略。若不允许，使用下方手动方式。
 2. **Slave 上**（全新的 Ubuntu 24.04，用户名与 Master 相同，例如 zhengc；宿主机安装模式下，把 Hermes 装在**相同路径**、**相同版本**）：
 
    ```bash
    git clone -b multiusermgmt https://github.com/29217321/hermes-agent.git ~/hermes-mum
    cd ~/hermes-mum/multiusermgmt
-   ./init.sh --role slave --master-key 'ssh-ed25519 AAAA… hermes-mum@master'
+   ./init.sh --slave
    ```
 
    脚本完成以下工作：
    - 安装 Podman 及无 root 所需组件，配置 subuid/subgid、linger 和 cgroup 委派，启用 `podman.socket` 和 `podman-restart.service`，并用与 Agent 相同的选项运行一个测试容器。
    - 检查独立挂载上的数据根目录 `/srv/tanggou-agents/data`（700）。
-   - 确认 sshd 已运行，且允许该用户转发 Unix socket（必要时写入 `/etc/ssh/sshd_config.d/50-hermes-mum.conf`）；ufw 已启用时放行 SSH 端口。
+   - 确认 sshd 已运行，且允许该用户转发 Unix socket（必要时写入 `/etc/ssh/sshd_config.d/50-hermes-mum.conf`）。Slave 仅需 SSH 入站，Master 经 SSH 转发 Podman 和隔离服务的 Unix 套接字，不开放 Podman TCP 端口。保留管理员 SSH 访问，不新增来源限制。
+   - 两端安装 UFW，未启用或缺少必要规则时，交互确认后先放行管理端口，再设置默认拒绝入站并启用 UFW，不改变出站策略。请先核对已有的拒绝规则、来源限制和备用管理入口；未启用时已有规则也会随之生效。Slave 额外的入站允许或限流规则逐条列出，确认另一个 SSH 会话能连接后输入 `DELETE` 才删除，回车保留。不会重置规则集或删除出站、转发规则。`--check` 只检查，不启用或修改 UFW。
    - 把 Master 的公钥写入 `~/.ssh/authorized_keys`，前面加上 `restrict,port-forwarding,command="/bin/false"`：这把钥匙只能转发，不能登录 shell，也不能执行命令。
 
-   结束时，脚本打印本机的主机指纹和第 3 步的命令。Slave 上不安装 PostgreSQL，也不运行 Web 服务。
-3. **Master 上**运行 Slave 打印的命令：
+   输入 Master IP，待从机检查通过后确认管理员用户名 `root`。首次连接请通过可信渠道核对 Master 指纹，再在 SSH 提示中输入密码。脚本不保存密码。Master 上由与 Slave 同名的服务用户读取公钥、核对从机 Ed25519 指纹并写入自己的 `~/.ssh/known_hosts`。已信任的密钥不符时停止，不自动替换。脚本使用从机主机名及到 Master 的路由源地址执行 `--add-slave`，重启运行中的用户端和管理端。无需在网页再次添加。Slave 上不安装 PostgreSQL，也不运行 Web 服务。
+
+   这不是双向免密登录。Slave 复用本次密码认证的 SSH 连接在 Master 上完成登记，结束时关闭连接，不向 Master 安装 Slave 的登录公钥。日常由 Master 使用自己的私钥向 Slave 建立 SSH 转发，访问 Podman 套接字；该授权不允许交互式 Shell。`--add-slave` 是登记步骤，不负责初始化从机，自动加入成功后不需再次执行。
+
+   `--slave` 输出中，Master 远程输出开始和结束之间是主机服务用户执行 `./init.sh --add-slave ...` 的结果。该命令不需要 sudo，也不检查 sudo 授权。Master 通过 `Server/hosts.py` 验证并登记从机，然后用 `systemctl --user restart` 重启已运行的用户端和管理端。SSH 不分配远程终端；成功标记在 Slave 终端显示绿色，重定向到文件时不带颜色。
+3. **仅手动登记时**：从机改用 `./init.sh --role slave --master-key 'ssh-ed25519 AAAA… hermes-mum@master'`（或 `--master-key-file FILE`），不登录 Master。然后在 Master 上执行 Slave 打印的命令：
 
    ```bash
-   ./init.sh --add-slave node-2 ssh://zhengc@10.0.0.12/run/user/1000/podman/podman.sock --data-root /srv/tanggou-agents/data
+   ./init.sh --add-slave 10.0.0.12 --slave-hostname node-2 --slave-data-root /srv/tanggou-agents/data
    ```
+
+   最简命令是 `./init.sh --add-slave 10.0.0.12`。使用 Master 当前服务用户名和 UID、SSH 端口 22，自动构造 `ssh://用户名@10.0.0.12/run/user/UID/podman/podman.sock`。从机 UID 或 SSH 端口不同可指定 `--slave-uid 1001 --ssh-port 2222`。首次省略主机名时以 `slave-10-0-0-12` 作为内部标识。重复运行 `--slave` 或 `--add-slave` 按 IP 更新连接和显式提供的目录、容量，保留原节点标识、暂停分配状态和未指定的目录及容量。验证通过并发布策略后才替换清单；同名不同 IP 仍拒绝覆盖。移除时只需 `./init.sh --remove-slave 10.0.0.12`，无需知道内部标识。
 
    脚本依次：
    - 获取 Slave 的主机指纹并请你与第 2 步打印的指纹核对，确认后写入 `known_hosts`。
@@ -643,7 +684,7 @@ hermes -p <profile> chat -Q --continue=web-console --create-if-missing --query=<
 - **如何交给 Hermes：** 保存时，服务用 `podman exec` 在用户的容器里运行配置脚本（`agent_runtime.PROFILE_SCRIPT`），设置作为环境变量传入（`MUM_CONFIG_SET` 每行一个 `键=值`，`MUM_SOUL` 为身份设定文本）。脚本逐项运行 `hermes -p <profile> config set`，对以前设置过、现在已删除的键运行 `config unset`，并写入该 profile 的 `SOUL.md`（Hermes 原来的 `SOUL.md` 先备份，清除身份设定时恢复）。用户输入只作为数据传递，不会成为脚本的一部分。恢复 Agent 时服务会重新应用一次，所以 Agent 自己改动这些键会被平台的设置覆盖；平台未管理的其他配置保持不变。
 - **何时生效：** 不重启容器，同一用户的其他 Agent 不受影响。Hermes 在一个会话中保持同一份系统提示词（便于提示词缓存），所以新的身份设定和性格要从**下一个会话**开始生效：点击"开始新话题"（`POST /api/agents/{id}/console/new-session`），或保存时带 `"new_session": true`。浏览器中的对话记录保留，之前的会话仍在 Agent 自己的历史中。
 
-**Agent 数据如何持久保存：** 每个用户容器的数据目录 `<AGENT_DATA_ROOT>/users/<用户>/containers/<容器>/hermes-home` 以**读写**方式绑定挂载到容器的 `/opt/data`，它就是 Hermes 的 `HERMES_HOME`（宿主机安装模式下也是 `HOME`）。主机共享的 `<AGENT_DATA_ROOT>/managed` 目录以**只读**方式挂载到 `/etc/hermes/managed`。宿主安装模式还只读挂载 Hermes 安装目录、依赖环境和 Python。容器启动时打开 `gateway.multiplex_profiles`，一个 `hermes gateway run` 同时服务 `/opt/data/profiles/` 下的所有 profile。每个 Agent 的配置、转发凭据、记忆、技能、会话、定时任务和日志写在独立的 `/opt/data/profiles/agent-<ID 前 12 位>/` 中，所以：
+**Agent 数据如何持久保存：** 每个用户容器的数据目录 `<AGENT_DATA_ROOT>/users/<用户>/containers/<容器>/hermes-home` 以**读写**方式绑定挂载到容器的 `/opt/data`，它就是 Hermes 的 `HERMES_HOME`（宿主机安装模式下也是 `HOME`）。主机共享的 `<AGENT_DATA_ROOT>/managed` 目录以**只读**方式挂载到 `/etc/hermes/managed`。宿主安装模式还只读挂载 Hermes 安装目录、依赖环境和 Python。容器启动时打开 `gateway.multiplex_profiles`，一个 `hermes gateway run` 同时服务 `/opt/data/profiles/` 下的所有 profile。每个 Agent 的配置、记忆、技能、会话、定时任务和日志写在独立的 `/opt/data/profiles/agent-<ID 前 12 位>/` 中，所以：
 
 | 操作 | 用户容器 | 该 Agent 的 profile | 容器内其他位置（如 `/tmp`、容器里装的软件） |
 |---|---|---|---|
@@ -669,10 +710,15 @@ hermes -p <profile> chat -Q --continue=web-console --create-if-missing --query=<
 
 **后端模型转发：** 每台运行容器的主机必须能通过 HTTPS 访问 `PUBLIC_BASE_URL`（含 `/AgentService` 前缀）。Hermes 使用 `POST /api/relay/v1/chat/completions`，支持 JSON 和 SSE。平台验证智能体专属凭据、活跃用户、运行状态及当前模型别名，然后从数据库读取并解密该模型的密钥，替换模型 ID，向受信任的上游发送请求。上游错误正文、重定向、Cookie 不向用户转发。模型列表不包含上游地址、实际 ID 或密钥。
 
+支持推理不代表支持 OpenAI 的推理强度参数。当上游 HTTP 400/422 明确指向已提交的 `reasoning_effort` 时，中继移除该字段重试一次，推理强度由上游决定。已识别的上下文超限、鉴权错误、网络错误和已开始的响应流不重试。
+
 上游拒绝请求（HTTP 400/422）时，Relay 返回 400。管理员可查看 `journalctl --user -u hermes-mum --since '10 minutes ago' --no-pager | grep 'upstream_status='`。`field_hint` 仅提示上游错误中提及的已知字段，`-` 表示未识别；不记录原始错误正文。
 
 若 `journalctl --user -u hermes-mum --since '10 minutes ago' --no-pager | grep 'Model relay'` 显示 `upstream_ip_denied=True`，供应商明确拒绝了该 API Key 的来源 IP。请在供应商控制台核对中继服务器经 NAT 或代理后的公网出口 IP 白名单，而非浏览器或容器的内网 IP。其他 `upstream_status=403` 不能据此判断为 IP 问题。
 
+- **签发和续期：** 需要支持 `key_cmd` 的 Hermes。Master 在创建、恢复或应用配置时为有模型的智能体准备 30 分钟随机凭据，`agent_relay_tokens` 仅保存摘要、智能体、签发节点及时间。用户端每 60 秒检查，剩余不超过 5 分钟时通过 Podman（远端经 SSH）原子替换对应 Profile 的凭据文件。旧凭据可用至自然到期；发布失败记日志并在下轮重试，不延长旧凭据。暂停撤销，恢复重新签发，删除级联清除。各节点应同步系统时钟。
+- **读取：** 受管 `custom:tanggou-relay` 的 `key_cmd` 根据当前 `HERMES_HOME` 的 Profile 名只读获取凭据，按实际剩余秒数交给 Hermes 缓存。临期后下一次请求重新读取；缺失或过期时拒绝，不回退到固定密钥。无需 Slave 登录 Master 或新增常驻服务。
+- **来源校验：** 每次请求校验签发 Host 与 `user_containers.host`、节点清单。Slave 的请求源 IPv4 必须与登记的 SSH IPv4 一致；Master 本机 `local` Unix 套接字节点不做 Slave IP 比对。BackendService 须直接接入客户端，覆盖入站转发头；用户端仅信任 `127.0.0.1` 代理。不要在其前面增加地址转换或改写来源的负载均衡器。多网卡时确保 Slave 到中继的实际出口地址与登记地址一致，否则返回 403。IP 检查不是节点证书认证。
 - **信任边界：** 真实密钥由 `MODEL_CONFIG_KEY` 按模型 ID 加密，不下发容器。容器内的转发凭据可被同一运行身份读取，只能用于对应运行中智能体的当前模型；暂停、删除或禁用模型后新请求会被拒绝。它不是用户登录令牌。仅配置可信上游；本阶段不包含按用户限额、计费或完整网关能力。
 - **修改配置不重启容器。** 配置直接写入运行中的容器里该 Agent 的 profile，同一用户的其他 Agent 继续工作。修改模型后，交互窗口的终端在新的会话上重新启动（会话启动时确定模型）。如果连不上 Podman，配置照样保存，接口返回 `applied: false`，页面提示稍后重新保存（恢复 Agent 时也会重新应用）。已暂停的 Agent 需要先恢复才能修改配置。
 

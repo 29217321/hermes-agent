@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 import anyio
+import psycopg
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from psycopg import AsyncConnection
@@ -26,8 +27,8 @@ from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 import agent_settings
 import connectors
 import policy
-from agent_runtime import (AgentRuntime, ContainerMissing, ContainerSpec, ExecExit, ExecOutput, ModelConfig, ProfileError,
-                           RuntimeUnavailable, container_data_dir, hermes_console_command, model_env, profile_name)
+from agent_runtime import (AgentRuntime, ContainerMissing, ContainerSpec, ExecExit, ExecOutput, ProfileError,
+                           RuntimeUnavailable, container_data_dir, hermes_console_command, profile_name)
 from agent_settings import SettingsError, load_agent_settings, save_agent_settings, settings_env
 from billing import InsufficientBalance, apply_ledger_entry
 from deps import (CurrentUser, CurrentUserDep, HostHealthDep, PoolDep, RuntimeDep, SecretBoxDep, SettingsDep,
@@ -36,7 +37,7 @@ from deps import (CurrentUser, CurrentUserDep, HostHealthDep, PoolDep, RuntimeDe
 from placement import ACTIVE_STATUSES, NoCapacity, check_host_room, choose_host
 from schemas import (AgentCreateIn, AgentDeleteIn, AgentListOut, AgentOut, AgentSettingsIn, AgentSettingsOut,
                      MessageIn, MessageOut, ModelSelection, SettingsSchemaOut)
-from secretbox import SecretBox
+from security import new_opaque_token, token_digest
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/agents", tags=["agents"])
@@ -107,13 +108,68 @@ def _valid_settings(settings: dict, soul: str | None) -> tuple[dict, str | None]
                                                      "fields": [exc.field]}) from None
 
 
-async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, box: SecretBox, agent: dict) -> None:
+_RELAY_RENEW_WINDOW = timedelta(minutes=5)
+
+
+async def _ensure_relay_token(conn: AsyncConnection, runtime: AgentRuntime, agent: dict) -> None:
+    """Called under the user's transaction lock. A failed delivery must not retire the previous token."""
+    if not agent["effective_model_id"]:
+        await conn.execute("DELETE FROM agent_relay_tokens WHERE agent_id=%s", (agent["id"],))
+        return
+    current = await conn.execute("""SELECT 1 FROM agent_relay_tokens WHERE agent_id=%s AND host=%s
+                                    AND expires_at > clock_timestamp() + %s LIMIT 1""",
+                                 (agent["id"], agent["host"], _RELAY_RENEW_WINDOW))
+    if await current.fetchone():
+        return
+    token = "tg-" + new_opaque_token()
+    expires = datetime.now(UTC) + timedelta(minutes=30)
+    await run_in_threadpool(runtime.publish_relay_token, container_spec(agent), agent["profile"],
+                            token, int(expires.timestamp()))
+    await conn.execute("DELETE FROM agent_relay_tokens WHERE agent_id=%s AND host<>%s",
+                       (agent["id"], agent["host"]))
+    await conn.execute("""INSERT INTO agent_relay_tokens (digest,agent_id,host,expires_at)
+                          VALUES (%s,%s,%s,%s)""", (token_digest(token), agent["id"], agent["host"], expires))
+
+
+async def renew_relay_tokens(pool: AsyncConnectionPool, runtime: AgentRuntime) -> None:
+    async with pool.connection() as conn:
+        await conn.execute("DELETE FROM agent_relay_tokens WHERE expires_at <= now()")
+        due = await (await conn.execute("""
+            SELECT a.id,a.user_id FROM agents a
+            JOIN users u ON u.id=a.user_id AND u.status='active'
+            JOIN user_containers c ON c.user_id=a.user_id
+            CROSS JOIN platform_defaults d
+            JOIN platform_models m ON m.enabled AND m.id=COALESCE(a.selected_model_id,d.default_model_id)
+            WHERE a.status='running' AND NOT EXISTS (
+                SELECT 1 FROM agent_relay_tokens t WHERE t.agent_id=a.id AND t.host=c.host
+                AND t.expires_at > now() + %s)
+            """, (_RELAY_RENEW_WINDOW,))).fetchall()
+    for row in due:
+        try:
+            async with _user_guard(pool, row["user_id"]) as conn:
+                agent = await load_agent(conn, row["id"])
+                if agent and agent["status"] == "running":
+                    await _ensure_relay_token(conn, runtime, agent)
+        except (RuntimeUnavailable, ValueError, psycopg.Error) as exc:
+            logger.warning("Relay credential delivery failed for agent %s (%s); will retry",
+                           row["id"], type(exc).__name__)
+
+
+async def rotate_relay_tokens(pool: AsyncConnectionPool, runtime: AgentRuntime) -> None:
+    while True:
+        try:
+            await renew_relay_tokens(pool, runtime)
+        except psycopg.Error as exc:
+            logger.warning("Relay renewal query failed (%s); will retry", type(exc).__name__)
+        await asyncio.sleep(60)
+
+
+async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, agent: dict) -> None:
     """Serialize the version snapshot and the actual write against publication's pending marker."""
     agent_id = agent["id"]
     await conn.execute("SELECT id FROM agents WHERE id=%s FOR UPDATE", (agent_id,))
     agent = await load_agent(conn, agent_id)
     selected = agent["effective_model_id"]
-    model = ModelConfig(model=policy.alias(selected), api_token=box.relay_token(agent_id)) if selected else None
     values, soul = await load_agent_settings(conn, agent_id)
     defaults = agent["policy"]
     if defaults:
@@ -125,7 +181,10 @@ async def _write_profile(conn: AsyncConnection, runtime: AgentRuntime, box: Secr
             values["agent.disabled_toolsets"] = sorted(disabled)
         if not (agent["capabilities"] or {}).get("supports_reasoning"):
             values.pop("agent.reasoning_effort", None)
-    env = {**model_env(model), **settings_env(values, soul)}
+    env = settings_env(values, soul)
+    await _ensure_relay_token(conn, runtime, agent)
+    if selected:
+        env["MUM_MODEL_NAME"] = policy.alias(selected)
     if defaults:
         env["MUM_POLICY_VERSION"] = str(agent["config_version"])
     # Hermes checks the raw profile (not Managed Scope) for an explicit, current answer.
@@ -277,8 +336,7 @@ async def finish_interrupted_deletes(pool: AsyncConnectionPool, runtime: AgentRu
                            exc_info=True)
 
 
-async def provision_agent(pool: AsyncConnectionPool, runtime: AgentRuntime, box: SecretBox,
-                          agent_id: uuid.UUID) -> None:
+async def provision_agent(pool: AsyncConnectionPool, runtime: AgentRuntime, agent_id: uuid.UUID) -> None:
     """Start the user's container if needed, then create and configure the agent's profile in it."""
     async with pool.connection() as conn:
         row = await load_agent(conn, agent_id)
@@ -294,7 +352,7 @@ async def provision_agent(pool: AsyncConnectionPool, runtime: AgentRuntime, box:
                 return
             container_id = await run_in_threadpool(runtime.ensure_container, container_spec(row))
             try:
-                await _write_profile(conn, runtime, box, row)
+                await _write_profile(conn, runtime, row)
             except ProfileError as exc:
                 if not exc.created:
                     raise
@@ -318,7 +376,7 @@ async def provision_agent(pool: AsyncConnectionPool, runtime: AgentRuntime, box:
 
 @router.post("", status_code=202)
 async def create_agent(payload: AgentCreateIn, background: BackgroundTasks, user: CurrentUserDep,
-                       settings: SettingsDep, pool: PoolDep, runtime: RuntimeDep, box: SecretBoxDep,
+                       settings: SettingsDep, pool: PoolDep, runtime: RuntimeDep,
                        health: HostHealthDep) -> AgentOut:
     """Charge the creation fee and start provisioning the agent's profile in the user's container (created,
     with its host, for the user's first agent); poll ``GET /api/agents/{id}`` until ``running``. An optional
@@ -362,7 +420,7 @@ async def create_agent(payload: AgentCreateIn, background: BackgroundTasks, user
         raise api_error(402, "insufficient_balance", "账户余额不足，无法创建智能体") from None
     except NoCapacity:
         raise api_error(503, "no_capacity", "平台暂时没有可用的运行资源，未扣费。请稍后再试或联系管理员") from None
-    background.add_task(provision_agent, pool, runtime, box, agent_id)
+    background.add_task(provision_agent, pool, runtime, agent_id)
     return _agent_out(row)
 
 
@@ -438,6 +496,8 @@ async def pause_agent(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep, 
                     WHERE id = %s AND status = 'running' RETURNING id""", (agent_id,))
             marked = await cur.fetchone() is not None
             agent = await load_agent(conn, agent_id)
+            if marked:
+                await conn.execute("DELETE FROM agent_relay_tokens WHERE agent_id=%s", (agent_id,))
             if marked and agent["container_name"]:
                 try:
                     try:
@@ -485,7 +545,7 @@ async def resume_agent(agent_id: uuid.UUID, user: CurrentUserDep, settings: Sett
                 # Serves the parked profile again, with settings and connectors saved while it was paused.
                 stored = await connectors.load_all(conn, box, agent_id)
                 try:
-                    await _write_profile(conn, runtime, box, agent)
+                    await _write_profile(conn, runtime, agent)
                 except ProfileError as exc:
                     await _sync_failed(conn, agent_id, exc)
                     logger.warning("re-applying profile %s failed", agent_id, exc_info=True)
@@ -570,7 +630,7 @@ async def _next_console_session(conn: AsyncConnection, agent_id: uuid.UUID) -> N
                        (agent_id,))
 
 
-async def apply_running_profile(pool, runtime, box, user_id: uuid.UUID, agent_id: uuid.UUID) -> bool:
+async def apply_running_profile(pool, runtime, user_id: uuid.UUID, agent_id: uuid.UUID) -> bool:
     failure = None
     async with _user_guard(pool, user_id) as conn:
         agent = await load_agent(conn, agent_id, user_id)
@@ -578,7 +638,7 @@ async def apply_running_profile(pool, runtime, box, user_id: uuid.UUID, agent_id
             return False
         try:
             await run_in_threadpool(runtime.ensure_running, agent["host"], agent["container_name"])
-            await _write_profile(conn, runtime, box, agent)
+            await _write_profile(conn, runtime, agent)
         except (RuntimeUnavailable, ProfileError, ValueError) as exc:
             await _sync_failed(conn, agent_id, exc)
             failure = exc
@@ -588,7 +648,7 @@ async def apply_running_profile(pool, runtime, box, user_id: uuid.UUID, agent_id
     return True
 
 
-async def _reconfigure(pool: AsyncConnectionPool, runtime: AgentRuntime, box: SecretBox, user: CurrentUser,
+async def _reconfigure(pool: AsyncConnectionPool, runtime: AgentRuntime, user: CurrentUser,
                        agent_id: uuid.UUID, change) -> str | None:
     """Run ``change(conn)``, then write the result into the agent's profile in the running container (no
     restart: the user's other agents are not touched). Returns why it was saved but not applied."""
@@ -602,7 +662,7 @@ async def _reconfigure(pool: AsyncConnectionPool, runtime: AgentRuntime, box: Se
         await conn.execute("UPDATE agents SET config_sync_status='pending', config_sync_error=NULL WHERE id=%s",
                            (agent_id,))
     try:
-        if not await apply_running_profile(pool, runtime, box, user.id, agent_id):
+        if not await apply_running_profile(pool, runtime, user.id, agent_id):
             return "配置已保存，智能体恢复运行后生效。"
     except ProfileError:
         logger.warning("configuring profile %s in %s failed", agent["profile"], agent["container_name"])
@@ -618,13 +678,13 @@ async def _reconfigure(pool: AsyncConnectionPool, runtime: AgentRuntime, box: Se
 
 @router.put("/{agent_id}/model")
 async def select_model(agent_id: uuid.UUID, payload: ModelSelection, user: CurrentUserDep, pool: PoolDep,
-                       runtime: RuntimeDep, box: SecretBoxDep, terminals: TerminalsDep):
+                       runtime: RuntimeDep, terminals: TerminalsDep):
     async def change(conn) -> None:
         await _check_selection(conn, payload.selected_model_id)
         await conn.execute("UPDATE agents SET selected_model_id=%s WHERE id=%s", (payload.selected_model_id, agent_id))
         await _next_console_session(conn, agent_id)
 
-    apply_error = await _reconfigure(pool, runtime, box, user, agent_id, change)
+    apply_error = await _reconfigure(pool, runtime, user, agent_id, change)
     await terminals.stop(agent_id, "模型配置已更改", restart=True)
     return {"applied": apply_error is None, "apply_error": apply_error}
 
@@ -649,7 +709,7 @@ async def get_agent_settings(agent_id: uuid.UUID, user: CurrentUserDep, pool: Po
 
 @router.put("/{agent_id}/settings")
 async def put_agent_settings(agent_id: uuid.UUID, payload: AgentSettingsIn, user: CurrentUserDep, pool: PoolDep,
-                             runtime: RuntimeDep, box: SecretBoxDep, terminals: TerminalsDep) -> AgentSettingsOut:
+                             runtime: RuntimeDep, terminals: TerminalsDep) -> AgentSettingsOut:
     """Replace the agent's settings and identity and write them into its profile. Hermes keeps a session's
     system prompt, so the web console sees a new identity or personality from its next session:
     ``new_session`` starts one now."""
@@ -661,20 +721,20 @@ async def put_agent_settings(agent_id: uuid.UUID, payload: AgentSettingsIn, user
         if payload.new_session:
             await _next_console_session(conn, agent_id)
 
-    apply_error = await _reconfigure(pool, runtime, box, user, agent_id, change)
+    apply_error = await _reconfigure(pool, runtime, user, agent_id, change)
     if payload.new_session:
         await terminals.stop(agent_id, "已开始新话题", restart=True)
     return await _settings_out(pool, agent_id, apply_error)
 
 
 @router.delete("/{agent_id}/settings")
-async def delete_agent_settings(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep, runtime: RuntimeDep,
-                                box: SecretBoxDep) -> AgentSettingsOut:
+async def delete_agent_settings(agent_id: uuid.UUID, user: CurrentUserDep, pool: PoolDep,
+                                runtime: RuntimeDep) -> AgentSettingsOut:
     """Back to Hermes' defaults: every managed key is unset and the profile's own SOUL.md comes back."""
     async def change(conn) -> None:
         await save_agent_settings(conn, agent_id, {}, None)
 
-    apply_error = await _reconfigure(pool, runtime, box, user, agent_id, change)
+    apply_error = await _reconfigure(pool, runtime, user, agent_id, change)
     return await _settings_out(pool, agent_id, apply_error)
 
 

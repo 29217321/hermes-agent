@@ -507,7 +507,7 @@ def test_console_attachments(env, admin_client, monkeypatch):
     assert "visible in relay" not in submitted and "note.txt" in submitted
     body = {"model": profile["MUM_MODEL_NAME"], "stream": True,
             "messages": [{"role": "user", "content": submitted}]}
-    headers = {"Authorization": "Bearer " + profile["MUM_MODEL_TOKEN"]}
+    headers = {"Authorization": "Bearer " + env.runtime.relay_tokens[agent["profile"]][0]}
     assert c.post("/api/relay/v1/chat/completions", headers=headers,
                   json={**body, "messages": [{"role": "user", "content": media}]}).status_code == 200
     assert c.post("/api/relay/v1/chat/completions", headers=headers, json=body).status_code == 200
@@ -560,7 +560,7 @@ def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_
 
     monkeypatch.setattr(env.http, "send", send)
     url = "/api/relay/v1/chat/completions"
-    headers = {"Authorization": "Bearer " + profile["MUM_MODEL_TOKEN"]}
+    headers = {"Authorization": "Bearer " + env.runtime.relay_tokens[agent["profile"]][0]}
     body = {"model": profile["MUM_MODEL_NAME"], "messages": [], "stream": True}
     assert c.post(url, json=body, headers=auth).status_code == 401
     assert c.post(url, json={**body, "model": "other"}, headers=headers).status_code == 403
@@ -585,7 +585,106 @@ def test_catalog_and_relay_keep_upstream_credentials_out_of_profiles(env, admin_
     assert "private-text" not in caplog.text + rejected.text
     assert "API-Key restrictions" not in caplog.text + rejected.text
     c.post(f"/api/agents/{agent['id']}/pause", headers=auth)
-    assert c.post(url, json=body, headers=headers).status_code == 403
+    assert c.post(url, json=body, headers=headers).status_code == 401
+    assert c.post(f"/api/agents/{agent['id']}/resume", headers=auth).status_code == 200
+    assert c.post(url, json=body, headers=headers).status_code == 401
+
+
+def test_relay_retries_only_rejected_effort_and_keeps_stream_and_tools(env, admin_client, monkeypatch):
+    c, auth = env.client, register_and_verify(env)
+    admin_login(c)
+    defaults = {**DEFAULTS, "models": [{**FIRST, "supports_reasoning": True}]}
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=defaults).status_code == 200
+    agent = c.post("/api/agents", json={"name": "reasoning"}, headers=auth).json()
+    profile = env.runtime.profiles[agent["container_name"]][agent["profile"]]
+    headers = {"Authorization": "Bearer " + env.runtime.relay_tokens[agent["profile"]][0]}
+    body = {"model": profile["MUM_MODEL_NAME"], "messages": [{"role": "user", "content": "test"}],
+            "stream": True, "tools": [{"type": "function"}], "reasoning_effort": "medium"}
+    calls = []
+    error = {"message": "unsupported reasoning_effort"}
+
+    async def send(request, **kwargs):
+        calls.append(json.loads(request.content))
+        if "reasoning_effort" in calls[-1] or error.get("param") == "reasoning_effort":
+            return httpx.Response(400, json={"error": error})
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=b"data: [DONE]\n\n")
+
+    monkeypatch.setattr(env.http, "send", send)
+    url = "/api/relay/v1/chat/completions"
+    assert c.post(url, json=body, headers=headers).text == "data: [DONE]\n\n"
+    assert len(calls) == 2 and calls[1] == {k: v for k, v in calls[0].items() if k != "reasoning_effort"}
+    calls.clear()
+    error.update(param="reasoning_effort")
+    assert c.post(url, json=body, headers=headers).status_code == 400
+    assert len(calls) == 2
+    calls.clear()
+    error.update(param="messages", message="private-text")
+    response = c.post(url, json=body, headers=headers)
+    assert response.status_code == 400 and len(calls) == 1
+    assert "messages" in response.text and "private-text" not in response.text
+    for rejection in ({"message": "model unavailable with reasoning_effort enabled"},
+                      {"code": "context_length_exceeded", "param": "reasoning_effort"}):
+        calls.clear()
+        error = rejection
+        assert c.post(url, json=body, headers=headers).status_code == 400
+        assert len(calls) == 1
+
+
+def test_relay_rotation_retries_preserves_overlap_and_checks_deployment(env, admin_client, monkeypatch):
+    from agents_routes import renew_relay_tokens
+    from config import HostConfig
+    from security import token_digest
+
+    c, auth = env.client, register_and_verify(env)
+    admin_login(c)
+    assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json=DEFAULTS).status_code == 200
+    agent = c.post("/api/agents", json={"name": "rotate"}, headers=auth).json()
+    name = agent["profile"]
+    profile = env.runtime.profiles[agent["container_name"]][name]
+    old, expiry = env.runtime.relay_tokens[name]
+    assert old not in str(profile) and 1700 < expiry - time.time() <= 1800
+
+    async def send(request, **kwargs):
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(env.http, "send", send)
+
+    def call(token):
+        return c.post("/api/relay/v1/chat/completions",
+                      headers={"Authorization": "Bearer " + token, "X-Forwarded-For": "10.79.17.6"},
+                      json={"model": profile["MUM_MODEL_NAME"], "messages": []}).status_code
+
+    def rotate():
+        c.portal.call(renew_relay_tokens, c.app.state.pool, env.runtime)
+
+    with psycopg.connect(env.database_url, autocommit=True) as conn:
+        conn.execute("UPDATE agent_relay_tokens SET expires_at=now()+interval '4 minutes'")
+        env.runtime.unavailable = True
+        rotate()
+        env.runtime.unavailable = False
+        assert call(old) == 200
+        rotate()
+        new = env.runtime.relay_tokens[name][0]
+        assert new != old and call(new) == call(old) == 200
+        rotate()
+        assert env.runtime.relay_tokens[name][0] == new
+        conn.execute("""UPDATE agent_relay_tokens SET issued_at=now()-interval '31 minutes',
+                        expires_at=now()-interval '1 minute' WHERE digest=%s""", (token_digest(old),))
+        assert call(old) == 401
+        conn.execute("UPDATE user_containers SET host='slave'")
+        assert call(new) == 403
+        slave = HostConfig("slave", "ssh://user@10.79.17.6/run/podman.sock", 3)
+        c.app.state.settings = dataclasses.replace(env.settings, agent_hosts=(*env.settings.hosts(), slave))
+        rotate()
+        remote = env.runtime.relay_tokens[name][0]
+        assert remote != new and call(remote) == 403
+        async def from_slave():
+            transport = httpx.ASGITransport(app=c.app, client=("10.79.17.6", 4000))
+            async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as peer:
+                return await peer.post("/api/relay/v1/chat/completions", headers={"Authorization": "Bearer " + remote},
+                                       json={"model": profile["MUM_MODEL_NAME"], "messages": []})
+
+        assert c.portal.call(from_slave).status_code == 200
 
 
 def test_secret_box_ties_a_ciphertext_to_its_agent_and_key():
@@ -624,19 +723,18 @@ def _run_profile_script(tmp_path, profile="agent-0123456789ab", script=None, **e
 def test_profile_script_creates_the_profile_and_writes_and_reverts_the_model(tmp_path):
     p = "agent-0123456789ab"
     tricky = "m $(touch pwned) `touch pwned`"
-    calls, code = _run_profile_script(tmp_path, MUM_MODEL_NAME=tricky,
-                                      MUM_MODEL_TOKEN="sk-1")
+    calls, code = _run_profile_script(tmp_path, MUM_MODEL_NAME=tricky)
     assert code == 0 and calls == [
         f"profile create {p} --no-alias --no-credentials",
         f"-p {p} config set sessions.auto_prune false",
         f"-p {p} config set terminal.cwd {tmp_path}/profiles/{p}/exports",
-        f"-p {p} config set model.default {tricky}", f"-p {p} config set model.api_key sk-1"]
+        f"-p {p} config set model.default {tricky}"]
     home = tmp_path / "profiles" / p
     assert (home / "exports").is_dir()
     assert (home / ".multiusermgmt-model").exists() and not (tmp_path / "pwned").exists()
 
     calls, _ = _run_profile_script(tmp_path)  # model removed: exactly what was set is unset; no re-create
-    assert calls == [f"-p {p} config unset model.api_key", f"-p {p} config unset model.default"]
+    assert calls == [f"-p {p} config unset model.default"]
     assert _run_profile_script(tmp_path) == ([], 0)  # a configuration the user wrote by hand is left alone
 
 
@@ -868,6 +966,27 @@ def test_project_quota_edits_only_the_matching_mount_once():
     for invalid in (original * 2, original.replace(" / ", " /other "), original.replace("defaults", "noquota")):
         with pytest.raises(ValueError):
             quota_fstab(invalid, "/")
+
+
+def test_project_quota_selects_only_explicit_protected_ext4_mount(monkeypatch):
+    import quota_setup
+
+    def mount(target, device, options="rw,noexec,nosuid,nodev"):
+        return {"source": f"/dev/{device}", "target": target, "maj:min": device, "fsroot": "/",
+                "size": 50 * quota_setup.GIB, "avail": 40 * quota_setup.GIB, "fstype": "ext4", "options": options}
+
+    rows = [mount("/", "sda1"), mount("/alias", "sda1"), mount("/unsafe", "sdb1", "rw"),
+            mount("/mnt/first", "sdc1"), mount("/mnt/second", "sdd1")]
+    monkeypatch.setattr(quota_setup.subprocess, "check_output", lambda *a, **kw: json.dumps({"filesystems": rows}))
+    monkeypatch.setattr("builtins.input", lambda: "2")
+    assert quota_setup.select_ext4() == ("/dev/sdd1", "/mnt/second")
+    rows.pop()
+    monkeypatch.setattr("builtins.input", lambda: "")
+    with pytest.raises(ValueError, match="取消"):
+        quota_setup.select_ext4()
+    rows.pop()
+    with pytest.raises(ValueError, match="没有可选"):
+        quota_setup.select_ext4()
 
 
 def test_project_quota_recommends_only_images_that_leave_host_reserve():
@@ -1148,20 +1267,20 @@ def admin_client(env, monkeypatch):
     with monkeypatch.context() as setup:
         setup.setenv("DATABASE_URL", env.database_url)
         setup.setattr(management.sys, "stdin", SimpleNamespace(isatty=lambda: True))
-        setup.setattr(management.getpass, "getpass", lambda prompt: "test-password")
+        setup.setattr(management, "masked_input", lambda prompt: "test-password")
         setup.setattr(management.sys, "argv", ["management", "--check"])
         with pytest.raises(SystemExit) as pending:
             management.bootstrap()
         assert pending.value.code == 3
         setup.setattr(management.sys, "argv", ["management"])
         management.bootstrap()
-        setup.setattr(management.getpass, "getpass", lambda prompt: pytest.fail("unexpected password reset"))
+        setup.setattr(management, "masked_input", lambda prompt: pytest.fail("unexpected password reset"))
         management.bootstrap()
     with c.portal.wrap_async_context_manager(console.router.lifespan_context(console)):
         yield c
 
 
-def test_management_nodes_stage_apply_and_protect_removal(admin_client, monkeypatch, tmp_path):
+def test_management_nodes_stage_and_apply(admin_client, monkeypatch, tmp_path):
     import nodes
     c = admin_client
     url = ADMIN + "nodes"
@@ -1196,6 +1315,35 @@ def test_management_nodes_stage_apply_and_protect_removal(admin_client, monkeypa
     assert calls[-1] == "restart"
 
 
+def test_management_nodes_only_edit_scheduling_for_registered_slaves(admin_client, monkeypatch, tmp_path):
+    import nodes
+    from hosts import write_hosts_file
+
+    c = admin_client
+    admin_login(c)
+    url = ADMIN + "nodes"
+    path = tmp_path / "hosts.json"
+    monkeypatch.setenv("AGENT_HOSTS_FILE", str(path))
+    hosts = [{"name": "local", "podman_url": "unix:///run/test/podman.sock", "max_agents": 4}]
+    for i in (2, 3):
+        hosts.append({"name": f"node-{i}", "max_agents": i,
+                      "podman_url": f"ssh://svc@192.0.2.{i}:2222/run/user/1000/podman/podman.sock"})
+    write_hosts_file(path, {"hosts": hosts})
+    calls = []
+    monkeypatch.setattr(nodes, "run_init", lambda args, data: calls.append((args, json.loads(data))))
+    saved = c.get(url).json()["saved"]
+    assert [(h["display_name"], h["address"]) for h in saved[1:]] == [
+        ("node-2", "192.0.2.2"), ("node-3", "192.0.2.3")]
+    assert c.post(url, json={}, headers=ADMIN_HEADERS).status_code == 405
+    assert c.delete(url + "/node-2", headers=ADMIN_HEADERS).status_code == 409
+    opts = dict(max_agents=6, draining=True)
+    for field in ("name", "address", "podman_url", "identity", "data_root"):
+        assert c.put(url + "/node-2", json={**opts, field: "other"}, headers=ADMIN_HEADERS).status_code == 422
+    assert c.put(url + "/unknown", json=opts, headers=ADMIN_HEADERS).status_code == 404
+    assert c.put(url + "/node-2", json=opts, headers=ADMIN_HEADERS).status_code == 200
+    assert calls == [(["--configure-node", "node-2"], opts)]
+
+
 def test_inventory_uses_podman_name_and_preserves_detail_id(env, admin_client, monkeypatch):
     from datetime import UTC, datetime
 
@@ -1214,11 +1362,50 @@ def test_inventory_uses_podman_name_and_preserves_detail_id(env, admin_client, m
         conn.execute("""INSERT INTO agents(user_id,name,status,profile,created_at)
                         VALUES (%s,'Writer','paused','agent-writer','2026-01-02 03:04:05+00')""", (owner,))
     monkeypatch.setattr(env.runtime, "environment_details", lambda host, identifier: {
-        "record": str(record), "owner": str(owner)}, raising=False)
+        "record": str(record), "owner": str(owner), "name": item.name, "mounts": []}, raising=False)
     details = admin_client.get(ADMIN + "nodes/local/" + item.id).json()
     [agent] = details["agents"]
     assert agent["owner_name"] == "alice"
     assert datetime.fromisoformat(agent["created_at"]) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_inventory_delete_rechecks_owner_and_only_removes_empty_environment(env, admin_client, monkeypatch, registered):
+    from agent_runtime import AGENT_DATA_DIR, container_data_dir
+
+    register_and_verify(env)
+    identifier = "b" * 64
+    path = ADMIN + "nodes/local/" + identifier
+    assert admin_client.delete(path, headers=ADMIN_HEADERS).status_code == 401
+    admin_login(admin_client)
+    with psycopg.connect(env.database_url, autocommit=True) as conn:
+        owner = str(conn.execute("SELECT id FROM users").fetchone()[0])
+        name = f"hermes-{owner[:8]}-{CONTAINER_UUID[:8]}"
+        directory = container_data_dir(env.settings.data_root("local"), owner, CONTAINER_UUID)
+        mount = {"Type": "bind", "Destination": AGENT_DATA_DIR, "Source": directory}
+        info = {"owner": owner, "record": CONTAINER_UUID, "name": name, "mounts": [mount]}
+        monkeypatch.setattr(env.runtime, "environment_details", lambda host, key: info, raising=False)
+        if registered:
+            conn.execute("""INSERT INTO user_containers(id,user_id,host,container_name,data_dir,image,container_id)
+                            VALUES (%s,%s,'local',%s,%s,'image',%s)""",
+                         (CONTAINER_UUID, owner, name, directory, identifier))
+        assert admin_client.get(path).json()["can_delete"]
+        conn.execute("INSERT INTO agents(user_id,name,status,profile) VALUES (%s,'Writer','paused','agent-writer')",
+                     (owner,))
+        assert admin_client.delete(path, headers=ADMIN_HEADERS).status_code == 409
+        conn.execute("DELETE FROM agents WHERE user_id=%s", (owner,))
+        mount["Source"] = "/other"
+        assert admin_client.delete(path, headers=ADMIN_HEADERS).status_code == 409
+        mount["Source"] = directory
+        assert not env.runtime.removed
+        env.runtime.unavailable = True
+        assert admin_client.delete(path, headers=ADMIN_HEADERS).status_code == 503
+        assert conn.execute("SELECT count(*) FROM user_containers").fetchone()[0] == int(registered)
+        env.runtime.unavailable = False
+        assert admin_client.delete(path, headers=ADMIN_HEADERS).json() == {"deleted": identifier}
+        assert env.runtime.removed[0].data_dir == directory
+        assert conn.execute("SELECT count(*) FROM user_containers").fetchone()[0] == 0
+        assert conn.execute("SELECT id FROM users WHERE id=%s", (owner,)).fetchone()
 
 
 def test_remove_slave_requires_empty_records_and_runtime(env, monkeypatch, tmp_path):
@@ -1226,24 +1413,26 @@ def test_remove_slave_requires_empty_records_and_runtime(env, monkeypatch, tmp_p
     from config import HostConfig
     path = tmp_path / "hosts.json"
     monkeypatch.setenv("AGENT_HOSTS_FILE", str(path))
-    slave = HostConfig("slave", "ssh://user@node/run/podman.sock", 2, draining=True)
+    slave = HostConfig("slave", "ssh://user@192.0.2.6:2222/run/podman.sock", 2, draining=True)
     settings = dataclasses.replace(env.settings, agent_hosts=(
         dataclasses.replace(env.settings.hosts()[0], max_agents=2), slave))
     hosts.write_hosts_file(path, {"hosts": list(map(hosts.host_entry, settings.hosts()))})
     monkeypatch.setattr(hosts, "PodmanRuntime", lambda settings: env.runtime)
+    with pytest.raises(ConfigError, match="节点不存在"):
+        hosts.change_host(settings, "192.0.2.7", None)
     register_and_verify(env)
     with psycopg.connect(env.database_url, autocommit=True) as conn:
         conn.execute("""INSERT INTO user_containers(user_id,host,container_name,data_dir,image)
                         SELECT id,'slave','pending','/data','image' FROM users""")
         with pytest.raises(ConfigError, match="关联用户"):
-            hosts.change_host(settings, "slave", None)
+            hosts.change_host(settings, "192.0.2.6", None)
         conn.execute("DELETE FROM user_containers WHERE host='slave'")
     monkeypatch.setattr(env.runtime, "list_managed_containers", lambda host: [object()])
     with pytest.raises(ConfigError, match="托管"):
-        hosts.change_host(settings, "slave", None)
+        hosts.change_host(settings, "192.0.2.6", None)
     assert hosts.load_hosts_file(path) == settings.hosts()
     monkeypatch.setattr(env.runtime, "list_managed_containers", lambda host: [])
-    hosts.change_host(settings, "slave", None)
+    hosts.change_host(settings, "192.0.2.6", None)
     assert hosts.load_hosts_file(path) == settings.hosts()[:1]
 
 
@@ -1280,12 +1469,12 @@ def admin_login(c):
 
 def test_catalog_parses_native_tables_and_rejects_partial_output():
     from agent_runtime import parse_catalog
-    output = """Built-in toolsets (cli):
-  ✓ enabled  web  Web
-  ✗ disabled  stt  Transcription
+    output = """TANGGOU_TOOLS={"browser-use":["browser_exec"],"file":["write_file","patch","patch"]}
 │ codex  │ coding │ builtin │ builtin │ enabled │
 0 hub-installed, 1 builtin, 0 local — 1 enabled, 0 disabled"""
-    assert parse_catalog(output) == ({"web": True, "stt": False}, {"codex": "coding"})
+    assert parse_catalog(output) == ({"browser": ["browser_exec"], "file": ["patch", "write_file"]}, {"codex": "coding"})
+    with pytest.raises(RuntimeUnavailable):
+        parse_catalog(output.replace("TANGGOU_TOOLS=", "TANGGOU_TOOLS={"))
     with pytest.raises(RuntimeUnavailable):
         parse_catalog(output.replace("1 enabled", "2 enabled"))
 
@@ -1295,7 +1484,7 @@ def test_global_catalog_protects_essential_skills_and_rejects_unknown_items(admi
     assert c.get(ADMIN + "catalog").status_code == 401
     admin_login(c)
     data = c.get(ADMIN + "catalog").json()
-    assert data["skills"]["codex"] == "coding" and data["toolsets"]["stt"] is False
+    assert data["skills"]["codex"] == "coding" and data["toolsets"]["web"] == ["web_search"]
     for change in ({"disabled_skills": ["hermes-agent"]}, {"disabled_skills": ["not-installed"]},
                    {"disabled_toolsets": ["unknown"]}):
         assert c.put(ADMIN + "defaults", headers=ADMIN_HEADERS, json={**DEFAULTS, **change}).status_code == 422
@@ -1412,30 +1601,77 @@ def test_prompt_model_without_context_window(monkeypatch, model):
 
     answers = iter(["", "", model, MODEL["base_url"], "", "", "y", "n", "y"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
-    monkeypatch.setattr(policy_setup, "token", lambda: MODEL["api_token"])
+    monkeypatch.setattr(policy_setup, "masked_input", lambda prompt: MODEL["api_token"])
     entry = policy_setup.prompt_model()
     assert entry["model"] == (model or "qwen4-max") and "context_length" not in entry
     assert entry["supports_vision"] and not entry["supports_tools"] and entry["supports_reasoning"]
 
 
-def test_policy_installation_publish_and_disabled_models(env, admin_client, monkeypatch):
+def test_installer_catalog_edits_preserve_identity_credentials_and_runtime_policy(env, monkeypatch, capsys):
+    import policy_setup
+    from policy import Policy, publish
+
+    box = env.client.app.state.secret_box
+    publish(env.database_url, box, Policy.model_validate({**DEFAULTS, "max_turns": 77}))
+    monkeypatch.setattr(policy_setup, "load_settings", lambda: env.settings)
+    monkeypatch.setattr(policy_setup, "PodmanRuntime", lambda settings: env.runtime)
+    monkeypatch.setattr(policy_setup.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+
+    def run(answers, keys):
+        inputs, secrets = iter(answers), iter(keys)
+        monkeypatch.setattr("builtins.input", lambda prompt: next(inputs))
+        monkeypatch.setattr(policy_setup, "masked_input", lambda prompt: next(secrets))
+        policy_setup.setup(False)
+        with psycopg.connect(env.database_url) as conn:
+            version, default, policy = conn.execute(
+                "SELECT config_version, default_model_id, policy FROM platform_defaults").fetchone()
+            models = conn.execute("SELECT id, model, token_ciphertext FROM platform_models ORDER BY position").fetchall()
+        assert policy["max_turns"] == 77
+        assert f"TANGGOU_POLICY_VERSION={version}" in env.runtime.policies["local"][1]
+        return version, str(default), models
+
+    version, default, before = run(["4", ""], [])
+    assert version == 1 and default == FIRST["id"]
+    version, _, edited = run(["2", "1", "", "", "renamed", ""] + [""] * 5, [""])
+    assert version == 2 and edited[0] == (before[0][0], "renamed", before[0][2])
+    version, _, added = run(["1", "Extra", "v3", "third", MODEL["base_url"]] + [""] * 5, ["new-key"])
+    assert version == 3 and added[:2] == edited and len(added) == 3
+    version, default, final = run(["3", "3"], [])
+    assert version == 4 and default == str(added[2][0]) and final == added
+    version, _, changed = run(["2", "1", "", "", "", "https://other.example/v1"] + [""] * 5, ["", "replacement"])
+    assert version == 5 and box.decrypt(changed[0][2], f"model:{before[0][0]}") == "replacement"
+    output = capsys.readouterr().out
+    assert all(key not in output for key in (MODEL["api_token"], "new-key", "replacement"))
+
+
+def test_policy_installation_publish_and_disabled_models(env, admin_client, monkeypatch, tmp_path, capsys):
     import policy_setup
     from policy import Policy
 
     monkeypatch.setenv("DATABASE_URL", env.database_url)
     monkeypatch.setattr(policy_setup.sys, "stdin", SimpleNamespace(isatty=lambda: True))
-    monkeypatch.setattr(policy_setup, "load_settings", lambda: env.settings)
+    cert, key = self_signed("testserver")
+    pem, private = tmp_path / "server.crt", tmp_path / "server.key"
+    pem.write_bytes(cert)
+    private.write_bytes(key)
+    settings = dataclasses.replace(env.settings, tls_cert_file=pem, tls_key_file=private)
+    monkeypatch.setattr(policy_setup, "load_settings", lambda: settings)
     monkeypatch.setattr(policy_setup, "PodmanRuntime", lambda settings: env.runtime)
     monkeypatch.setattr(policy_setup, "prompt_policy", lambda: Policy.model_validate(DEFAULTS))
     with pytest.raises(SystemExit) as pending:
         policy_setup.setup(True)
     assert pending.value.code == 3
     policy_setup.setup(False)
+    output = capsys.readouterr().out
+    assert f"local:{settings.data_root('local')}/managed/relay.crt" in output
+    assert "/etc/hermes/managed/relay.crt" in output and "testserver" in output
+    assert "PRIVATE KEY" not in output
     config, dotenv = env.runtime.policies.pop("local")
     assert "TANGGOU_POLICY_VERSION=1" in dotenv and "testserver/api/relay/v1" in config
     with pytest.raises(SystemExit, match="local"):
         policy_setup.setup(True)
     assert not env.runtime.policies
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
     policy_setup.setup(False)
     policy_setup.setup(True)
     c, auth = admin_client, register_and_verify(env)
@@ -1558,6 +1794,7 @@ def check_data_mounts(kwargs, data_dir):
     binds = {m["destination"]: (m["source"], set(m["options"])) for m in payload["mounts"]}
     flags = {"noexec", "nosuid", "nodev"}
     assert binds["/opt/data"] == (data_dir, flags | {"rw"})
+    assert binds["/etc/tanggou-relay"] == (data_dir.rsplit("/", 1)[0] + "/relay", flags | {"ro"})
     assert kwargs["environment"]["HERMES_MANAGED_DIR"] == "/etc/hermes/managed"
     assert binds["/etc/hermes/managed"] == (data_dir.rsplit("/users/", 1)[0] + "/managed", flags | {"ro"})
     if kwargs.get("userns_mode") == "keep-id":
@@ -1899,7 +2136,8 @@ def test_relay_trust_is_scoped_to_the_model_endpoint_and_excludes_the_private_ke
     route = json.loads(config)["providers"]["tanggou-relay"]
     assert route["base_url"] == "https://testserver/AgentService/api/relay/v1"
     assert route["ssl_verify"] and route["ssl_ca_cert"] == "/etc/hermes/managed/relay.crt"
-    assert "providers" not in json.loads(managed_files(values, "https://testserver", "")[0])
+    plain = json.loads(managed_files(values, "https://testserver", "")[0])
+    assert "ssl_ca_cert" not in plain["providers"]["tanggou-relay"]
 
 
 def served_name(context):
@@ -2369,6 +2607,32 @@ def _run_helper_script(script, root, **env):
     subprocess.run(["sh", "-c", script], check=True, env={"PATH": os.environ["PATH"], "HELPER_ROOT": str(root), **env})
 
 
+def test_relay_key_cmd_selects_profile_and_reports_remaining_lifetime(tmp_path, monkeypatch):
+    import policy
+    from agent_runtime import PUBLISH_TOKEN_SCRIPT
+
+    monkeypatch.setattr(policy, "RELAY_DIR", '"$HELPER_ROOT"')
+    config, _ = policy.managed_files({"approvals": "manual", "models": [], "config_version": 1},
+                                     "https://testserver", "")
+    command = json.loads(config)["providers"]["tanggou-relay"]["key_cmd"]
+    env = {"PATH": os.environ["PATH"], "HELPER_ROOT": str(tmp_path)}
+
+    def read(profile):
+        return subprocess.run(["sh", "-c", command], capture_output=True,
+                              env={**env, "HERMES_HOME": "/opt/data/profiles/" + profile})
+
+    first, second = "agent-111111111111", "agent-222222222222"
+    for profile, value in [(first, "one"), (second, "two"), (first, "new")]:
+        _run_helper_script(PUBLISH_TOKEN_SCRIPT, tmp_path, EXPIRES=str(int(time.time()) + 500),
+                           TOKEN=value, PROFILE=profile)
+        result = json.loads(read(profile).stdout)
+        assert result["access_token"] == value and 480 < result["expires_in"] <= 500
+    _run_helper_script(PUBLISH_TOKEN_SCRIPT, tmp_path, EXPIRES="1", TOKEN="expired", PROFILE=first)
+    expired = read(first)
+    assert expired.returncode != 0 and not expired.stdout
+    assert json.loads(read(second).stdout)["access_token"] == "two"
+
+
 def test_shared_policy_updates_in_place_and_stale_profiles_are_rejected(tmp_path):
     from agent_runtime import CHECK_POLICY_SCRIPT, PUBLISH_SCRIPT
 
@@ -2635,8 +2899,21 @@ def test_add_host_creates_the_hosts_file_with_this_machine_first(tmp_path, monke
     assert probed == ["local", "node-2"]
     assert hosts.load_hosts_file(hosts_file)[1].data_root == "/home/zhengc/multiusermgmt_data"
 
+    document["hosts"][1]["draining"] = True
+    hosts.write_hosts_file(hosts_file, document)
     probed.clear()
-    with pytest.raises(ConfigError, match="already"):
+    updated_url = url.replace("12/run", "12:2222/run")
+    assert hosts.add_host(settings, "renamed", updated_url, max_agents=2, data_root=None,
+                          identity=None, local_max_agents=None) == 0
+    document["hosts"][1].update(podman_url=updated_url, max_agents=2)
+    assert json.loads(hosts_file.read_text()) == document
+    assert hosts.add_host(settings, "node-2", updated_url, max_agents=None, data_root="/srv/agents",
+                          identity=None, local_max_agents=None) == 0
+    document["hosts"][1]["data_root"] = "/srv/agents"
+    assert json.loads(hosts_file.read_text()) == document
+    assert probed == ["node-2", "node-2"]
+    probed.clear()
+    with pytest.raises(ConfigError, match="已被其他主机使用"):
         hosts.add_host(settings, "node-2", url.replace("12", "13"), max_agents=2, data_root=None, identity=None,
                        local_max_agents=None)
     with pytest.raises(ConfigError, match="absolute"):

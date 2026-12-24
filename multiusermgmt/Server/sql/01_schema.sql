@@ -172,6 +172,17 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 CREATE INDEX IF NOT EXISTS agents_user_idx ON agents (user_id, created_at DESC);
 
+-- Overlapping credentials keep already cached clients working during renewal.
+CREATE TABLE IF NOT EXISTS agent_relay_tokens (
+    digest         text PRIMARY KEY,
+    agent_id       uuid NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    host           text NOT NULL,
+    issued_at      timestamptz NOT NULL DEFAULT clock_timestamp(),
+    expires_at     timestamptz NOT NULL,
+    CHECK (expires_at > issued_at)
+);
+CREATE INDEX IF NOT EXISTS relay_agent_expiry ON agent_relay_tokens(agent_id, host, expires_at);
+
 CREATE TABLE IF NOT EXISTS agent_attachments (
     id uuid PRIMARY KEY,
     agent_id uuid NOT NULL REFERENCES agents(id) ON DELETE CASCADE,

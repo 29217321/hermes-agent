@@ -17,6 +17,46 @@ GIB = 1024**3
 RESERVE_GIB = 10
 
 
+def select_ext4() -> tuple[str, str]:
+    """List mounted filesystems without privileges. The installer rechecks the selected device."""
+    output = subprocess.check_output(
+        ["findmnt", "--json", "--list", "--bytes", "--output",
+         "SOURCE,TARGET,FSTYPE,SIZE,AVAIL,OPTIONS,MAJ:MIN,FSROOT"], text=True)
+    rows = json.loads(output)["filesystems"]
+    root_devices = {row["maj:min"] for row in rows if row["target"] == "/"}
+    if not root_devices:
+        raise ValueError("无法识别系统根分区")
+    choices = []
+    print("编号  设备  挂载点  总容量  可用容量  状态", file=sys.stderr)
+    for row in rows:
+        if row["fstype"] != "ext4":
+            continue
+        source, target = row["source"], row["target"]
+        options = set(row["options"].split(","))
+        number = "-"
+        if row["maj:min"] in root_devices:
+            status = "系统根分区，禁止使用"
+        elif target == str(MOUNT) or source.startswith("/dev/loop"):
+            status = "回环存储，请使用 --enable-loop-quota"
+        elif row["fsroot"] != "/" or not source.startswith("/dev/") or not target.isprintable():
+            status = "不是独立的本地分区"
+        elif not {"rw", "noexec", "nosuid", "nodev"} <= options:
+            status = "需 rw,noexec,nosuid,nodev"
+        else:
+            choices.append((source, target))
+            number = str(len(choices))
+            status = "可选择"
+        sizes = [f"{row[key] / GIB:.1f} GiB" if row[key] is not None else "未知" for key in ("size", "avail")]
+        print(number, source, target, *sizes, status, sep="  ", file=sys.stderr)
+    if not choices:
+        raise ValueError("没有可选的独立 ext4 挂载点，请先准备分区或使用 --enable-loop-quota")
+    print(f"请选择分区 [1-{len(choices)}]（回车取消）：", end="", file=sys.stderr, flush=True)
+    choice = input().strip()
+    if not choice.isdecimal() or not 1 <= int(choice) <= len(choices):
+        raise ValueError("未选择有效分区，已取消")
+    return choices[int(choice) - 1]
+
+
 def recommended_size(free: int, user_gib: int) -> int:
     available = free // GIB - RESERVE_GIB
     return min(max(50, user_gib + 1), available) if user_gib < min(available, 65536) else 0
@@ -179,6 +219,7 @@ After=local-fs.target tanggou-isolation.socket
 Before=user@{uid}.service
 
 [Service]
+User=root
 ExecStart=/usr/bin/python3 -I /usr/local/libexec/tanggou-isolation.py serve
 Restart=on-failure
 RestartSec=3
@@ -193,7 +234,12 @@ WantedBy=multi-user.target
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "recommend":
+    if sys.argv[1] == "select-ext4":
+        try:
+            print(*select_ext4(), sep="\t")
+        except (ValueError, EOFError, OSError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"无法选择 ext4 存储：{exc}") from None
+    elif sys.argv[1] == "recommend":
         storage = IMAGE.parent if IMAGE.parent.is_dir() else IMAGE.parent.parent
         free = shutil.disk_usage(storage).free
         print(free // GIB, recommended_size(free, int(sys.argv[2])), RESERVE_GIB)
@@ -208,4 +254,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "policy":
         policy(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])
     else:
-        raise SystemExit("请指定 recommend、image-size、fstab、loop 或 policy")
+        raise SystemExit("请指定 select-ext4、recommend、image-size、fstab、loop 或 policy")
