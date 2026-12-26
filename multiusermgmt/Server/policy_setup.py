@@ -190,6 +190,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="仅验证已发布的策略")
     args = parser.parse_args()
+    if not args.check and sys.stdin.isatty() and sys.stdout.isatty():
+        # Use Readline for input(): the terminal's own erase can count bytes or leave half a CJK glyph.
+        import readline
+
+        readline.set_auto_history(False)
     try:
         setup(args.check)
     except (EOFError, KeyboardInterrupt):

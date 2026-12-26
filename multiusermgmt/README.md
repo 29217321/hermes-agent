@@ -121,6 +121,8 @@ cd ~/hermes-mum/multiusermgmt
 
 Master 已有配置时，再次交互运行 `./init.sh` 或 `./init.sh --role master` 会列出模型和默认项。选择 `0`（直接回车）保留配置，`1` 添加模型，`2` 修改已有模型及 API 密钥，`3` 从启用的模型中选择默认模型。修改时回车保留原值，更换 API 地址必须输入新密钥。操作不改变原有模型的内部 ID、运行策略或管理员账号。保存后继续发布受管配置。非交互运行保留现有配置；`--check` 不显示菜单，只检查，不创建账号或发布。
 
+模型配置的普通输入框支持用退格键逐字删除中文、用左右方向键移动光标，或按 `Ctrl+U` 清除光标前的内容。方括号内是默认值，不属于已输入的文字；直接回车采用默认值。
+
 Master 初始化时，`init.sh` 在 `MODEL_CONFIG_KEY` 未配置时生成 32 字节安全随机数，经 URL 安全 Base64 编码后保存到 Master 的 `Server/.env`，无需管理员输入。它是 AES-256-GCM 主密钥，用于加解密模型 API 密钥和连接器凭据，不是 TLS 私钥或智能体 Token。请单独安全备份，重新生成不能恢复旧密文。`relay.crt` 则是发布策略时从 Master 已有的自签名 HTTPS 证书中提取的公开证书，存放在各节点 `<数据目录>/managed/relay.crt`，只读挂载至容器 `/etc/hermes/managed/relay.crt`。初始化脚本不生成这对 TLS 密钥，也不发布私钥。
 
 用户端和管理端分别运行在独立进程中，共用 `Server/.env` 和 PostgreSQL，各自维护连接池。只有用户端启动终端管理和容器后台任务。管理端仅监听 `http://127.0.0.1:8443`，不在防火墙开放。访问 `https://<域名或 IP>/ManagementConsole/` 时，由 BackendService 终止 TLS、去除前缀并转发，域名与 `PUBLIC_BASE_URL` 同源。
