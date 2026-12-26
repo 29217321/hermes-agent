@@ -38,7 +38,9 @@ Every method is blocking; call it from a worker thread.
 
 from __future__ import annotations
 
+import base64
 import codecs
+import hashlib
 import io
 import json
 import logging
@@ -444,11 +446,28 @@ def parse_catalog(output: str) -> tuple[dict[str, list[str]], dict[str, str]]:
 
 # Libpod API version used for the raw exec attach; Podman >= 4.4 (init.sh's minimum) serves it.
 LIBPOD_API = "/v4.0.0/libpod"
+SCAN_DATA_SCRIPT = r"""
+set -eu
+users="$HELPER_ROOT/users"
+test ! -L "$users"
+if [ ! -e "$users" ]; then exit 0; fi
+test -d "$users"
+find "$users" -mindepth 4 -maxdepth 4 -type f -path '*/containers/*/container.json' -size -8192c \
+  -printf '%P\t' -exec base64 -w0 {} \; -printf '\n'
+"""
+
 REMOVE_SCRIPT = """\
 set -eu
 test ! -L "$HELPER_ROOT/users"
 test ! -L "$HELPER_ROOT/users/$OWNER_ID"
 test ! -L "$HELPER_ROOT/users/$OWNER_ID/containers"
+if [ -n "${MANIFEST_SHA256:-}" ]; then
+  dir="$HELPER_ROOT/$CONTAINER_REL"
+  test ! -L "$dir"
+  test ! -L "$dir/container.json"
+  test -f "$dir/container.json"
+  printf '%s  %s\\n' "$MANIFEST_SHA256" "$dir/container.json" | sha256sum -c - >/dev/null
+fi
 rm -rf "$HELPER_ROOT/$CONTAINER_REL"
 rmdir "$HELPER_ROOT/users/$OWNER_ID/containers" "$HELPER_ROOT/users/$OWNER_ID" 2>/dev/null || true
 """
@@ -460,6 +479,45 @@ class ContainerInfo:
     name: str
     state: str
     owner_id: str | None
+    record: str | None = None
+    created: str | None = None
+
+
+@dataclass(frozen=True)
+class EnvironmentData:
+    spec: ContainerSpec
+    created: str
+    digest: str
+
+    @property
+    def identifier(self) -> str:
+        return f"data-{self.digest}"
+
+
+def parse_environment_data(output: str, host: str, root: str, image: str) -> list[EnvironmentData]:
+    result = []
+    for line in output.splitlines():
+        relative, _, encoded = line.partition("\t")
+        match = re.fullmatch(r"([0-9a-f-]{36})/containers/([0-9a-f-]{36})/container\.json", relative)
+        if not match:
+            raise RuntimeUnavailable("环境目录格式异常，请检查节点数据目录")
+        owner, record = match.groups()
+        try:
+            path = container_data_dir(root, owner, record)
+            raw = base64.b64decode(encoded, validate=True)
+            data = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise RuntimeUnavailable("无法解析节点环境清单") from exc
+        name = f"hermes-{owner[:8]}-{record[:8]}"
+        expected = {"user_id": owner, "container_id": record, "host": host, "container": name,
+                    "hermes_home": path, "mounted_at": AGENT_DATA_DIR}
+        if (not isinstance(data, dict) or not isinstance(data.get("created_at"), str)
+                or any(data.get(k) != v for k, v in expected.items())
+                or relative != container_relative_dir(owner, record).removeprefix("users/") + "/container.json"):
+            raise RuntimeUnavailable("环境清单与主机或目录不一致，请人工核对")
+        spec = ContainerSpec(record, owner, name, image, host, path)
+        result.append(EnvironmentData(spec, data["created_at"], hashlib.sha256(raw).hexdigest()))
+    return result
 
 
 @dataclass(frozen=True)
@@ -493,6 +551,8 @@ class AgentRuntime(Protocol):
     def remove_container(self, spec: ContainerSpec, *, expected_id: str | None = None) -> None: ...
     def list_containers(self, host: str, owner_id: str) -> list[ContainerInfo]: ...
     def list_managed_containers(self, host: str) -> list[ContainerInfo]: ...
+    def list_environment_data(self, host: str) -> list[EnvironmentData]: ...
+    def remove_environment_data(self, data: EnvironmentData) -> None: ...
     def ensure_running(self, host: str, container_name: str) -> None: ...
     def pause(self, host: str, container_name: str) -> None: ...
     def resume(self, host: str, container_name: str) -> None: ...
@@ -970,6 +1030,33 @@ class PodmanRuntime:
         """Every container this platform created on ``host``, across all users."""
         return self._list(host, [f"{LABEL_MANAGED}=true"])
 
+    def list_environment_data(self, host: str) -> list[EnvironmentData]:
+        root = self._settings.data_root(host)
+        image = self._settings.container_image()
+        with self._client(host) as client:
+            output = self._run_helper(client, image, None, SCAN_DATA_SCRIPT, {},
+                                      mounts=[{"type": "bind", "source": root,
+                                               "target": HELPER_ROOT, "read_only": True}])
+        return parse_environment_data(output, host, root, image)
+
+    def remove_environment_data(self, data: EnvironmentData) -> None:
+        spec = data.spec
+        directory = PurePosixPath(spec.data_dir).parent
+        with self._client(spec.host) as client:
+            # A stopped or renamed container can still own a bind mount.
+            for item in client.containers.list(all=True):
+                container = client.containers.get(item.id)
+                if container.labels.get(LABEL_CONTAINER) == spec.container_id or container.name == spec.container_name:
+                    raise RuntimeUnavailable("容器仍存在，不能删除目录")
+                for mount in container.attrs.get("Mounts") or []:
+                    source = mount.get("Source")
+                    if source and (PurePosixPath(source).is_relative_to(directory)
+                                   or directory.is_relative_to(source)):
+                        raise RuntimeUnavailable("容器仍挂载此目录")
+            self._run_helper(client, spec.image, data_root_of(spec), REMOVE_SCRIPT,
+                             {"CONTAINER_REL": container_relative_dir(spec.owner_id, spec.container_id),
+                              "OWNER_ID": spec.owner_id, "MANIFEST_SHA256": data.digest})
+
     def catalog(self, host: str) -> tuple[dict[str, list[str]], dict[str, str]]:
         install = self._settings.hermes_install
         env = install.container_env() if install else {}
@@ -1054,7 +1141,8 @@ class PodmanRuntime:
         with self._client(host) as client:
             # A list, not {"label": labels}: podman-py stringifies a dict's list value into one bogus label.
             containers = client.containers.list(all=True, filters=[f"label={label}" for label in labels])
-            return [ContainerInfo(id=c.id, name=c.name, state=_listed_state(c.attrs), owner_id=c.labels.get(LABEL_OWNER))
+            return [ContainerInfo(id=c.id, name=c.name, state=_listed_state(c.attrs), owner_id=c.labels.get(LABEL_OWNER),
+                                  record=c.labels.get(LABEL_CONTAINER), created=c.attrs.get("Created"))
                     for c in containers]
 
     def ensure_running(self, host: str, container_name: str) -> None:

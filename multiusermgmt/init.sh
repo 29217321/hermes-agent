@@ -971,7 +971,7 @@ remove_agent_containers() {
     if [ "${#old[@]}" -gt 0 ]; then podman rm -f -t 5 "${old[@]}" >/dev/null && info "已移除本机的 ${#old[@]} 个智能体安全运行环境"; fi
   fi
   root="$(env_value AGENT_DATA_ROOT)"; root="${root:-$LOOP_ROOT}"
-  info "$root/users/ 下的原数据不再使用。确认已备份后可手动清理：podman unshare rm -rf ${root/#\~/$HOME}/users"
+  info "已保留 $root/users/ 下的原数据。确认备份后，在管理端「服务器主机及智能体」中逐项核对并清理残留数据。"
 }
 
 venv_usable() {

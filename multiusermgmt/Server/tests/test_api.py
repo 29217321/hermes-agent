@@ -1351,10 +1351,13 @@ def test_inventory_uses_podman_name_and_preserves_detail_id(env, admin_client, m
     admin_login(admin_client)
     monkeypatch.setattr(nodes, "master_identity", lambda: ("master", "192.0.2.1"))
     monkeypatch.setattr(env.runtime, "node_stats", lambda host: {}, raising=False)
-    item = SimpleNamespace(id="a" * 64, name="tanggou-user-1", state="running")
+    item = SimpleNamespace(id="a" * 64, name="tanggou-user-1", state="running", owner_id=OWNER_UUID,
+                           record=CONTAINER_UUID, created="2026-01-02T03:04:05Z")
     monkeypatch.setattr(env.runtime, "list_managed_containers", lambda host: [item])
+    monkeypatch.setattr(env.runtime, "list_environment_data", lambda host: [], raising=False)
     response = admin_client.get(ADMIN + "nodes/local")
-    assert response.json()["items"] == [{"name": "tanggou-user-1", "id": item.id, "state": "running"}]
+    assert response.json()["items"] == [{"name": "tanggou-user-1", "id": item.id, "state": "running",
+                                         "owner": OWNER_UUID, "record": CONTAINER_UUID, "created": item.created}]
     register_and_verify(env)
     with psycopg.connect(env.database_url, autocommit=True) as conn:
         record, owner = conn.execute("""INSERT INTO user_containers(user_id,host,container_name,data_dir,image,container_id)
@@ -1367,6 +1370,43 @@ def test_inventory_uses_podman_name_and_preserves_detail_id(env, admin_client, m
     [agent] = details["agents"]
     assert agent["owner_name"] == "alice"
     assert datetime.fromisoformat(agent["created_at"]) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
+def test_inventory_shows_disk_only_data_and_rechecks_before_removing(env, admin_client, monkeypatch):
+    from agent_runtime import EnvironmentData, container_data_dir
+
+    admin_login(admin_client)
+    register_and_verify(env)
+    with psycopg.connect(env.database_url, autocommit=True) as conn:
+        owner = str(conn.execute("SELECT id FROM users").fetchone()[0])
+        directory = container_data_dir(env.settings.data_root("local"), owner, CONTAINER_UUID)
+        spec = ContainerSpec(CONTAINER_UUID, owner, f"hermes-{owner[:8]}-{CONTAINER_UUID[:8]}", "image",
+                             data_dir=directory)
+        data = EnvironmentData(spec, "2026-01-02T03:04:05Z", "d" * 64)
+        live = []
+        deleted = []
+        monkeypatch.setattr(env.runtime, "node_stats", lambda host: {}, raising=False)
+        monkeypatch.setattr(env.runtime, "list_managed_containers", lambda host: live)
+        monkeypatch.setattr(env.runtime, "list_environment_data", lambda host: [data], raising=False)
+        monkeypatch.setattr(env.runtime, "remove_environment_data", deleted.append, raising=False)
+        path = ADMIN + "nodes/local"
+        [entry] = admin_client.get(path).json()["items"]
+        assert entry["state"] == "residual" and entry["record"] == CONTAINER_UUID
+        detail = path + "/" + entry["id"]
+        assert admin_client.get(detail).json()["can_delete"]
+        live.append(SimpleNamespace(id="a" * 64, record=CONTAINER_UUID, name=spec.container_name,
+                                    state="exited", owner_id=owner, created=data.created))
+        assert [i["id"] for i in admin_client.get(path).json()["items"]] == ["a" * 64]
+        assert admin_client.delete(detail, headers=ADMIN_HEADERS).status_code == 409
+        live.clear()
+        conn.execute("""INSERT INTO user_containers(id,user_id,container_name,data_dir,image)
+                        VALUES (%s,%s,%s,%s,'image')""", (CONTAINER_UUID, owner, spec.container_name, directory))
+        assert not admin_client.get(detail).json()["can_delete"]
+        assert admin_client.delete(detail, headers=ADMIN_HEADERS).status_code == 409
+        conn.execute("DELETE FROM user_containers WHERE id=%s", (CONTAINER_UUID,))
+        assert not deleted
+        assert admin_client.delete(detail, headers=ADMIN_HEADERS).status_code == 200
+        assert deleted == [data] and not env.runtime.removed
 
 
 @pytest.mark.parametrize("registered", [True, False])
@@ -2690,14 +2730,18 @@ def test_listing_a_users_containers_sends_podman_every_label_filter():
                 sent.append(json.loads(prepare_filters(filters)))  # what reaches the Podman API
                 # podman-py's own model, with what the libpod list endpoint returns (State is a string there).
                 return [Container(attrs={"Id": "c1", "Names": ["hermes-x"], "State": "running",
-                                         "Labels": {"io.hermes.multiusermgmt.owner": OWNER_UUID}})]
+                                         "Created": "2026-01-02T03:04:05Z",
+                                         "Labels": {"io.hermes.multiusermgmt.owner": OWNER_UUID,
+                                                    "io.hermes.multiusermgmt.container": CONTAINER_UUID}})]
 
         def close(self):
             pass
 
-    settings = Settings(database_url="unused", jwt_secret="t" * 48)
+    settings = Settings(database_url="unused", jwt_secret="t" * 48, podman_url="unix:///tmp/test-podman.sock")
     runtime = PodmanRuntime(settings, client_factory=lambda host: FakeClient())
-    assert [(c.name, c.state) for c in runtime.list_containers("local", OWNER_UUID)] == [("hermes-x", "running")]
+    [item] = runtime.list_containers("local", OWNER_UUID)
+    assert (item.name, item.state) == ("hermes-x", "running")
+    assert (item.owner_id, item.record, item.created) == (OWNER_UUID, CONTAINER_UUID, "2026-01-02T03:04:05Z")
     assert sent == [{"label": ["io.hermes.multiusermgmt.managed=true", f"io.hermes.multiusermgmt.owner={OWNER_UUID}"]}]
 
 

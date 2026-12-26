@@ -8,13 +8,14 @@ import socket
 import subprocess
 import time
 import uuid
+from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
 
 import agents_routes
 import placement
-from agent_runtime import AGENT_DATA_DIR, ContainerSpec, RuntimeUnavailable, container_data_dir
+from agent_runtime import AGENT_DATA_DIR, ContainerSpec, EnvironmentData, RuntimeUnavailable, container_data_dir
 from config import LOCAL_HOST, SERVER_DIR, ConfigError, load_hosts_file
 from hosts import NodeOptions, hosts_file_path
 
@@ -99,6 +100,8 @@ async def deletion_blocker(conn, spec, identifier):
         """SELECT id, user_id, host, container_name, container_id, data_dir FROM user_containers
            WHERE id=%s OR user_id=%s OR container_name=%s OR container_id=%s OR data_dir=%s""",
         (spec.container_id, spec.owner_id, spec.container_name, identifier, spec.data_dir))).fetchall()
+    if identifier is None and rows:
+        return "数据库仍有相关部署记录，禁止单独删除磁盘数据。"
     for row in rows:
         if (str(row["id"]) != spec.container_id or str(row["user_id"]) != spec.owner_id
                 or row["host"] != spec.host or row["container_name"] != spec.container_name
@@ -182,12 +185,39 @@ def register(app, admin, publishing):
             items = await asyncio.to_thread(state.runtime.list_managed_containers, name)
         except RuntimeUnavailable:
             raise HTTPException(503, "无法读取此节点，请检查 SSH 和 Podman 服务") from None
+        entries = [{"id": item.id, "name": item.name, "state": item.state, "owner": item.owner_id,
+                    "record": item.record, "created": item.created} for item in items]
+        warning = None
+        try:
+            records = {item.record for item in items}
+            for data in await asyncio.to_thread(state.runtime.list_environment_data, name):
+                if data.spec.container_id not in records:
+                    entries.append({"id": data.identifier, "name": data.spec.container_name, "state": "residual",
+                                    "owner": data.spec.owner_id, "record": data.spec.container_id,
+                                    "created": data.created})
+        except RuntimeUnavailable:
+            logger.exception("Environment data scan failed on %s", name)
+            warning = "无法完整核对磁盘目录，当前只显示 Podman 容器。请检查节点数据目录及环境清单。"
         async with state.pool.connection() as conn:
             counts = await placement.active_containers_per_host(conn)
         master = await asyncio.to_thread(master_identity) if name == LOCAL_HOST else None
         return {**describe(active[name], master), **stats, "count": counts.get(name, 0),
-                "root": state.settings.data_root(name),
-                "items": [{"id": item.id, "name": item.name, "state": item.state} for item in items]}
+                "root": state.settings.data_root(name), "items": entries, "scan_warning": warning}
+
+    async def residual(name: str, identifier: str) -> EnvironmentData:
+        if name not in active or len(identifier) != 69:
+            raise HTTPException(404, "无效的节点或残留数据标识")
+        try:
+            data = next((d for d in await asyncio.to_thread(state.runtime.list_environment_data, name)
+                         if d.identifier == identifier), None)
+            if not data:
+                raise HTTPException(404, "目录不存在或清单已变化，请刷新主机")
+            items = await asyncio.to_thread(state.runtime.list_managed_containers, name)
+            if any(item.record == data.spec.container_id or item.name == data.spec.container_name for item in items):
+                raise HTTPException(409, "容器已存在，请刷新主机后查看")
+            return data
+        except RuntimeUnavailable:
+            raise HTTPException(503, "无法核对节点目录及容器，请检查节点后重试") from None
 
     async def inspect(name: str, identifier: str):
         if name not in active or len(identifier) != 64 or any(c not in "0123456789abcdef" for c in identifier):
@@ -199,6 +229,15 @@ def register(app, admin, publishing):
 
     @router.get("/{name}/{identifier}")
     async def details(name: str, identifier: str):
+        if identifier.startswith("data-"):
+            data = await residual(name, identifier)
+            spec = data.spec
+            async with state.pool.connection() as conn:
+                blocked = await deletion_blocker(conn, spec, None)
+            return {"id": identifier, "name": spec.container_name, "state": "residual",
+                    "owner": spec.owner_id, "record": spec.container_id, "created": data.created,
+                    "directory": str(PurePosixPath(spec.data_dir).parent),
+                    "can_delete": not blocked, "delete_blocked": blocked}
         info = await inspect(name, identifier)
         spec = environment_spec(state.settings, name, info)
         async with state.pool.connection() as conn:
@@ -219,20 +258,27 @@ def register(app, admin, publishing):
         async with publishing:
             if time.monotonic() < restarting_until or saved_hosts(state.settings) != state.settings.hosts():
                 raise HTTPException(409, "请先应用节点配置并等待服务重启完成")
-            spec = environment_spec(state.settings, name, await inspect(name, identifier))
+            data = await residual(name, identifier) if identifier.startswith("data-") else None
+            spec = data.spec if data else environment_spec(state.settings, name, await inspect(name, identifier))
             if not spec:
                 raise HTTPException(409, "无法核对环境身份或挂载目录，禁止删除")
             async with agents_routes._user_guard(state.pool, uuid.UUID(spec.owner_id)) as conn:
-                blocked = await deletion_blocker(conn, spec, identifier)
+                blocked = await deletion_blocker(conn, spec, None if data else identifier)
                 if blocked:
                     raise HTTPException(409, blocked)
                 try:
-                    await asyncio.to_thread(state.runtime.remove_container, spec, expected_id=identifier)
+                    if data:
+                        await asyncio.to_thread(state.runtime.remove_environment_data, data)
+                    else:
+                        await asyncio.to_thread(state.runtime.remove_container, spec, expected_id=identifier)
                 except RuntimeUnavailable:
                     logger.exception("Environment cleanup failed on %s: %s", name, identifier)
+                    if data:
+                        raise HTTPException(503, "清理未完成，请核对目录清单、容器挂载及节点连接后刷新") from None
                     raise HTTPException(503, "清理未完成，数据库记录已保留，请检查节点并刷新后重试") from None
-                await conn.execute("DELETE FROM user_containers WHERE id=%s AND user_id=%s AND host=%s",
-                                   (spec.container_id, spec.owner_id, name))
+                if not data:
+                    await conn.execute("DELETE FROM user_containers WHERE id=%s AND user_id=%s AND host=%s",
+                                       (spec.container_id, spec.owner_id, name))
             logger.info("Removed empty environment on %s: %s", name, identifier)
             return {"deleted": identifier}
 

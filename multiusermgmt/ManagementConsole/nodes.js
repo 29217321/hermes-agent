@@ -155,6 +155,13 @@ function inventoryHeading(view) {
   $("#inventory-note").textContent = note;
 }
 
+const environmentStates = {running: "运行中", paused: "已暂停", exited: "已退出", stopped: "已停止",
+  creating: "创建中", failed: "失败", residual: "残留数据"};
+
+function environmentDate(value) {
+  return value && !value.startsWith("0001") ? new Date(value).toLocaleString() : "—";
+}
+
 function renderTree(data) {
   const tree = $("#node-tree");
   for (const host of data.active) {
@@ -172,14 +179,34 @@ function renderTree(data) {
       if (!list.hidden) select.click();
     };
     const showHost = view => inspectNode(select, host.name, view, info => {
-      list.replaceChildren(...info.items.map(item => {
-        const leaf = nodeElement("button", item.name);
-        leaf.title = item.id;
+      const table = detailTable("关联的智能体安全运行环境/容器", info.items.map(item => [
+        "", environmentStates[item.state] || item.state, item.state === "residual" ? "已无容器" : item.id,
+        item.owner, environmentDate(item.created),
+      ]), ["环境名称", "状态", "Podman 容器 ID", "所属用户 ID", "创建时间"]);
+      const scroll = document.createElement("div");
+      scroll.className = "environment-list";
+      scroll.append(table);
+      list.replaceChildren(...info.items.map((item, index) => {
+        const leaf = nodeElement("button", item.state === "residual" ? `残留数据 · ${item.name}` : item.name);
+        leaf.title = item.state === "residual" ? item.record : item.id;
         leaf.onclick = () => inspectNode(leaf, `${host.name}/${item.id}`, "environment",
           info => environmentTables(info, host, select.onclick));
+        const link = nodeElement("button", item.name);
+        link.type = "button";
+        link.onclick = () => {
+          list.hidden = false;
+          toggle.textContent = "−";
+          toggle.setAttribute("aria-expanded", "true");
+          leaf.click();
+        };
+        table.tBodies[0].rows[index].cells[0].append(link);
         return leaf;
       }));
-      if (!info.items.length) list.textContent = "暂无安全运行环境";
+      if (info.scan_warning) scroll.append(nodeElement("p", info.scan_warning));
+      if (!info.items.length) {
+        list.textContent = info.scan_warning ? "磁盘清单不可用" : "暂无安全运行环境";
+        if (!info.scan_warning) scroll.append(nodeElement("p", list.textContent));
+      }
       return [
         detailTable("主机概览", [
           ["显示名称", select.textContent], ["主机角色", host.name === "local" ? "主节点 · Master" : "从节点 · Slave"],
@@ -194,6 +221,7 @@ function renderTree(data) {
           ["Podman 存储分区", `总计 ${size(info.disk)} · 已用 ${size(info.used)}`],
           ["数据目录", info.root], ["每用户数据配额", data.quota ? `${data.quota} GiB` : "未配置"],
         ]),
+        scroll,
       ];
     });
     select.onclick = () => showHost(host.name === "local" ? "master" : "slave");
@@ -209,21 +237,31 @@ function size(bytes) {
 }
 
 function environmentTables(info, host, showHost) {
-  const remove = nodeElement("button", "删除此安全运行环境");
+  const residual = info.state === "residual";
+  const remove = nodeElement("button", residual ? "删除此残留数据" : "删除此安全运行环境");
   remove.type = "button";
   remove.className = "remove";
   remove.disabled = !info.can_delete;
   remove.onclick = async () => {
-    if (!await showMessage(`永久删除 ${host.display_name} 上的 ${info.name}？将停止并删除容器、环境数据库记录及磁盘数据，包括残留的会话和文件。此操作不可撤销。`, "确认永久删除")) return;
+    const scope = residual ? `将删除目录 ${info.directory} 及其中所有文件。` : "将停止并删除容器、环境数据库记录及磁盘数据，包括残留的会话和文件。";
+    if (!await showMessage(`永久删除 ${host.display_name} 上的 ${info.name}？${scope}此操作不可撤销。`, "确认永久删除")) return;
     await runChange("正在核对并删除安全运行环境…", async () => {
       await api(`nodes/${host.name}/${info.id}`, "DELETE");
       statusLine.textContent = "";
-      await showMessage(`已删除安全运行环境 ${info.name}。`, null, "删除成功");
+      await showMessage(`已删除${residual ? "残留数据" : "安全运行环境"} ${info.name}。`, null, "删除成功");
       await showHost();
     });
   };
-  const date = value => value && !value.startsWith("0001") ? new Date(value).toLocaleString() : "—";
-  const states = {running: "运行中", paused: "已暂停", exited: "已退出", stopped: "已停止", creating: "创建中", failed: "失败"};
+  const date = environmentDate;
+  const states = environmentStates;
+  if (residual) return [
+    detailTable("残留数据 · 无对应 Podman 容器", [
+      ["原环境名称", info.name], ["环境 ID", info.record], ["所属用户 ID", info.owner],
+      ["清单创建时间", date(info.created)], ["磁盘目录", info.directory],
+    ]),
+    nodeElement("p", info.delete_blocked || "未找到关联部署记录和智能体。请先备份需要保留的文件。"),
+    remove,
+  ];
   return [
     detailTable("安全运行环境", [
       ["名称", info.name], ["状态", states[info.state] || info.state], ["Podman ID", info.id],
