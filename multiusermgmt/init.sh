@@ -63,7 +63,7 @@ EOF
   --remove-slave <IP>：可选命令，必须提供从机 IPv4，无默认值。
     1. 仅移除已暂停新用户分配且无关联用户和托管环境的从机，不删除从机文件或撤销 SSH 授权。
     2. 重启正在运行的用户端和管理端。示例：./init.sh --remove-slave 10.79.17.6
-  --restart-service <NAME>：可选命令，服务名必填，无默认值。只启动或重启并验证指定服务：
+  --restart-service <NAME>：可选命令，服务名必填，无默认值。先检查受管环境依赖，再启动或重启并验证指定服务：
     1. Multiusermgmt / hermes-mum / hermes-mum.service：用户端。
     2. ManagementConsole / management-console / management-console.service：管理端。
     3. BackendService / backend-service / backend-service.service：HTTPS 前置服务，需 sudo。
@@ -974,40 +974,70 @@ remove_agent_containers() {
   info "$root/users/ 下的原数据不再使用。确认已备份后可手动清理：podman unshare rm -rf ${root/#\~/$HOME}/users"
 }
 
-SERVICE_MODULES="fastapi, uvicorn, psycopg, psycopg_pool, podman, jwt, cryptography, acme, python_multipart, PIL, pypdf, defusedxml"
-modules_import() { (cd "$SERVER_DIR" && "$VENV/bin/python" -c "import $SERVICE_MODULES") >/dev/null 2>&1; }
-import_error() { (cd "$SERVER_DIR" && "$VENV/bin/python" -c "import $SERVICE_MODULES") 2>&1 | tail -n1 || true; }
-# A venv made while python3-venv was missing has bin/python but no pip: it must be made again.
 venv_usable() {
-  [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null \
-    && "$VENV/bin/python" -m pip --version >/dev/null 2>&1
+  local python="$1/bin/python"
+  [ -x "$python" ] && "$python" -I -B -c '
+import sys
+from pathlib import Path
+sys.exit(sys.version_info < (3, 11) or sys.prefix == sys.base_prefix or
+         Path(sys.prefix).resolve() != Path(sys.argv[1]).resolve())
+' "$1" && "$python" -I -B -m pip --version >/dev/null 2>&1
+}
+
+requirements_ready() {
+  local python="$1/bin/python" requirements="$2" plan
+  # No index access: a missing package or unsatisfied version must fail the check, not look up-to-date.
+  plan="$("$python" -I -B -m pip install --disable-pip-version-check --no-index --dry-run -r "$requirements")" || return 1
+  if grep -q '^Would install' <<<"$plan"; then return 1; fi
+  "$python" -I -B -m pip check
+}
+
+ensure_venv() {
+  local dir="$1" label="$2"
+  if venv_usable "$dir"; then
+    ok "$label 虚拟环境可用：$dir"
+    return 0
+  fi
+  if [ "$CHECK_ONLY" = 1 ]; then
+    pending "创建或修复 $label 虚拟环境及 pip，并安装依赖：$dir"
+    return 1
+  fi
+  # A failed venv creation can leave bin/python without pip. Re-run ensurepip without clearing installed packages.
+  fix "创建或修复 $label 虚拟环境及 pip：$dir" python3 -m venv "$dir" || return 1
+  if ! venv_usable "$dir"; then
+    bad "$label 需要独立的 Python ${MIN_PYTHON}+ 虚拟环境和 pip：$dir"
+    return 1
+  fi
+}
+
+server_venv_ready() {
+  requirements_ready "$VENV" "$SERVER_DIR/requirements.txt" || return 1
+  (cd "$SERVER_DIR" && "$VENV/bin/python" -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvicorn, psycopg_pool, podman, jwt, cryptography, acme, python_multipart, PIL, pypdf, defusedxml
+from server import create_management_app
+' "$SERVER_DIR")
 }
 
 step_venv() {
   section "用户端与管理端共用的 Python 环境（Server/.venv）"
   VENV_READY=0
-  if venv_usable; then
-    ok "虚拟环境可用：$VENV"
-  elif [ -e "$VENV" ]; then
-    fix "重建 Server/.venv（缺少可用的 Python ${MIN_PYTHON}+ 或 pip）" python3 -m venv --clear "$VENV" \
-      && ok "已重建虚拟环境" || true
-  else
-    fix "创建 Server/.venv" python3 -m venv "$VENV" && ok "已创建虚拟环境" || true
-  fi
-  if ! venv_usable; then return 0; fi
-  # Install when anything is missing: --dry-run finds outdated pins; the import finds what pip could not tell.
-  if modules_import && ! grep -q '^Would install' <<<"$("$VENV/bin/python" -m pip install --dry-run -r "$SERVER_DIR/requirements.txt" 2>/dev/null || true)"; then
-    ok "Python 依赖齐全，服务模块可正常导入"
+  ensure_venv "$VENV" "Multiusermgmt 和 ManagementConsole" || return 0
+  local diagnostic
+  if diagnostic="$(server_venv_ready 2>&1)"; then
+    ok "Multiusermgmt 和 ManagementConsole 依赖及管理端入口验证通过"
     VENV_READY=1
     return 0
   fi
-  install_reqs() { "$VENV/bin/python" -m pip install -q --upgrade pip && "$VENV/bin/python" -m pip install -q -r "$SERVER_DIR/requirements.txt"; }
+  if [ "$CHECK_ONLY" = 1 ]; then printf '%s\n' "$diagnostic" >&2; fi
+  install_reqs() { "$VENV/bin/python" -I -m pip install -q --upgrade pip && "$VENV/bin/python" -I -m pip install -q -r "$SERVER_DIR/requirements.txt"; }
   if fix "根据 Server/requirements.txt 安装依赖" install_reqs; then
-    if modules_import; then
-      ok "Python 依赖已安装，服务模块可正常导入"
+    if server_venv_ready; then
+      ok "已安装并验证 Multiusermgmt 和 ManagementConsole 依赖及管理端入口"
       VENV_READY=1
     else
-      bad "安装依赖后仍无法导入服务模块：$(import_error)"
+      bad "安装后用户端或管理端依赖、入口验证失败"
       todo "请以 $ME 身份对照 Server/requirements.txt 检查模块导入，再运行 ./init.sh"
     fi
   elif [ "$CHECK_ONLY" = 0 ]; then
@@ -1846,7 +1876,16 @@ service_healthy() {
 
 cmd_restart_service() {
   local url logs="journalctl --user" manager=(systemctl --user)
-  if [ "$RESTART_UNIT" = "$FRONT_UNIT" ]; then manager=(sudo systemctl); logs=journalctl; fi
+  if [ "$RESTART_UNIT" = "$FRONT_UNIT" ]; then
+    manager=(sudo systemctl); logs=journalctl
+    if front_uses_project_venv; then
+      venv_usable "$FRONT_DIR/.venv" && front_venv_ready ||
+        die "BackendService 运行环境未就绪，未重启。请运行 ./init.sh 修复依赖"
+    fi
+  else
+    venv_usable "$VENV" && server_venv_ready ||
+      die "用户端和管理端共用环境未就绪，未重启。请运行 ./init.sh 修复依赖"
+  fi
   url="$(service_url "$RESTART_UNIT")"
   section "重启 $RESTART_UNIT"
   if ! "${manager[@]}" restart "$RESTART_UNIT" || ! service_healthy "$RESTART_UNIT" "$url" 30; then
@@ -1942,8 +1981,16 @@ ensure_unit() {
   fi
 }
 
+front_uses_project_venv() {
+  local start
+  start="$(systemctl show -p ExecStart --value "$FRONT_UNIT")" || die "无法读取 $FRONT_UNIT 的启动命令"
+  [[ "$start" == *"path=$FRONT_DIR/.venv/bin/"* ]]
+}
+
 front_venv_ready() {
-  "$FRONT_DIR/.venv/bin/python" -I -c '
+  [ -f "$FRONT_DIR/server.py" ] || { echo "缺少 $FRONT_DIR/server.py" >&2; return 1; }
+  requirements_ready "$FRONT_DIR/.venv" "$FRONT_DIR/requirements-tanggou.txt" || return 1
+  "$FRONT_DIR/.venv/bin/python" -I -B -c '
 from importlib import import_module
 import sys
 
@@ -1968,21 +2015,21 @@ step_front_dependencies() {
     info "直连部署：未发现 BackendService，跳过前置服务"
     return 0
   fi
-  if [ "$FRONT_MANAGED" = 0 ] && [ "$(systemctl show -p WorkingDirectory --value "$FRONT_UNIT")" != "$FRONT_DIR" ]; then
-    info "前置服务使用自定义工作目录，保留其运行环境，稍后验证服务状态和 HTTPS"
+  if [ "$FRONT_MANAGED" = 0 ] && ! front_uses_project_venv; then
+    info "前置服务未使用 $FRONT_DIR/.venv，保留自定义运行环境，稍后验证服务状态和 HTTPS"
   elif [ ! -f "$FRONT_DIR/server.py" ] || [ ! -f "$FRONT_DIR/requirements-tanggou.txt" ]; then
     bad "未找到 BackendService 源码或依赖清单：$FRONT_DIR"
     todo "请将 server.py 和 requirements-tanggou.txt 等项目文件部署到 $FRONT_DIR"
-  elif [ ! -x "$FRONT_DIR/.venv/bin/python" ]; then
-    install_front_venv
+  elif ! ensure_venv "$FRONT_DIR/.venv" BackendService; then
+    return 0
   elif diagnostic="$(front_venv_ready 2>&1)"; then
     ok "BackendService 虚拟环境和依赖可用：$FRONT_DIR/.venv"
   else
-    info "BackendService 依赖导入检查未通过（退出码 $?）"
     if [ "$CHECK_ONLY" = 0 ]; then
       install_front_venv
       return 0
     fi
+    info "BackendService 依赖清单、版本或导入检查未通过"
     printf '%s\n' "$diagnostic" >&2
     pending "修复 BackendService 的 Python 依赖"
   fi
@@ -2030,15 +2077,12 @@ ensure_front_env() {
 
 install_front_venv() {
   local python="$FRONT_DIR/.venv/bin/python" rc
-  if [ ! -x "$python" ]; then
-    fix "创建 BackendService 虚拟环境" python3 -m venv "$FRONT_DIR/.venv" || return 0
-  fi
-  fix "安装 BackendService 唐狗网站和代理依赖" "$python" -m pip install -q -r "$FRONT_DIR/requirements-tanggou.txt" || return 0
+  fix "安装 BackendService 唐狗网站和代理依赖" "$python" -I -m pip install -q -r "$FRONT_DIR/requirements-tanggou.txt" || return 0
   if front_venv_ready; then
     ok "BackendService 依赖安装及导入验证通过"
   else
     rc=$?
-    bad "BackendService 依赖已安装，但 Python 导入验证失败（退出码 $rc）"
+    bad "BackendService 安装后依赖或导入验证失败（退出码 $rc）"
     todo "请查看上方最后验证的模块及错误信息，并运行 $python -I -m pip check 检查依赖冲突"
   fi
 }

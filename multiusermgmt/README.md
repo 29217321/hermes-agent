@@ -65,7 +65,7 @@ cd ~/hermes-mum/multiusermgmt
 
 | 命令 | 在哪台主机运行 | 作用 | 修改什么 |
 |---|---|---|---|
-| `./init.sh --restart-service NAME` | Master | 只重启并验证指定的 `Multiusermgmt`、`ManagementConsole` 或 `BackendService`（已停止则启动） | 不改写配置或重启其他服务；前置服务使用 sudo。省略名称或名称无效返回 2 |
+| `./init.sh --restart-service NAME` | Master | 先检查受管服务的虚拟环境和依赖，通过后只重启并验证指定的 `Multiusermgmt`、`ManagementConsole` 或 `BackendService`（已停止则启动） | 不安装依赖、不改写配置或重启其他服务。检查失败时请运行 `./init.sh` 修复。前置服务使用 sudo。省略名称或名称无效返回 2 |
 | `./init.sh` | Master | 安装和配置 Master 缺少的部分并检查全部项目（包括询问 HTTPS 证书位置，见第 5 节）；写入 `Server/.env` 后依次启动（或重启）Web 服务，并在结尾打印服务监听的地址和端口 | apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像（缺少时构建）、PostgreSQL 角色/库/表、`Server/.venv`、`Server/.env`、Agent 数据目录、端口 sysctl 与 ufw、证书的读取权限（ACL）与 certbot 续期 hook（`/etc/letsencrypt/renewal-hooks/deploy/50-hermes-mum-tls.sh`）、没有任何续期任务时的 `/etc/cron.d/hermes-mum-certbot-renew`、`hermes-mum.service`、`management-console.service`、`backend-service.service`（前置部署）、`~/.ssh/hermes_nodes` |
 | `./init.sh --slave [--master-ip IPv4] [--data-root DIR]` | 每台 Slave | 准备无 root Podman、基础镜像、数据目录和 SSH，自动在 Master 上执行 `--add-slave` | 从机 `Server/.env`、apt 软件包、subuid/subgid、linger、cgroup 委派、`podman.socket`、基础镜像、数据目录、sshd、ufw、`~/.ssh/authorized_keys`；主机服务用户的 `known_hosts`、节点清单及运行中的服务 |
 | `./init.sh --add-slave IP [--slave-uid UID] [--ssh-port PORT] [--slave-hostname HOSTNAME] [--slave-data-root DIR] [--max-agents N]` | Master | 由从机初始化自动调用，核对指纹并经 SSH 隧道检查 Slave | `~/.ssh/known_hosts`、`Server/hosts.json`、`.env` 的 `AGENT_HOSTS_FILE`，重启服务 |
@@ -96,7 +96,8 @@ cd ~/hermes-mum/multiusermgmt
 | 步骤 | 内容 |
 |---|---|
 | 系统 | Ubuntu 24.04 及以上、systemd 为 1 号进程且版本 ≥ 249、cgroup v2 |
-| BackendService 依赖 | 只安装和验证 `~/BackendService/requirements-tanggou.txt` 中的网站、上传和 HTTP/WebSocket 代理依赖。`./init.sh --check` 只检查，不安装。需要前置服务自带的 AI、行情和数据分析功能时，另行运行 `~/BackendService/.venv/bin/python -m pip install -r ~/BackendService/requirements.txt` 并重启 BackendService。缺少这些可选模块不影响唐狗代理。 |
+| Multiusermgmt 和 ManagementConsole 依赖 | 两个服务共用 `Server/.venv` 和 `Server/requirements.txt`，管理端不另建虚拟环境。Master 初始化时检查 Python、pip、清单版本、依赖冲突和 `server:create_management_app` 入口；缺少 pip 时先尝试在原环境内修复。`./init.sh --check` 只检查，不安装。 |
+| BackendService 依赖 | 使用独立的 `~/BackendService/.venv`，按 `~/BackendService/requirements-tanggou.txt` 安装和验证网站、上传和 HTTP/WebSocket 代理依赖。需要前置服务自带的 AI、行情和数据分析功能时，另行运行 `~/BackendService/.venv/bin/python -m pip install -r ~/BackendService/requirements.txt` 并重启 BackendService。缺少这些可选模块不影响唐狗代理。Slave 初始化不安装上述 Web 服务。 |
 | 软件包 | 缺少时用 apt 安装：podman、uidmap、slirp4netns、passt、catatonit、dbus-user-session、python3、curl，Master 另装 postgresql、python3-venv、python3-pip、git、openssh-client、acl、openssl（Slave 另装 openssh-server）；并检查 Python ≥ 3.11、Podman ≥ 4.4、PostgreSQL ≥ 13。本服务只用到 PostgreSQL 核心功能（`gen_random_uuid`、advisory lock），不需要 `postgresql-contrib` |
 | Agent 基础镜像 | 在本机构建 `localhost/hermes-agent-base:24.04`（见第 3a 节），不从任何镜像仓库拉取，并写入 `AGENT_BASE_IMAGE` |
 | 无 root 用户 | subuid/subgid（不足时分配 65536 个）、linger、用户级 systemd 可用、cgroup 控制器委派（以当前生效的控制器为准，见第 3 节） |
