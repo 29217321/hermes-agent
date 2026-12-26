@@ -1450,22 +1450,39 @@ step_ports() {
 }
 
 check_listener() {
-  local listener_unit="$1" port="$2" holder listener_pid scope=(--user)
+  local listener_unit="$1" port="$2" holder properties key value listener_pid="" group="" address details
+  local -a scope=(--user)
   if [ "$listener_unit" = "$FRONT_UNIT" ]; then scope=(); fi
-  if ! holder="$(ss -ltnpH "sport = :$port")"; then
+  if ! holder="$(ss -ltnpeH "sport = :$port")"; then
     bad "无法检查本机 TCP 端口 $port 的监听状态"
-    todo "请确认已安装 ss，并运行 ss -ltnp 'sport = :$port'"
+    todo "请确认已安装 ss，并运行 ss -ltnpe 'sport = :$port'"
+    return 0
   elif [ -z "$holder" ]; then
     ok "TCP $port 当前空闲，可供 $listener_unit 启动时使用"
-  elif listener_pid="$(systemctl "${scope[@]}" show -p MainPID --value "$listener_unit" 2>/dev/null)" &&
-       [[ "$listener_pid" =~ ^[1-9][0-9]*$ && "$holder" == *"pid=$listener_pid,"* ]]; then
-    ok "$listener_unit 当前实际监听：$(awk -v id="pid=$listener_pid," 'index($0,id){print $4}' <<<"$holder" | paste -sd ' ' -)"
-  elif [[ "$holder" != *pid=* ]] && systemctl "${scope[@]}" is-active --quiet "$listener_unit"; then
-    info "当前实际监听：$(awk '{print $4}' <<<"$holder" | paste -sd ' ' -)，权限不足以确认进程归属，稍后检查服务响应"
-  else
-    bad "TCP $port：已被其他进程占用：${holder%%$'\n'*}"
-    todo "请核实并停止占用端口 $port 的程序，再重新运行 ./init.sh"
+    return 0
   fi
+  # ss can report the socket's systemd cgroup even when it omits the process ID.
+  if properties="$(systemctl "${scope[@]}" show -p MainPID -p ControlGroup "$listener_unit" 2>/dev/null)"; then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        MainPID) listener_pid="$value" ;;
+        ControlGroup) group="$value" ;;
+      esac
+    done <<<"$properties"
+  fi
+  while read -r _ _ _ address _ details; do
+    if [[ "$listener_pid" =~ ^[1-9][0-9]*$ && "$details" == *"pid=$listener_pid,"* ]]; then
+      ok "$listener_unit 当前实际监听：$address（已核对主进程 PID $listener_pid）"
+    elif [[ "$group" == /* && "$group" != / && " $details " == *" cgroup:$group "* ]]; then
+      ok "$listener_unit 当前实际监听：$address（已核对 systemd 服务控制组）"
+    elif [[ "$details" != *pid=* && ( -z "$group" || "$details" != *cgroup:* ) ]] &&
+         systemctl "${scope[@]}" is-active --quiet "$listener_unit"; then
+      info "$address 正在监听，$listener_unit 已运行，但监听归属尚未确认。稍后检查服务响应。"
+    else
+      bad "$address 已被占用，无法匹配 $listener_unit"
+      todo "请运行 sudo ss -ltnpe 'sport = :$port' 核实占用程序，再重新运行 ./init.sh"
+    fi
+  done <<<"$holder"
 }
 
 check_external_listeners() {

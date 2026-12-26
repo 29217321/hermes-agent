@@ -110,7 +110,7 @@ cd ~/hermes-mum/multiusermgmt
 | 端口与防火墙 | Master 默认只允许 SSH（通常 22/tcp）、80/tcp 和 443/tcp。用户端和管理端应监听回环地址，由 BackendService 转发；脚本不再自动放行额外的直连端口。两种角色均检查 sshd、当前 SSH 会话端口、非回环 TCP/UDP 监听及 UFW 入站规则。发现额外监听会提醒管理员核对进程，不停止服务。Master 上额外放行规则只提醒，不删除。云安全组、其他防火墙及实际外部可达性需另行核实 |
 | 数据库 | 询问数据库名（默认 `multiusermgmt`）、数据库用户（默认 `hermes_mum`）和密码（留空则随机生成），创建或更新角色和库，执行 `sql/01_schema.sql` 并检查全部表。已有数据库可选择保留；仅在确认清空并沿用库名时删除库中所有数据及本机智能体容器 |
 | 后端 | `Server/.venv` 与依赖（venv 缺少可用的 pip 时重建；服务模块无法导入时安装 `requirements.txt`，安装失败时给出 pip 的原因） |
-| 用户端 TCP 端口 | 分别显示配置的协议、监听 IP 和端口、当前实际监听地址及服务归属。仅当端口低于系统的 `net.ipv4.ip_unprivileged_port_start` 时才需要降低全机普通用户的端口限制。前置服务的 HTTPS 443 与用户端内部端口分开检查 |
+| 用户端 TCP 端口 | 分别显示配置的协议、监听 IP 和端口、当前实际监听地址及服务归属。用户端、管理端和前置服务按监听地址逐条核对主进程 PID 或 systemd 控制组；`ss` 未显示 PID 不代表没有 sudo 权限。仅当端口低于系统的 `net.ipv4.ip_unprivileged_port_start` 时才需要降低全机普通用户的端口限制。前置服务的 HTTPS 443 与用户端内部端口分开检查 |
 | 服务 | 分别检查用户级 `hermes-mum.service`、`management-console.service` 和系统级 `backend-service.service` 的配置、开机启动、运行状态和健康接口。普通安装配置并依次启动或重启服务；使用前置代理时还检查 `/AgentService/api/health` 和 `/ManagementConsole/api/health` |
 | Slave 主机 | 生成 Master 连接 Slave 的密钥 `~/.ssh/hermes_nodes`，并打印加入 Slave 的命令；已有 Slave 时，用与 `--add-slave` 相同的方式重新检查每台主机（`hosts.py --probe-hosts`：无 root Podman、基础镜像、数据目录、Hermes 能否启动，以及版本是否与 Master 相同）；`--role slave` 与 `--add-slave` 见第 7 节 |
 
